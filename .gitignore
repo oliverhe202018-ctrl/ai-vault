@@ -4,15 +4,35 @@ dist/
 build/
 coverage/
 
-# Local Vault content, generated indexes, and sync state
+# Local Vault content, SQLite DB, generated indexes, and sync state
+vault.db
+vault.db-shm
+vault.db-wal
 vault_data.json
+vault_data.json.migrated
 vault_index.json
+vault_vectors.bin
+vault_vectors.json
+vault_archive_proposals.json
+vault_archive_proposals.json.migrated
+vault_mcp_events.json
+vault_mcp_events.json.migrated
 sync_state.json
+sync_state.json.migrated
 session-inbox/
+vault-export/
 data.json
+.cache/
+
+# TLS certificates (self-signed)
+certs/
+
+# Legacy JSON files post-migration
+*.migrated
 
 # Credentials and machine-local configuration
 vault_secrets.json
+.vault-token
 .env
 .env.*
 !.env.example

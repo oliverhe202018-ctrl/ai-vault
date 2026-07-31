@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "description": "AI Vault Phase 2 三路检索 Benchmark 评测集。覆盖同义改写、跨语言、术语→口语、长尾召回等场景。expectedNoteId 对应 vault_data.json 中默认 welcome/projects 笔记，或测试时新建的笔记 ID。",
+  "queries": [
+    { "query": "AI Vault 入门指引", "expectedNoteId": "welcome", "note": "默认欢迎笔记应被三路命中" },
+    { "query": "如何使用这个本地记忆系统", "expectedNoteId": "welcome", "note": "同义改写：keyword 易漏，hybrid 应通过向量命中" },
+    { "query": "项目总览在哪里看", "expectedNoteId": "projects", "note": "默认项目总览笔记" },
+    { "query": "project overview and goals", "expectedNoteId": "projects", "note": "跨语言改写：英文查询应命中中文标题" },
+    { "query": "跨 AI 共享的长期记忆是什么", "expectedNoteId": "welcome", "note": "项目描述中的核心定位" },
+    { "query": "如何建立笔记之间的关系", "expectedNoteId": "welcome", "note": "双链功能描述" },
+    { "query": "量子引力理论基础", "expectedNoteId": "__none__", "note": "负向用例：Vault 中无此主题，三路都应 found=false" },
+    { "query": "决策与 SOP 的区别", "expectedNoteId": "welcome", "note": "笔记中提到决策/SOP 模板" }
+  ]
+}

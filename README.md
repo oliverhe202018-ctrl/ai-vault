@@ -9,26 +9,45 @@
 - **三阶段索引检索**：先查本地索引，再锁定少量候选，最后只返回相关段落，提供已避免读取字节数的 A/B 证明。
 - **Live Map**：以中心 Vault、彩色分类节点、按类型/环形/放射/力导向布局展示知识网络；悬停节点时展示相关连线。
 - **模型接口**：兼容 OpenAI Chat Completions 风格的上游或反向代理，可拉取 `/models`、选择模型、测试连接，并将 API Key 仅保存在本机。
-- **会话同步**：从本地 `session-inbox/` 导入允许的 AI 会话导出文本，按来源和日期去重，生成待审核的记忆建议。远程/跨设备同步保留在路线图中。
+- **会话同步**：从本地 `session-inbox/` 导入允许的 AI 会话导出文本，按来源和日期去重，生成待审核的记忆建议。
 - **MCP 工具**：提供检索、上下文包、项目列表、归档队列与保存记忆工具，供支持 MCP 的 Agent 在任务前调用。
+- **SQLite 存储（P3）**：`better-sqlite3` + WAL 模式，统一管理 projects/notes/chunks/links/audit_log/tokens；取代原 JSON 文件全量读写。
+- **远程访问（P3）**：HTTPS + 多 token 认证（read/write/admin scope）+ 审计日志 + 滑动窗口限流。
+- **Discord Bot（P3）**：slash 命令远端检索/保存/归档队列；guild 白名单；调用入审计。
+- **Git 跨设备同步（P3）**：导出为 Markdown 文件树 → 私有仓库 → 冲突改 `.conflict.md` → 双向同步。
+- **外部 Agent 桥接（P3）**：Open WebUI Function、Hermes Skill、通用 REST 客户端文档。
 
 ## 架构
 
 ```text
 浏览器 UI (public/index.html)
-        │ HTTP API
+        │ HTTP API (X-Vault-Token)
         ▼
 Node.js 服务 (server.js)
- ├─ Vault 数据：vault_data.json              # 本机，不提交
- ├─ 倒排索引：vault_index.json               # 自动生成，不提交
- ├─ 模型密钥：vault_secrets.json             # 本机，不提交
- ├─ 会话收件箱：session-inbox/               # 本机，不提交
- ├─ 项目扫描 / 归档 / 关联图 / A/B 证明
- └─ OpenAI 兼容上游模型接口
+ ├─ store.js (better-sqlite3 + WAL)
+ │   ├─ vault.db                              # SQLite，统一存储
+ │   │   └─ projects / notes / chunks (embedding BLOB)
+ │   │   └─ links / tokens / audit_log / archive_queue / sync_config
+ │   └─ vault_secrets.json                    # 模型 API Key，独立文件
+ ├─ embedder.js + vector-store.js             # 向量索引（内存 hnswlib / 线性降级）
+ ├─ 倒排索引（内存，从 SQLite chunks 重建）
+ ├─ 会话收件箱：session-inbox/                 # 本机，不提交
+ ├─ vault-export/                              # git 同步导出目录
+ ├─ HTTPS + TLS（AI_VAULT_TLS_CERT/KEY）
+ ├─ 限流：每 token 每 IP 60 req/min
+ └─ 审计日志：写操作 / 认证失败 / 限流
 
-MCP Server (mcp-server.js)
+MCP Server (mcp-server.js)         # HTTP API 客户端，无文件直写
  └─ search_vault / retrieve_evidence / get_context_pack /
     list_projects / get_archive_queue / save_memory
+
+Discord Bot (discord-bot.js)       # 独立进程，slash 命令
+ └─ /vault-search / /vault-save / /vault-queue
+
+外部 Agent
+ ├─ integrations/openwebui_ai_vault.py   # Open WebUI Function
+ ├─ integrations/hermes_bridge.js          # Hermes Skill 协议
+ └─ integrations/REST_API.md               # 通用 REST 文档
 ```
 
 ## 快速开始
@@ -44,6 +63,8 @@ npm start
 ```
 
 打开 `http://localhost:3000`。Windows 也可以直接运行 `start.bat`。
+
+**首次从 Phase 1/2 升级**：先跑 `npm run migrate`（dry-run 校验）→ `npm run migrate:apply`（写入 SQLite 并备份原 JSON）→ `npm start`（控制台打印一次性 admin token）。
 
 ### 2. 建立项目知识库
 
@@ -69,10 +90,77 @@ npm start
 3. 用户确认新的决策、SOP、背景或研究结论有长期价值后，调用 `save_memory`。
 4. 在重要任务结束前调用 `get_archive_queue`，补齐缺失的类型、标签和链接。
 
+## 远程访问（Phase 3）
+
+### 启用 HTTPS
+
+未配置 TLS 时服务仅绑 `127.0.0.1`；配置后自动绑 `0.0.0.0` 可被外部访问。
+
+```powershell
+# Windows：一键生成自签证书
+pwsh -File scripts/gen-cert.ps1
+# 跨平台：openssl
+openssl req -x509 -newkey rsa:2048 -nodes -keyout certs/vault.key -out certs/vault.crt -days 825 -subj '/CN=vault.example.com'
+
+# 启用 TLS
+$env:AI_VAULT_TLS_CERT="$PWD\certs\vault.crt"
+$env:AI_VAULT_TLS_KEY="$PWD\certs\vault.key"
+node server.js
+```
+
+### Token 管理
+
+启动时控制台打印一次性 admin token；在 Web UI **设置 → 远程访问与安全** 创建更多 token（read/write/admin scope），调用 `/api/*` 时需带 `X-Vault-Token` 头。详见 [REST_API.md](integrations/REST_API.md)。
+
+### Discord Bot
+
+```bash
+export DISCORD_BOT_TOKEN=<bot token>
+export DISCORD_ALLOWED_GUILD_IDS=<guild id>      # 白名单，逗号分隔
+export AI_VAULT_SERVER=http://localhost:3000     # 或远程 https 地址
+export AI_VAULT_TOKEN=<write scope token>
+npm run discord
+```
+
+Slash 命令：`/vault-search`、`/vault-save`、`/vault-queue`。详见 [DEPLOY.md](DEPLOY.md)。
+
+### Git 跨设备同步
+
+```bash
+# 配置远程仓库（admin scope）
+curl -X POST "http://localhost:3000/api/sync/git/config" \
+  -H "X-Vault-Token: $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"remoteUrl":"https://github.com/your/private-vault.git","branch":"main"}'
+
+# 触发同步
+npm run sync            # CLI 入口
+# 或 POST /api/sync/git（admin scope）
+```
+
+冲突文件自动改名为 `*.conflict.md`，不丢数据；目标设备重建索引与向量。
+
+### 外部 Agent 接入
+
+| 框架 | 接入方式 |
+|---|---|
+| Open WebUI | [integrations/openwebui_ai_vault.py](integrations/openwebui_ai_vault.py) |
+| Hermes / 自研 Agent | [integrations/hermes_bridge.js](integrations/hermes_bridge.js) |
+| 任意 REST 客户端 | [integrations/REST_API.md](integrations/REST_API.md) |
+
 ## 数据与安全
 
-运行数据、索引、会话导入和 API 密钥均为本机文件，已被 `.gitignore` 排除。请不要将 `vault_secrets.json`、`vault_data.json` 或 `session-inbox/` 上传到公共仓库。
+运行数据、索引、会话导入和 API 密钥均为本机文件，已被 `.gitignore` 排除。请不要将 `vault.db`、`vault_secrets.json`、`session-inbox/`、`vault-export/`、`certs/` 上传到公共仓库。
+
+### 审计与限流
+
+- 所有写操作（save/delete/import/archive confirm/sync）与认证失败均入 `audit_log` 表
+- admin scope 可通过 `GET /api/audit?limit=100&offset=0` 分页查询
+- 每 token 每 IP 60 req/min 滑动窗口限流，超限返回 429
+
+## 部署
+
+详见 [DEPLOY.md](DEPLOY.md)：TLS 证书生成、Discord 应用创建与权限、git 同步仓库配置、防火墙建议、Docker 部署。
 
 ## 未来工作
 
-远程访问、跨设备同步、Discord 等连接器需要认证、授权与审计，因此暂列于 [ROADMAP.md](ROADMAP.md)。
+更多平台连接器（Codex/Cursor/Windsurf 原生集成）、移动端友好界面、加密备份，详见 [ROADMAP.md](ROADMAP.md)。

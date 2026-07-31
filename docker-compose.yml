@@ -1,0 +1,53 @@
+# [P3-T6] docker-compose.yml — AI Vault 一键部署
+# 用法：
+#   docker compose up -d
+# 默认仅 server 服务；如需 Discord bot，取消下方注释并填入 DISCORD_BOT_TOKEN。
+# 数据持久化：./vault.db、./vault_secrets.json、./certs、./vault-export 通过卷挂载保留。
+
+version: "3.9"
+
+services:
+  server:
+    build: .
+    image: ai-vault:latest
+    container_name: ai-vault-server
+    restart: unless-stopped
+    ports:
+      - "${AI_VAULT_PORT:-3000}:3000"
+    environment:
+      # 默认仅本机访问；配置 TLS 后自动绑 0.0.0.0
+      AI_VAULT_HOST: 0.0.0.0
+      AI_VAULT_TLS_CERT: /certs/vault.crt
+      AI_VAULT_TLS_KEY: /certs/vault.key
+      # PORT 在镜像内固定为 3000；外部端口由上面的 ${AI_VAULT_PORT:-3000} 控制
+      PORT: 3000
+    volumes:
+      # 数据库与密钥（独立文件，不入镜像）
+      - ./vault.db:/app/vault.db
+      - ./vault_secrets.json:/app/vault_secrets.json
+      # TLS 证书
+      - ./certs:/certs:ro
+      # Vault 导出目录（git 同步用）
+      - ./vault-export:/app/vault-export
+      # 会话收件箱（可选）
+      - ./session-inbox:/app/session-inbox
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/tls-status').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  # Discord bot（可选）：与 server 同机，通过 http://server:3000 通信
+  # discord-bot:
+  #   image: ai-vault:latest
+  #   container_name: ai-vault-discord
+  #   restart: unless-stopped
+  #   command: ["node", "discord-bot.js"]
+  #   environment:
+  #     DISCORD_BOT_TOKEN: ${DISCORD_BOT_TOKEN}
+  #     DISCORD_ALLOWED_GUILD_IDS: ${DISCORD_ALLOWED_GUILD_IDS}
+  #     AI_VAULT_SERVER: http://server:3000
+  #     AI_VAULT_TOKEN: ${DISCORD_VAULT_TOKEN}
+  #   depends_on:
+  #     server:
+  #       condition: service_healthy

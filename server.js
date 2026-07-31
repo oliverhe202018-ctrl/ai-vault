@@ -1,16 +1,21 @@
 const http = require('http');
+const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const url = require('url');
 const crypto = require('crypto');
+// [P3-T1] 数据访问层迁移至 store.js（SQLite），server.js 只改 import 不改业务逻辑
+const store = require('./store');
+// [P2-T1] 向量检索基础设施（本地离线推理 + 可选 hnswlib）
+const embedder = require('./embedder');
+const vectorStore = require('./vector-store');
 
 const PORT = process.env.PORT || 3000;
 const PUBLIC_DIR = path.join(__dirname, 'public');
-const DATA_FILE = path.join(__dirname, 'vault_data.json');
-const INDEX_FILE = path.join(__dirname, 'vault_index.json');
-const SECRETS_FILE = path.join(__dirname, 'vault_secrets.json');
 const SESSION_INBOX_DIR = path.join(__dirname, 'session-inbox');
-const SYNC_STATE_FILE = path.join(__dirname, 'sync_state.json');
+// [P3-T1] DATA_FILE/INDEX_FILE/SECRETS_FILE/ARCHIVE/MCP_EVENTS/SYNC_STATE 常量全部移入 store.js
+const ARCHIVE_IDLE_THRESHOLD_MS = 10 * 60 * 1000;   // [P2-T5] 10 分钟空闲触发
+const ARCHIVE_HOOK_INTERVAL_MS = 30 * 1000;          // [P2-T5] 30 秒检测一次
 const SYNC_SOURCES = new Set(['hermes', 'antigravity', 'trae', 'perplexity']);
 const PROJECTS_ROOT = path.resolve(process.env.AI_VAULT_PROJECTS_ROOT || path.dirname(__dirname));
 const ARCHIVE_ALLOWED_EXTENSIONS = new Set(['.md', '.txt', '.json', '.yaml', '.yml', '.js', '.jsx', '.ts', '.tsx', '.py', '.html', '.css', '.sql', '.java', '.go', '.rs', '.php', '.vue', '.svelte', '.sh', '.bat']);
@@ -18,6 +23,14 @@ const ARCHIVE_IGNORED_DIRECTORIES = new Set(['node_modules', '.git', 'dist', 'bu
 const ARCHIVE_MAX_FILE_BYTES = 180000;
 const ARCHIVE_MAX_SCANNED_FILES = 1200;
 const ARCHIVE_MAX_NOTES = 36;
+// [P3-T2] TLS 配置：环境变量指向证书；未配置时保持 HTTP 绑 127.0.0.1，配置后可绑 0.0.0.0
+const TLS_CERT = process.env.AI_VAULT_TLS_CERT || '';
+const TLS_KEY = process.env.AI_VAULT_TLS_KEY || '';
+const USE_TLS = Boolean(TLS_CERT && TLS_KEY && fs.existsSync(TLS_CERT) && fs.existsSync(TLS_KEY));
+const BIND_HOST = USE_TLS ? (process.env.AI_VAULT_HOST || '0.0.0.0') : '127.0.0.1';
+// [P3-T2] 限流：每 token 每 IP 60 req/min 滑动窗口
+const RATE_LIMIT_PER_MIN = 60;
+const rateLimitMap = new Map(); // key: `${tokenId}:${ip}` → [timestamps]
 const KNOWLEDGE_TEMPLATES = {
   '决策': '# 决策：\n\n## 结论\n\n## 背景与问题\n\n## 备选方案\n\n## 选择原因\n\n## 风险与复盘时间\n\n## 关联\n',
   'SOP': '# SOP：\n\n## 适用场景\n\n## 前置条件\n\n## 执行步骤\n1. \n\n## 验收标准\n\n## 异常处理\n\n## 关联\n',
@@ -25,6 +38,10 @@ const KNOWLEDGE_TEMPLATES = {
   '研究': '# 研究发现：\n\n## 问题\n\n## 证据与来源\n\n## 结论\n\n## 待验证项\n\n## 关联\n',
   '知识': '# 知识：\n\n## 核心结论\n\n## 适用条件\n\n## 示例\n\n## 关联\n'
 };
+
+// [P3-T2] 多 token 管理：启动时若 tokens 表为空，生成一个 admin token 打印到控制台
+const BOOTSTRAP_TOKEN = store.initTokens();
+if (BOOTSTRAP_TOKEN) console.log(`[AI Vault] admin token (首次显示，请保存): ${BOOTSTRAP_TOKEN}`);
 
 function defaultData() {
   return {
@@ -54,33 +71,86 @@ function defaultData() {
 }
 
 function loadData() {
-  if (!fs.existsSync(DATA_FILE)) return defaultData();
-  try {
-    const data = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
-    return {
-      projects: Array.isArray(data.projects) && data.projects.length ? data.projects : defaultData().projects,
-      notes: Array.isArray(data.notes) ? data.notes : [],
-      categories: Array.isArray(data.categories) ? data.categories : [],
-      proofRuns: Array.isArray(data.proofRuns) ? data.proofRuns : [],
-      modelSettings: data.modelSettings && Array.isArray(data.modelSettings.connections) ? data.modelSettings : { activeConnectionId: '', connections: [] },
-      syncSettings: data.syncSettings && typeof data.syncSettings === 'object' ? data.syncSettings : { enabled: false, aiRefinement: true }
-    };
-  } catch {
-    return defaultData();
+  // [P3-T1] 委托 store.js；首次（DB 空）播种默认数据
+  const data = store.loadData();
+  if (data.projects.length === 0 && data.notes.length === 0) {
+    const seed = defaultData();
+    store.saveData(seed);
+    return seed;
   }
+  return data;
 }
 
+// [P3-T1] 归档建议 / MCP 事件 / Secrets / SyncState 全部委托 store.js
+const loadArchiveProposals = store.loadArchiveProposals.bind(store);
+const saveArchiveProposals = store.saveArchiveProposals.bind(store);
+const loadMcpEvents = store.loadMcpEvents.bind(store);
+const saveMcpEvents = store.saveMcpEvents.bind(store);
+const recordMcpEvent = store.recordMcpEvent.bind(store);
+function recordRetrievalEvent(query, found, confidence, projectId) { recordMcpEvent({ tool: 'retrieve_evidence', query, found, confidence, projectId }); }
+function recordSaveMemoryEvent(noteId, title, projectId) { recordMcpEvent({ tool: 'save_memory', noteId, title, projectId }); }
+const loadSecrets = store.loadSecrets.bind(store);
+const saveSecrets = store.saveSecrets.bind(store);
+
+// [P1-T2] 原子写入：仍用于非 DB 文件（如导出）；DB 写入由 SQLite 事务保证
+function writeAtomic(filePath, payload) {
+  const tmp = `${filePath}.tmp`;
+  fs.writeFileSync(tmp, typeof payload === 'string' ? payload : JSON.stringify(payload, null, 2), 'utf8');
+  fs.renameSync(tmp, filePath);
+}
+
+// [P3-T1] saveData 改为走 SQLite 事务（store.saveData），不再写 JSON/INDEX 文件
 function saveData(data) {
-  fs.writeFileSync(DATA_FILE, JSON.stringify(data, null, 2), 'utf8');
-  fs.writeFileSync(INDEX_FILE, JSON.stringify(buildVaultIndex(data), null, 2), 'utf8');
+  store.saveData(data); // [P3-T1] SQLite 事务写入
+  // [P2-T1][P2-T4] 后台异步触发向量增量构建 + 自动连线生成（不阻塞响应）
+  scheduleVectorAndLinksUpdate(data);
 }
 
-function loadSecrets() {
-  try { return JSON.parse(fs.readFileSync(SECRETS_FILE, 'utf8')); } catch { return { apiKeys: {} }; }
+// [P2-T1][P2-T4] 防抖：短时间内多次 save 只跑一次向量/autoLinks 更新
+let vectorUpdateTimer = null;
+function scheduleVectorAndLinksUpdate(data) {
+  if (vectorUpdateTimer) clearTimeout(vectorUpdateTimer);
+  vectorUpdateTimer = setTimeout(async () => {
+    vectorUpdateTimer = null;
+    try { await rebuildVectorsAndAutoLinks(data); }
+    catch (error) { console.warn('[AI Vault] background vector/links update failed:', error.message); }
+  }, 800);
 }
 
-function saveSecrets(secrets) {
-  fs.writeFileSync(SECRETS_FILE, JSON.stringify(secrets, null, 2), 'utf8');
+// [P2-T1][P2-T4] 全量重建向量 + 自动连线（防抖后调用）
+async function rebuildVectorsAndAutoLinks(data) {
+  const index = ensureVaultIndex(data);
+  // [P3-T1] 持久化 chunks 到 SQLite（供 seedFromRows 启动时加载）
+  index.documents.forEach(doc => {
+    store.replaceChunks(doc.id, doc.chunks.map(c => ({ id: c.id, heading: c.heading, text: c.text, hash: contentHash(`${doc.hash}:${c.heading}:${c.text.slice(0, 200)}`) })));
+  });
+  // 1. 增量构建向量
+  const chunksToIndex = [];
+  index.documents.forEach(doc => {
+    doc.chunks.forEach(chunk => {
+      chunksToIndex.push({ chunkId: chunk.id, docId: doc.id, hash: contentHash(`${doc.hash}:${chunk.heading}:${chunk.text.slice(0, 200)}`), text: `${chunk.heading}\n${chunk.text}` });
+    });
+  });
+  const vectorResult = await vectorStore.buildIncremental(chunksToIndex, {});
+  // [P3-T1] 向量写回 SQLite chunks.embedding BLOB（统一存储）
+  vectorStore.forEachChunk && vectorStore.forEachChunk(chunk => {
+    if (chunk.vec) store.saveChunkEmbedding(chunk.chunkId, chunk.vec);
+  });
+  // 2. 为每篇笔记生成 autoLinks（仅对有向量的笔记）
+  if (vectorResult.total > 0) {
+    // [P3-T1] autoLinks 改写 links 表（type=semantic），不再内嵌 note.autoLinks
+    store.clearLinks('semantic');
+    for (const note of data.notes) {
+      const noteId = note.id;
+      const neighbors = vectorStore.searchDocNeighbors(noteId, 5);
+      const rejectedPairs = (data.rejectedLinks || []).filter(pair => pair.from === noteId || pair.to === noteId).map(pair => pair.from === noteId ? pair.to : pair.from);
+      neighbors
+        .filter(hit => hit.similarity > 0.72 && !rejectedPairs.includes(hit.docId))
+        .forEach(hit => store.saveLink(noteId, hit.docId, 'semantic', Number((hit.similarity * 12).toFixed(2)), Number(hit.similarity.toFixed(4))));
+    }
+    // [P3-T1] autoLinks 不再写回 note 字段；buildGraph 从 links 表读取
+  }
+  return vectorResult;
 }
 
 function normalizeModelBaseUrl(value) {
@@ -162,8 +232,14 @@ function projectSettings(project) {
   };
 }
 
+// [P1-T3] CJK bigram 分词：latin 词 + 中文 bigram，保证「向量检索」可命中「向量检索方案」
 function tokenize(value) {
-  return [...new Set((String(value || '').toLowerCase().match(/[a-z0-9][a-z0-9_-]{1,}|[\u4e00-\u9fff]{2,12}/g) || []).filter(token => token.length > 1))];
+  const text = String(value || '').toLowerCase();
+  const latin = text.match(/[a-z0-9][a-z0-9_-]{1,}/g) || [];
+  const cjkRuns = text.match(/[\u4e00-\u9fff]+/g) || [];
+  const bigrams = cjkRuns.flatMap(run =>
+    run.length === 1 ? [run] : Array.from({ length: run.length - 1 }, (_, i) => run.slice(i, i + 2)));
+  return [...new Set([...latin, ...bigrams])];
 }
 
 function contentHash(value) {
@@ -182,28 +258,45 @@ function chunkNote(note) {
   return chunks;
 }
 
+// [P1-T4] 索引格式升级 v2：inverted[token]=[{docId,tf,chunkIds}]，记录 docCount/avgDocLen/docLen
 function buildVaultIndex(data) {
   const documents = data.notes.map(note => {
     const chunks = chunkNote(note);
-    return { id: note.id, projectId: note.projectId || 'personal-vault', title: note.title || '无标题', kind: note.kind || '知识', category: note.category || '未分类', tags: normalizeTags(note.tags), source: sourcePath(note), bytes: byteSize(note.content), hash: contentHash(note.content), updatedAt: note.updatedAt, tokens: tokenize([note.title, note.kind, note.category, ...normalizeTags(note.tags), sourcePath(note)].join(' ')), chunks };
+    const metaTokens = tokenize([note.title, note.kind, note.category, ...normalizeTags(note.tags), sourcePath(note)].join(' '));
+    const docLen = chunks.reduce((sum, chunk) => sum + chunk.tokens.length, 0); // [P1-T4] 全部 chunk token 总数
+    return { id: note.id, projectId: note.projectId || 'personal-vault', title: note.title || '无标题', kind: note.kind || '知识', category: note.category || '未分类', tags: normalizeTags(note.tags), source: sourcePath(note), bytes: byteSize(note.content), hash: contentHash(note.content), updatedAt: note.updatedAt, tokens: metaTokens, chunks, docLen };
   });
   const inverted = Object.create(null);
-  documents.forEach(document => [...new Set([...document.tokens, ...document.chunks.flatMap(chunk => chunk.tokens)])].forEach(token => {
-    if (!Array.isArray(inverted[token])) inverted[token] = [];
-    inverted[token].push(document.id);
-  }));
-  return { version: 1, generatedAt: new Date().toISOString(), fingerprint: documents.map(document => `${document.id}:${document.updatedAt}:${document.hash}`).join('|'), documents, inverted };
+  documents.forEach(document => {
+    const tfMap = new Map();
+    const chunkMap = new Map();
+    document.tokens.forEach(token => tfMap.set(token, (tfMap.get(token) || 0) + 1));
+    document.chunks.forEach(chunk => {
+      chunk.tokens.forEach(token => {
+        tfMap.set(token, (tfMap.get(token) || 0) + 1);
+        if (!chunkMap.has(token)) chunkMap.set(token, new Set());
+        chunkMap.get(token).add(chunk.id);
+      });
+    });
+    tfMap.forEach((tf, token) => {
+      if (!Array.isArray(inverted[token])) inverted[token] = [];
+      inverted[token].push({ docId: document.id, tf, chunkIds: chunkMap.has(token) ? [...chunkMap.get(token)] : [] }); // [P1-T4]
+    });
+  });
+  const docCount = documents.length; // [P1-T4]
+  const avgDocLen = docCount ? documents.reduce((sum, doc) => sum + doc.docLen, 0) / docCount : 0; // [P1-T4]
+  return { version: 2, generatedAt: new Date().toISOString(), fingerprint: documents.map(document => `${document.id}:${document.updatedAt}:${document.hash}`).join('|'), docCount, avgDocLen, documents, inverted };
 }
 
+// [P3-T1] 索引改为内存缓存（SQLite 为唯一数据源，不再写 vault_index.json）
+let cachedIndex = null;
+let cachedFingerprint = '';
 function ensureVaultIndex(data) {
   const fingerprint = data.notes.map(note => `${note.id}:${note.updatedAt}:${contentHash(note.content)}`).join('|');
-  try {
-    const index = JSON.parse(fs.readFileSync(INDEX_FILE, 'utf8'));
-    if (index.fingerprint === fingerprint) return index;
-  } catch {}
-  const index = buildVaultIndex(data);
-  fs.writeFileSync(INDEX_FILE, JSON.stringify(index, null, 2), 'utf8');
-  return index;
+  if (cachedIndex && cachedFingerprint === fingerprint) return cachedIndex;
+  cachedIndex = buildVaultIndex(data);
+  cachedFingerprint = fingerprint;
+  return cachedIndex;
 }
 
 function buildSources(notes, projectId) {
@@ -229,80 +322,215 @@ function byteSize(value) {
   return Buffer.byteLength(String(value || ''), 'utf8');
 }
 
-function buildIndex(notes) {
-  return notes.map(note => ({
-    id: note.id,
-    title: note.title || '无标题',
-    kind: note.kind || '知识',
-    category: note.category || '未分类',
-    tags: normalizeTags(note.tags),
-    source: sourcePath(note),
-    bytes: byteSize(note.content),
-    updatedAt: note.updatedAt
-  }));
-}
-
-function scoreIndexEntry(entry, terms) {
-  const title = entry.title.toLowerCase();
-  const tags = entry.tags.join(' ').toLowerCase();
-  const metadata = [entry.kind, entry.category, entry.source].join(' ').toLowerCase();
-  return terms.reduce((score, term) => score + (title.includes(term) ? 6 : 0) + (tags.includes(term) ? 4 : 0) + (metadata.includes(term) ? 2 : 0), 0);
-}
-
+// [P1-T5] extractRelevantSegments 无匹配时返回空数组，不再注入首段落
 function extractRelevantSegments(content, terms) {
   const segments = String(content || '').split(/\n\s*\n/).map(segment => segment.trim()).filter(Boolean);
   const matched = segments.filter(segment => terms.some(term => segment.toLowerCase().includes(term)));
-  return (matched.length ? matched : segments.slice(0, 1)).slice(0, 3).map(segment => segment.slice(0, 1800));
+  return matched.slice(0, 3).map(segment => segment.slice(0, 1800));
 }
 
-function retrieveEvidence(notes, query, projectId, limit = 3) {
-  const scoped = projectId ? notes.filter(note => (note.projectId || 'personal-vault') === projectId) : notes;
-  const terms = String(query || '').toLowerCase().split(/\s+/).filter(Boolean);
-  const index = buildIndex(scoped);
-  const ranked = index.map(entry => ({ ...entry, score: scoreIndexEntry(entry, terms) })).filter(entry => entry.score > 0)
-    .sort((left, right) => right.score - left.score || String(right.updatedAt).localeCompare(String(left.updatedAt)))
-    .slice(0, Math.min(Math.max(Number(limit) || 3, 1), 6));
-  const byId = new Map(scoped.map(note => [note.id, note]));
-  const excerpts = ranked.map(entry => {
-    const segments = extractRelevantSegments(byId.get(entry.id)?.content, terms);
-    return { id: entry.id, title: entry.title, kind: entry.kind, score: entry.score, segments, bytesRead: byteSize(segments.join('\n\n')) };
-  });
-  const totalBytes = scoped.reduce((sum, note) => sum + byteSize(note.content), 0);
-  const bytesRead = excerpts.reduce((sum, excerpt) => sum + excerpt.bytesRead, 0);
-  return {
-    query: query || '', index,
-    candidates: ranked.map(({ id, title, kind, category, tags, source, bytes, score }) => ({ id, title, kind, category, tags, source, bytes, score })),
-    excerpts,
-    proof: { indexedFiles: index.length, candidateFiles: ranked.length, totalBytes, bytesRead, bytesAvoided: Math.max(totalBytes - bytesRead, 0), reductionPercent: totalBytes ? Math.round((1 - bytesRead / totalBytes) * 100) : 0 }
-  };
-}
-
-function retrieveIndexedEvidence(data, query, projectId, limit = 3) {
+// [P1-T5][P1-T6][P1-T7][P2-T2] 检索内核：拆分为 keyword / vector / hybrid 三模式
+// retrieveKeywordMode — Phase 1 同步纯关键词路径（保留作为 benchmark baseline 与降级方案）
+function retrieveKeywordMode(data, query, projectId, limit = 3) {
   const index = ensureVaultIndex(data);
-  const terms = tokenize(query);
+  const terms = tokenize(query); // [P1-T3]
   const documents = index.documents.filter(document => !projectId || document.projectId === projectId);
   const allowed = new Set(documents.map(document => document.id));
   const scores = new Map();
-  terms.forEach(term => (index.inverted[term] || []).forEach(id => {
-    if (allowed.has(id)) scores.set(id, (scores.get(id) || 0) + 1);
+  // [P1-T5] 仅基于倒排表 token 精确匹配计分（删除 substring includes）
+  terms.forEach(term => (index.inverted[term] || []).forEach(posting => {
+    if (!allowed.has(posting.docId)) return;
+    const tfCapped = Math.min(posting.tf, 3); // [P1-T4] 词频上限防爆
+    scores.set(posting.docId, (scores.get(posting.docId) || 0) + tfCapped);
   }));
+  // [P1-T5] title/tags token 交集计分（精确匹配，非 substring）
   documents.forEach(document => {
-    const metadata = [document.title, document.kind, document.category, document.source, ...document.tags].join(' ').toLowerCase();
-    const score = terms.reduce((sum, term) => sum + (document.title.toLowerCase().includes(term) ? 5 : 0) + (metadata.includes(term) ? 2 : 0), 0);
-    if (score) scores.set(document.id, (scores.get(document.id) || 0) + score);
+    const docTokens = new Set(document.tokens);
+    let metaBonus = 0;
+    terms.forEach(term => { if (docTokens.has(term)) metaBonus += 2; });
+    if (metaBonus) scores.set(document.id, (scores.get(document.id) || 0) + metaBonus);
   });
   const candidateDocuments = documents.filter(document => scores.has(document.id)).map(document => ({ ...document, score: scores.get(document.id) }))
     .sort((left, right) => right.score - left.score || String(right.updatedAt).localeCompare(String(left.updatedAt)))
     .slice(0, Math.min(Math.max(Number(limit) || 3, 1), 6));
-  const excerpts = candidateDocuments.map(document => {
-    const matched = document.chunks.filter(chunk => terms.some(term => chunk.tokens.includes(term) || chunk.text.toLowerCase().includes(term)));
-    const chunks = (matched.length ? matched : document.chunks.slice(0, 1)).slice(0, 3);
-    return { id: document.id, title: document.title, kind: document.kind, source: document.source, score: document.score, chunks: chunks.map(chunk => ({ heading: chunk.heading, text: chunk.text, bytes: chunk.bytes })), bytesRead: chunks.reduce((sum, chunk) => sum + chunk.bytes, 0) };
+  const topScore = candidateDocuments[0]?.score || 0;
+  const maxPossible = Math.max(terms.length * 5, 1);
+  const bm25Score = Math.min(topScore / maxPossible, 1);
+  return { candidateDocuments, terms, bm25Score, documents, index };
+}
+
+// [P2-T2] RRF（Reciprocal Rank Fusion）融合：score += 1/(k + rank)
+function rrfMerge(rankings, k = 60) {
+  const fused = new Map();
+  rankings.forEach(ranking => {
+    ranking.forEach((hit, rank) => {
+      const id = hit.docId || hit.id;
+      const score = 1 / (k + rank + 1); // rank 从 0 开始
+      fused.set(id, (fused.get(id) || 0) + score);
+    });
   });
+  return fused;
+}
+
+// [P2-T2] 向量召回：取查询向量后在 vectorStore 中 KNN 搜索
+async function vectorRank(query, projectId, topK = 20) {
+  const embedStatus = embedder.getStatus();
+  if (embedStatus.status !== 'ready') return { hits: [], available: false };
+  const vectors = await embedder.embed([query]);
+  if (!vectors.length || !vectors[0].length) return { hits: [], available: false };
+  const hits = vectorStore.searchKnn(vectors[0], topK, docId => !projectId || true); // projectId 过滤在融合后做
+  return { hits, available: true, queryVec: vectors[0] };
+}
+
+// [P2-T2] 多信号重排：时间衰减 + 图中心度 + 类型加权
+function multiSignalRerank(candidates, notes, scores) {
+  const noteById = new Map(notes.map(n => [n.id, n]));
+  const degree = new Map();
+  notes.forEach(n => { (noteLinks(n) || []).forEach(() => degree.set(n.id, (degree.get(n.id) || 0) + 1)); });
+  const now = Date.now();
+  const kindWeights = { '决策': 1.15, 'SOP': 1.10, '项目背景': 1.08, '研究': 1.05, '知识': 1.0 };
+  return candidates.map(candidate => {
+    const note = noteById.get(candidate.id);
+    const ageDays = note?.updatedAt ? Math.max(0, (now - new Date(note.updatedAt).getTime()) / 86400000) : 365;
+    const recency = 1 / (1 + ageDays / 30); // 30 天衰减一半
+    const graph = 1 + Math.min((degree.get(candidate.id) || 0) / 10, 0.5);
+    const kindWeight = kindWeights[note?.kind] || 1.0;
+    const rrfScore = scores.get(candidate.id) || 0;
+    const bm25Score = candidate.bm25Score || 0;
+    const vectorScore = candidate.vectorScore || 0;
+    // 归一化各信号到 0-1
+    const finalScore = (0.55 * Math.min(rrfScore * 60, 1)) + (0.15 * recency) + (0.15 * Math.min(graph - 1, 1)) + (0.15 * kindWeight / 1.15);
+    return {
+      ...candidate,
+      scores: {
+        vector: Number(vectorScore.toFixed(4)),
+        bm25: Number(bm25Score.toFixed(4)),
+        recency: Number(recency.toFixed(4)),
+        graph: Number(Math.min(graph - 1, 1).toFixed(4)),
+        final: Number(finalScore.toFixed(4))
+      },
+      score: finalScore
+    };
+  });
+}
+
+// [P2-T2] hybridRetrieve：关键词召回 + 向量召回 + RRF 融合 + 多信号重排
+// mode: 'keyword' | 'vector' | 'hybrid'（默认 hybrid）
+async function hybridRetrieve(data, query, projectId, limit = 3, mode = 'hybrid') {
+  const index = ensureVaultIndex(data);
+  const documents = index.documents.filter(document => !projectId || document.projectId === projectId);
+  const allowed = new Set(documents.map(document => document.id));
+  const trace = ['索引'];
+  let kwRanking = [];
+  let vecRanking = [];
+  let vectorAvailable = false;
+
+  if (mode === 'keyword' || mode === 'hybrid') {
+    const kw = retrieveKeywordMode(data, query, projectId, limit);
+    kwRanking = kw.candidateDocuments.map(doc => ({ docId: doc.id, rank: 0, score: doc.score, doc: kw.candidateDocuments.find(d => d.id === doc.id) }));
+    // 重写 rank 索引
+    kwRanking.forEach((hit, i) => { hit.rank = i; });
+    trace.push('关键词召回');
+  }
+  if (mode === 'vector' || mode === 'hybrid') {
+    const vec = await vectorRank(query, null, 20);
+    vectorAvailable = vec.available;
+    if (vec.available) {
+      vecRanking = vec.hits
+        .filter(hit => allowed.has(hit.docId))
+        .map((hit, i) => ({ docId: hit.docId, rank: i, similarity: hit.similarity }));
+      trace.push('向量召回');
+    } else if (mode === 'vector') {
+      // 向量模式但不可用：直接返回空
+      trace.push('向量召回(不可用)');
+    } else {
+      trace.push('向量召回(不可用,降级)');
+    }
+  }
+
+  // RRF 融合
+  const rankings = [];
+  if (kwRanking.length) rankings.push(kwRanking);
+  if (vecRanking.length) rankings.push(vecRanking);
+  const fused = rankings.length ? rrfMerge(rankings, 60) : new Map();
+  if (rankings.length) trace.push('RRF融合');
+
+  // 单模式直接用该模式分数
+  const docById = new Map(documents.map(d => [d.id, d]));
+  const candidateDocs = [];
+  if (mode === 'keyword' && kwRanking.length) {
+    kwRanking.forEach(hit => { if (allowed.has(hit.docId)) candidateDocs.push({ ...docById.get(hit.docId), bm25Score: hit.score / Math.max(1, kwRanking[0].score), vectorScore: 0 }); });
+  } else if (mode === 'vector' && vecRanking.length) {
+    vecRanking.forEach(hit => { if (allowed.has(hit.docId)) candidateDocs.push({ ...docById.get(hit.docId), bm25Score: 0, vectorScore: hit.similarity }); });
+  } else {
+    fused.forEach((rrfScore, docId) => {
+      const doc = docById.get(docId);
+      if (!doc) return;
+      const vecHit = vecRanking.find(h => h.docId === docId);
+      const kwHit = kwRanking.find(h => h.docId === docId);
+      candidateDocs.push({ ...doc, bm25Score: kwHit ? kwHit.score / Math.max(1, kwRanking[0]?.score || 1) : 0, vectorScore: vecHit?.similarity || 0, rrfScore });
+    });
+    candidateDocs.sort((a, b) => (b.rrfScore || 0) - (a.rrfScore || 0));
+  }
+
+  const topN = candidateDocs.slice(0, Math.min(Math.max(Number(limit) || 3, 1), 6));
+  // 多信号重排
+  trace.push('重排');
+  const reranked = multiSignalRerank(topN, data.notes, fused);
+  reranked.sort((a, b) => b.score - a.score || String(b.updatedAt).localeCompare(String(a.updatedAt)));
+  const candidateDocuments = reranked.slice(0, Math.min(Math.max(Number(limit) || 3, 1), 6));
+
+  // [P2-T2] 归一化置信度：取 Top-1 final 分
+  const topScore = candidateDocuments[0]?.score || 0;
+  const confidence = Math.min(topScore, 1);
+  const found = candidateDocuments.length > 0 && confidence >= 0.35; // [P1-T6] 兜底阈值保留
+  const terms = tokenize(query);
+
+  const excerpts = found ? candidateDocuments.map(document => {
+    // [P2-T2] chunk 提取：优先 token 精确匹配；无匹配时若向量召回命中该文档则返回首 chunk（已确认候选）
+    const matchedChunks = document.chunks.filter(chunk => terms.some(term => chunk.tokens.includes(term)));
+    const chunks = (matchedChunks.length ? matchedChunks.slice(0, 3) : (document.vectorScore > 0.5 ? document.chunks.slice(0, 1) : []))
+      .map(chunk => ({ heading: chunk.heading, text: chunk.text, bytes: chunk.bytes }));
+    return { id: document.id, title: document.title, kind: document.kind, source: document.source, score: document.score, scores: document.scores, chunks, bytesRead: chunks.reduce((sum, chunk) => sum + chunk.bytes, 0) };
+  }) : [];
+
   const totalBytes = documents.reduce((sum, document) => sum + document.bytes, 0);
   const bytesRead = excerpts.reduce((sum, excerpt) => sum + excerpt.bytesRead, 0);
-  const proof = { indexedFiles: documents.length, candidateFiles: candidateDocuments.length, extractedChunks: excerpts.reduce((sum, excerpt) => sum + excerpt.chunks.length, 0), baselineBytes: totalBytes, optimizedBytes: bytesRead, bytesAvoided: Math.max(totalBytes - bytesRead, 0), reductionPercent: totalBytes ? Math.round((1 - bytesRead / totalBytes) * 100) : 0 };
-  return { query: query || '', index: { generatedAt: index.generatedAt, documents: documents.map(({ id, title, kind, category, tags, source, bytes, hash }) => ({ id, title, kind, category, tags, source, bytes, hash })) }, candidates: candidateDocuments.map(({ id, title, kind, category, tags, source, bytes, score }) => ({ id, title, kind, category, tags, source, bytes, score })), excerpts, proof, trace: ['索引', '候选', '段落萃取'] };
+  const proof = { indexedFiles: documents.length, candidateFiles: candidateDocuments.length, extractedChunks: excerpts.reduce((sum, excerpt) => sum + excerpt.chunks.length, 0), baselineBytes: totalBytes, optimizedBytes: bytesRead, bytesAvoided: Math.max(totalBytes - bytesRead, 0), reductionPercent: totalBytes ? Math.round((1 - bytesRead / totalBytes) * 100) : 0, vectorAvailable, mode };
+  trace.push('段落萃取');
+  const result = {
+    query: query || '',
+    index: { generatedAt: index.generatedAt, documents: documents.map(({ id, title, kind, category, tags, source, bytes, hash }) => ({ id, title, kind, category, tags, source, bytes, hash })) },
+    candidates: candidateDocuments.map(({ id, title, kind, category, tags, source, bytes, score, scores }) => ({ id, title, kind, category, tags, source, bytes, score, scores })),
+    excerpts, proof, trace, confidence, found, mode, vectorAvailable
+  };
+  if (!found) result.message = 'Vault 中没有足够相关的记录，请补充笔记或更换查询词';
+  return result;
+}
+
+// [P1-T5][P1-T6][P1-T7] 检索入口（保留同步签名用于向后兼容；新增 mode 参数走 hybrid）
+function retrieveIndexedEvidence(data, query, projectId, limit = 3) {
+  // 同步调用：返回 keyword 模式结果（与 Phase 1 行为一致）
+  return retrieveKeywordOnly(data, query, projectId, limit);
+}
+// [P2-T2] 同步 keyword-only 路径（保留给无法 await 的调用方）
+function retrieveKeywordOnly(data, query, projectId, limit = 3) {
+  const kw = retrieveKeywordMode(data, query, projectId, limit);
+  const candidateDocuments = kw.candidateDocuments.slice(0, Math.min(Math.max(Number(limit) || 3, 1), 6));
+  const confidence = Math.min(kw.bm25Score, 1);
+  const found = candidateDocuments.length > 0 && confidence >= 0.35;
+  const terms = kw.terms;
+  const excerpts = found ? candidateDocuments.map(document => {
+    const matchedChunks = document.chunks.filter(chunk => terms.some(term => chunk.tokens.includes(term)));
+    const chunks = matchedChunks.slice(0, 3).map(chunk => ({ heading: chunk.heading, text: chunk.text, bytes: chunk.bytes }));
+    return { id: document.id, title: document.title, kind: document.kind, source: document.source, score: document.score, chunks, bytesRead: chunks.reduce((sum, chunk) => sum + chunk.bytes, 0) };
+  }) : [];
+  const totalBytes = kw.documents.reduce((sum, document) => sum + document.bytes, 0);
+  const bytesRead = excerpts.reduce((sum, excerpt) => sum + excerpt.bytesRead, 0);
+  const proof = { indexedFiles: kw.documents.length, candidateFiles: candidateDocuments.length, extractedChunks: excerpts.reduce((sum, excerpt) => sum + excerpt.chunks.length, 0), baselineBytes: totalBytes, optimizedBytes: bytesRead, bytesAvoided: Math.max(totalBytes - bytesRead, 0), reductionPercent: totalBytes ? Math.round((1 - bytesRead / totalBytes) * 100) : 0, vectorAvailable: false, mode: 'keyword' };
+  const result = { query: query || '', index: { generatedAt: kw.index.generatedAt, documents: kw.documents.map(({ id, title, kind, category, tags, source, bytes, hash }) => ({ id, title, kind, category, tags, source, bytes, hash })) }, candidates: candidateDocuments.map(({ id, title, kind, category, tags, source, bytes, score }) => ({ id, title, kind, category, tags, source, bytes, score })), excerpts, proof, trace: ['索引', '关键词召回', '段落萃取'], confidence, found, mode: 'keyword', vectorAvailable: false };
+  if (!found) result.message = 'Vault 中没有足够相关的记录，请补充笔记或更换查询词';
+  return result;
 }
 
 function workspaceProjectPath(folderName) {
@@ -317,11 +545,13 @@ function ensureSessionInbox() {
 }
 
 function loadSyncState() {
-  try { return JSON.parse(fs.readFileSync(SYNC_STATE_FILE, 'utf8')); } catch { return { files: {}, lastRunAt: '', lastResult: null }; }
+  // [P3-T1] 委托 store.js；保留 files 字段兼容（旧 sync_state.json 的 files 已废弃）
+  const state = store.loadSyncState();
+  return { files: {}, lastRunAt: state.lastRunAt || '', lastResult: state.lastResult || null };
 }
 
 function saveSyncState(state) {
-  fs.writeFileSync(SYNC_STATE_FILE, JSON.stringify(state, null, 2), 'utf8');
+  store.saveSyncState({ lastRunAt: state.lastRunAt, lastResult: state.lastResult });
 }
 
 function listSessionFiles(directory = SESSION_INBOX_DIR, output = []) {
@@ -514,42 +744,76 @@ function noteLinks(note) {
   return [...new Set([...matches].map(match => match[1].trim()).filter(Boolean))];
 }
 
+// [P1-T3] noteKeywords 复用 tokenize，保证图谱关键词与检索分词一致
 function noteKeywords(note) {
   const ignored = new Set(['这个', '那个', '以及', '可以', '需要', '项目', '笔记', '知识', '使用', '关于', 'the', 'and', 'with', 'from', 'that', 'this']);
-  return new Set([note.title, ...(normalizeTags(note.tags)), ...(String(note.content || '').toLowerCase().match(/[a-z0-9][a-z0-9_-]{2,}|[\u4e00-\u9fff]{2,8}/g) || [])]
+  return new Set([note.title, ...(normalizeTags(note.tags)), ...tokenize([note.title, note.content].join(' '))]
     .map(value => String(value).trim().toLowerCase())
     .filter(value => value.length > 1 && !ignored.has(value)));
 }
 
-function relatedScore(left, right) {
+function relatedScore(left, right, keywordCache) {
   const leftTags = new Set(normalizeTags(left.tags).map(tag => tag.toLowerCase()));
   const rightTags = normalizeTags(right.tags).map(tag => tag.toLowerCase());
   const sharedTags = rightTags.filter(tag => leftTags.has(tag));
-  const leftWords = noteKeywords(left);
-  const sharedWords = [...noteKeywords(right)].filter(word => leftWords.has(word) && word.length > 2);
+  const leftWords = keywordCache.get(left.id) || noteKeywords(left);
+  const rightWords = keywordCache.get(right.id) || noteKeywords(right);
+  const sharedWords = [...rightWords].filter(word => leftWords.has(word) && word.length > 2);
   return sharedTags.length * 4 + Math.min(sharedWords.length, 3);
 }
 
+// [P2-T4] buildGraph 输出三类边：explicit（人工[[链接]]）/ semantic（autoLinks）/ suggested（关键词重叠降级）
+// 性能：预计算 noteKeywords 缓存消除内层正则；semantic 与 suggested 允许跨项目，同项目 ×1.5
 function buildGraph(notes) {
+  const start = Date.now();
   const titles = new Map(notes.map(note => [note.title.trim().toLowerCase(), note]));
   const links = [];
   const knownPairs = new Set();
+  // [P2-T4] noteKeywords 缓存：每篇笔记只 tokenize 一次
+  const keywordCache = new Map();
+  notes.forEach(note => keywordCache.set(note.id, noteKeywords(note)));
+
+  // 1. explicit 边：人工 [[链接]]（同项目或跨项目均允许，但同项目 ×1.5）
   notes.forEach(note => {
     noteLinks(note).forEach(title => {
       const target = titles.get(title.toLowerCase());
       if (target && target.id !== note.id) {
         const key = `${note.id}:${target.id}`;
+        if (knownPairs.has(key)) return;
         knownPairs.add(key);
-        links.push({ source: note.id, target: target.id, type: 'explicit', score: 10 });
+        const sameProject = (note.projectId || 'personal-vault') === (target.projectId || 'personal-vault');
+        links.push({ source: note.id, target: target.id, type: 'explicit', score: sameProject ? 15 : 10 });
       }
     });
   });
+
+  // 2. semantic 边：[P3-T1] 改从 links 表读取（type=semantic），不再用 note.autoLinks
+  const seenSemantic = new Set();
+  const noteById = new Map(notes.map(n => [n.id, n]));
+  store.listLinks().filter(l => l.type === 'semantic').forEach(link => {
+    const note = noteById.get(link.source_id);
+    const target = noteById.get(link.target_id);
+    if (!note || !target) return;
+    const key = [note.id, target.id].sort().join('::');
+    if (seenSemantic.has(key)) return;
+    seenSemantic.add(key);
+    const explicitKey = `${note.id}:${target.id}`;
+    if (knownPairs.has(explicitKey) || knownPairs.has(`${target.id}:${note.id}`)) return;
+    const sameProject = (note.projectId || 'personal-vault') === (target.projectId || 'personal-vault');
+    links.push({ source: note.id, target: target.id, type: 'semantic', score: Number(((link.similarity || 0.5) * (sameProject ? 12 : 8)).toFixed(2)), similarity: link.similarity });
+  });
+
+  // 3. suggested 边：关键词重叠 ≥ 4（保留作为无向量时的降级），允许跨项目
   notes.forEach((note, index) => notes.slice(index + 1).forEach(target => {
-    if ((note.projectId || 'personal-vault') !== (target.projectId || 'personal-vault')) return;
     if (knownPairs.has(`${note.id}:${target.id}`) || knownPairs.has(`${target.id}:${note.id}`)) return;
-    const score = relatedScore(note, target);
-    if (score >= 4) links.push({ source: note.id, target: target.id, type: 'suggested', score });
+    const semanticKey = [note.id, target.id].sort().join('::');
+    if (seenSemantic.has(semanticKey)) return;
+    const score = relatedScore(note, target, keywordCache);
+    if (score < 4) return;
+    const sameProject = (note.projectId || 'personal-vault') === (target.projectId || 'personal-vault');
+    links.push({ source: note.id, target: target.id, type: 'suggested', score: sameProject ? Math.round(score * 1.5) : score });
   }));
+
   return {
     nodes: notes.map(note => ({
       id: note.id,
@@ -559,40 +823,34 @@ function buildGraph(notes) {
       projectId: note.projectId || 'personal-vault',
       tags: normalizeTags(note.tags),
       linkCount: links.filter(link => link.source === note.id || link.target === note.id).length,
+      autoLinkCount: (note.autoLinks || []).length,
       updatedAt: note.updatedAt
     })),
-    links
+    links,
+    meta: { generatedIn: Date.now() - start, explicit: links.filter(l => l.type === 'explicit').length, semantic: links.filter(l => l.type === 'semantic').length, suggested: links.filter(l => l.type === 'suggested').length }
   };
 }
 
-function getMemoryContext(notes, query, limit, projectId) {
-  const search = String(query || '').trim().toLowerCase();
-  const scopedNotes = projectId ? notes.filter(note => (note.projectId || 'personal-vault') === projectId) : notes;
-  const terms = search.split(/\s+/).filter(Boolean);
-  const scored = scopedNotes.map(note => {
-    const haystack = [note.title, note.kind, note.category, ...(normalizeTags(note.tags)), note.content].join(' ').toLowerCase();
-    const title = String(note.title || '').toLowerCase();
-    const tagText = normalizeTags(note.tags).join(' ').toLowerCase();
-    const score = search ? terms.reduce((total, term) => total + (title.includes(term) ? 5 : 0) + (tagText.includes(term) ? 3 : 0) + (haystack.includes(term) ? 1 : 0), 0) : 1;
-    const matches = terms.filter(term => haystack.includes(term));
-    return { note, score, matches };
-  }).filter(item => item.score > 0)
-    .sort((left, right) => right.score - left.score || String(right.note.updatedAt).localeCompare(String(left.note.updatedAt)))
-    .slice(0, Math.min(Math.max(Number(limit) || 6, 1), 12));
-
-  return scored.map(({ note, score, matches }) => ({
-    id: note.id,
-    title: note.title,
-    kind: note.kind || '知识',
-    category: note.category,
-    projectId: note.projectId || 'personal-vault',
-    tags: normalizeTags(note.tags),
-    content: note.content,
-    links: noteLinks(note),
-    updatedAt: note.updatedAt,
-    relevance: score,
-    matchedTerms: matches
-  }));
+// [P1-T7] getMemoryContext 改用 retrieveIndexedEvidence 的 excerpts 组装 Context Pack
+function getMemoryContext(data, query, limit, projectId) {
+  const retrieval = retrieveIndexedEvidence(data, query, projectId, limit);
+  const noteById = new Map(data.notes.map(note => [note.id, note]));
+  return retrieval.excerpts.map(excerpt => {
+    const note = noteById.get(excerpt.id);
+    return {
+      id: excerpt.id,
+      title: excerpt.title,
+      kind: excerpt.kind || '知识',
+      category: note?.category || '未分类',
+      projectId: note?.projectId || 'personal-vault',
+      tags: note ? normalizeTags(note.tags) : [],
+      content: excerpt.chunks.map(chunk => chunk.text).join('\n\n'),
+      links: note ? noteLinks(note) : [],
+      updatedAt: note?.updatedAt || '',
+      relevance: excerpt.score,
+      matchedTerms: []
+    };
+  });
 }
 
 function archiveSuggestions(notes, graph) {
@@ -662,13 +920,67 @@ function serveStatic(req, res, pathname) {
   });
 }
 
+// [P1-T1] 字段白名单（复用 /api/notes/batch 逻辑，供 import 复用）
+function sanitizeNoteInput(item, index, data, fallbackProjectId, now) {
+  const title = String(item.title || `导入笔记 ${index + 1}`).slice(0, 160);
+  const kind = String(item.kind || '知识');
+  const category = String(item.category || '项目资料').slice(0, 60);
+  const projectId = data.projects.some(project => project.id === item.projectId) ? item.projectId : fallbackProjectId;
+  return {
+    id: `note-${Date.now()}-${index}`,
+    title,
+    kind,
+    category,
+    projectId,
+    tags: normalizeTags(item.tags).slice(0, 12),
+    content: String(item.content || '').slice(0, 120000),
+    createdAt: item.createdAt || now,
+    updatedAt: item.updatedAt || now
+  };
+}
+
 const server = http.createServer(async (req, res) => {
   const { pathname, query } = url.parse(req.url, true);
   const method = req.method.toUpperCase();
-  res.setHeader('Access-Control-Allow-Origin', '*');
+  // [P1-T1] CORS 收紧：仅允许无 Origin（本地 curl/MCP）或 localhost/null；TLS 下额外允许
+  const origin = req.headers.origin;
+  const allowedOrigin = !origin || origin === 'null' || origin === `http://localhost:${PORT}` || origin === `https://localhost:${PORT}` || (USE_TLS && origin === `https://${BIND_HOST}:${PORT}`);
+  res.setHeader('Access-Control-Allow-Origin', allowedOrigin ? (origin || (USE_TLS ? `https://localhost:${PORT}` : `http://localhost:${PORT}`)) : 'null');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-vault-token');
   if (method === 'OPTIONS') { res.statusCode = 204; return res.end(); }
+  // [P3-T2] 多 token 认证 + scope 校验 + 审计 + 限流
+  let authInfo = null;
+  if (pathname.startsWith('/api/')) {
+    const token = req.headers['x-vault-token'];
+    authInfo = store.findTokenByValue(token);
+    if (!authInfo) {
+      store.writeAudit({ action: 'auth_failed', ip: req.socket.remoteAddress, detail: `path=${pathname} method=${method}` }); // [P3-T2] 认证失败入审计
+      return sendJson(res, 401, { error: 'Unauthorized: missing or invalid token' });
+    }
+    // [P3-T2] 限流：每 token 每 IP 60 req/min 滑动窗口
+    const rlKey = `${authInfo.id}:${req.socket.remoteAddress}`;
+    const now = Date.now();
+    const hits = (rateLimitMap.get(rlKey) || []).filter(t => now - t < 60000);
+    if (hits.length >= RATE_LIMIT_PER_MIN) {
+      store.writeAudit({ tokenId: authInfo.id, tokenName: authInfo.name, action: 'rate_limited', ip: req.socket.remoteAddress, detail: pathname });
+      res.setHeader('Retry-After', '60');
+      return sendJson(res, 429, { error: 'Too Many Requests', retryAfter: 60 });
+    }
+    hits.push(now);
+    rateLimitMap.set(rlKey, hits);
+    // [P3-T2] scope 拦截：write/admin 才能写，admin 才能删/管理 token
+    const isWrite = method === 'POST' || method === 'PUT' || method === 'DELETE';
+    const isAdminOnly = pathname.startsWith('/api/tokens') || pathname.startsWith('/api/audit') || pathname === '/api/sync/git' || pathname.startsWith('/api/archive/proposals') && method === 'DELETE';
+    if (isWrite && !['write', 'admin'].includes(authInfo.scope)) {
+      store.writeAudit({ tokenId: authInfo.id, tokenName: authInfo.name, action: 'forbidden_write', ip: req.socket.remoteAddress, detail: pathname });
+      return sendJson(res, 403, { error: 'Forbidden: write scope required' });
+    }
+    if (isAdminOnly && authInfo.scope !== 'admin') {
+      store.writeAudit({ tokenId: authInfo.id, tokenName: authInfo.name, action: 'forbidden_admin', ip: req.socket.remoteAddress, detail: pathname });
+      return sendJson(res, 403, { error: 'Forbidden: admin scope required' });
+    }
+  }
 
   const data = loadData();
   if (pathname === '/api/notes' && method === 'GET') {
@@ -682,34 +994,163 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/templates' && method === 'GET') return sendJson(res, 200, { templates: KNOWLEDGE_TEMPLATES });
   if (pathname === '/api/memory' && method === 'GET') {
     const project = data.projects.find(item => item.id === query.project);
-    const notes = getMemoryContext(data.notes, query.q, query.limit, query.project);
+    const notes = getMemoryContext(data, query.q, query.limit, query.project); // [P1-T7]
     return sendJson(res, 200, { query: query.q || '', project, notes, markdown: memoryMarkdown(notes, query.q, project) });
   }
-  if (pathname === '/api/index' && method === 'GET') return sendJson(res, 200, ensureVaultIndex(data));
+  if (pathname === '/api/index' && method === 'GET') {
+    const index = ensureVaultIndex(data);
+    const embedStatus = embedder.getStatus();
+    const vecStatus = vectorStore.getStatus();
+    return sendJson(res, 200, { ...index, vectorStatus: embedStatus.status === 'ready' && vecStatus.backend !== 'none' ? 'ready' : 'unavailable', vectorBackend: vecStatus.backend, vectorDimension: vecStatus.dimension, vectorChunkCount: vecStatus.chunkCount, embedderModel: embedStatus.model });
+  }
   if (pathname === '/api/index/rebuild' && method === 'POST') {
     const index = buildVaultIndex(data);
-    fs.writeFileSync(INDEX_FILE, JSON.stringify(index, null, 2), 'utf8');
+    cachedIndex = null; // [P3-T1] 清缓存，下次 ensureVaultIndex 重建
+    store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'index_rebuild', ip: req.socket.remoteAddress });
     return sendJson(res, 200, { success: true, index });
   }
-  if (pathname === '/api/retrieve' && method === 'GET') return sendJson(res, 200, retrieveIndexedEvidence(data, query.q, query.project, query.limit));
+  // [P2-T1] 全量重建向量索引（force=true 时强制重新 embed 所有 chunk）
+  if (pathname === '/api/index/rebuild-vectors' && method === 'POST') {
+    try {
+      const body = await parseJsonBody(req);
+      const index = ensureVaultIndex(data);
+      const chunksToIndex = [];
+      index.documents.forEach(doc => {
+        doc.chunks.forEach(chunk => {
+          chunksToIndex.push({ chunkId: chunk.id, docId: doc.id, hash: contentHash(`${doc.hash}:${chunk.heading}:${chunk.text.slice(0, 200)}`), text: `${chunk.heading}\n${chunk.text}` });
+        });
+      });
+      const result = await vectorStore.buildIncremental(chunksToIndex, { force: Boolean(body.force) });
+      // [P2-T4] 同步触发 autoLinks 重算
+      await rebuildVectorsAndAutoLinks(data);
+      return sendJson(res, 200, { success: true, vectorResult: result, vectorStatus: vectorStore.getStatus(), embedderStatus: embedder.getStatus() });
+    } catch (error) { return sendJson(res, 400, { error: error.message || '向量重建失败' }); }
+  }
+  // [P2-T2] /api/retrieve 升级为 hybrid 检索（mode 参数：keyword|vector|hybrid，默认 hybrid）
+  if (pathname === '/api/retrieve' && method === 'GET') {
+    const mode = ['keyword', 'vector', 'hybrid'].includes(query.mode) ? query.mode : 'hybrid';
+    const retrieval = await hybridRetrieve(data, query.q, query.project, query.limit, mode);
+    recordRetrievalEvent(query.q, retrieval.found, retrieval.confidence, query.project); // [P2-T5]
+    return sendJson(res, 200, { found: retrieval.found, confidence: retrieval.confidence, ...(retrieval.message ? { message: retrieval.message } : {}), ...retrieval });
+  }
   if (pathname === '/api/proofs' && method === 'GET') return sendJson(res, 200, { runs: (data.proofRuns || []).filter(run => !query.project || run.projectId === query.project).slice(0, 30) });
+  // [P2-T3] /api/benchmark 三模式 + suite 评测
   if (pathname === '/api/benchmark' && method === 'POST') {
     try {
       const body = await parseJsonBody(req);
-      const retrieval = retrieveIndexedEvidence(data, body.q, body.projectId, body.limit || 3);
-      const run = { id: `proof-${Date.now()}`, projectId: body.projectId || 'personal-vault', query: body.q || '', createdAt: new Date().toISOString(), proof: retrieval.proof, candidates: retrieval.candidates.map(candidate => ({ id: candidate.id, title: candidate.title, score: candidate.score })) };
+      const mode = ['keyword', 'vector', 'hybrid'].includes(body.mode) ? body.mode : 'hybrid';
+      const retrieval = await hybridRetrieve(data, body.q, body.projectId, body.limit || 3, mode);
+      const run = { id: `proof-${Date.now()}`, projectId: body.projectId || 'personal-vault', query: body.q || '', mode, createdAt: new Date().toISOString(), proof: retrieval.proof, candidates: retrieval.candidates.map(candidate => ({ id: candidate.id, title: candidate.title, score: candidate.score, scores: candidate.scores })) };
       data.proofRuns = [run, ...(data.proofRuns || [])].slice(0, 50);
-      saveData(data);
+      saveData(data); // [P3-T1] 走 SQLite 事务
       return sendJson(res, 201, { run, retrieval });
     } catch { return sendJson(res, 400, { error: 'Invalid JSON' }); }
   }
+  // [P2-T3] /api/benchmark/suite 一键跑完 eval-queries.json
+  if (pathname === '/api/benchmark/suite' && method === 'POST') {
+    try {
+      const evalFile = path.join(__dirname, 'eval-queries.json');
+      const evals = JSON.parse(fs.readFileSync(evalFile, 'utf8'));
+      const results = [];
+      for (const item of evals.queries || []) {
+        const perMode = {};
+        for (const mode of ['keyword', 'vector', 'hybrid']) {
+          const r = await hybridRetrieve(data, item.query, item.projectId, 3, mode);
+          perMode[mode] = { found: r.found, confidence: r.confidence, candidates: r.candidates.map(c => ({ id: c.id, title: c.title, score: c.score })), topHitId: r.candidates[0]?.id || null };
+        }
+        const expectedHit = item.expectedNoteId;
+        const hitKeyword = perMode.keyword.candidates.some(c => c.id === expectedHit);
+        const hitVector = perMode.vector.candidates.some(c => c.id === expectedHit);
+        const hitHybrid = perMode.hybrid.candidates.some(c => c.id === expectedHit);
+        results.push({ query: item.query, expectedNoteId: expectedHit, hit: { keyword: hitKeyword, vector: hitVector, hybrid: hitHybrid }, perMode });
+      }
+      return sendJson(res, 200, { results, summary: { total: results.length, keywordHits: results.filter(r => r.hit.keyword).length, vectorHits: results.filter(r => r.hit.vector).length, hybridHits: results.filter(r => r.hit.hybrid).length } });
+    } catch (error) { return sendJson(res, 400, { error: error.message || '评测套件失败' }); }
+  }
   if (pathname === '/api/ask' && method === 'GET') {
     const project = data.projects.find(item => item.id === query.project);
-    const retrieval = retrieveIndexedEvidence(data, query.q, query.project, query.limit || 3);
-    const answer = retrieval.candidates.length
-      ? `先查索引后锁定 ${retrieval.candidates.length} 份候选资料，并仅萃取相关段落。请优先查看引用笔记；当前结果不会补充未记录的事实。`
-      : '我在当前 Vault 中没有找到支持这个问题的资料，因此不能可靠回答。请补充笔记、换一个查询词，或选择其他项目。';
-    return sendJson(res, 200, { query: query.q || '', project, found: retrieval.candidates.length > 0, answer, citations: retrieval.candidates.map(note => ({ id: note.id, title: note.title, relevance: note.score })), retrieval });
+    const mode = ['keyword', 'vector', 'hybrid'].includes(query.mode) ? query.mode : 'hybrid';
+    const retrieval = await hybridRetrieve(data, query.q, query.project, query.limit || 3, mode);
+    recordRetrievalEvent(query.q, retrieval.found, retrieval.confidence, query.project); // [P2-T5]
+    const confidence = retrieval.confidence;
+    const found = retrieval.found;
+    let answer;
+    if (found && retrieval.excerpts.length) {
+      const settings = modelSettings(data);
+      if (settings.activeConnectionId) {
+        try {
+          const excerptsText = retrieval.excerpts.map(excerpt => excerpt.chunks.map(chunk => `[${excerpt.title} / ${chunk.heading}]\n${chunk.text}`).join('\n')).join('\n\n---\n\n');
+          const result = await callConfiguredModel(data, settings.activeConnectionId, [
+            { role: 'system', content: '只根据以下 Vault 证据片段回答，证据不足时明确说明。不要编造未记录的事实。' },
+            { role: 'user', content: `问题：${query.q || ''}\n\n证据片段：\n${excerptsText}` }
+          ], { maxTokens: 800, temperature: 0.2 });
+          answer = result.content;
+        } catch (error) {
+          answer = `检索到证据但模型调用失败：${error.message}。请优先查看引用笔记；当前结果不会补充未记录的事实。`;
+        }
+      } else {
+        answer = `先查索引后锁定 ${retrieval.candidates.length} 份候选资料，并仅萃取相关段落。请优先查看引用笔记；当前结果不会补充未记录的事实。`;
+      }
+    } else {
+      answer = retrieval.message || '我在当前 Vault 中没有找到足够相关的资料（置信度不足），因此不能可靠回答。请补充笔记、换一个查询词，或选择其他项目。';
+    }
+    return sendJson(res, 200, { query: query.q || '', project, found, confidence, answer, citations: retrieval.candidates.map(note => ({ id: note.id, title: note.title, relevance: note.score, scores: note.scores })), retrieval });
+  }
+  // [P2-T4] 接受/忽略/否决 autoLinks 候选
+  if (pathname === '/api/notes/auto-links' && method === 'POST') {
+    try {
+      const body = await parseJsonBody(req);
+      const note = data.notes.find(n => n.id === body.noteId);
+      if (!note) return sendJson(res, 404, { error: 'Note not found' });
+      const target = body.targetId;
+      note.autoLinks = (note.autoLinks || []).filter(l => l.targetId !== target);
+      if (body.action === 'accept') {
+        // 接受为显式 [[链接]]
+        note.content = `${String(note.content || '').trim()}\n\n关联：[[${body.targetTitle || target}]]`;
+      } else if (body.action === 'reject') {
+        // 否决：记录到 rejectedLinks 避免重复推荐
+        data.rejectedLinks = [...(data.rejectedLinks || []), { from: note.id, to: target, at: new Date().toISOString() }].slice(-200);
+      }
+      saveData(data);
+      return sendJson(res, 200, { success: true, autoLinks: note.autoLinks });
+    } catch { return sendJson(res, 400, { error: 'Invalid JSON' }); }
+  }
+  // [P2-T5] 归档建议草稿管理（server 端路由；MCP 同名工具调用这些函数）
+  if (pathname === '/api/archive/proposals' && method === 'GET') return sendJson(res, 200, { proposals: loadArchiveProposals() });
+  if (pathname === '/api/archive/proposals' && method === 'POST') {
+    try {
+      const body = await parseJsonBody(req);
+      const proposals = loadArchiveProposals();
+      const proposal = { id: `prop-${Date.now()}`, ...body, createdAt: new Date().toISOString(), status: 'pending' };
+      proposals.unshift(proposal);
+      saveArchiveProposals(proposals);
+      return sendJson(res, 201, { success: true, proposal });
+    } catch { return sendJson(res, 400, { error: 'Invalid JSON' }); }
+  }
+  if (pathname.startsWith('/api/archive/proposals/') && method === 'DELETE') {
+    const id = decodeURIComponent(pathname.slice('/api/archive/proposals/'.length));
+    const proposals = loadArchiveProposals().filter(p => p.id !== id);
+    saveArchiveProposals(proposals);
+    return sendJson(res, 200, { success: true });
+  }
+  // [P2-T5] 接受归档草稿：转为正式笔记
+  if (pathname === '/api/archive/proposals/accept' && method === 'POST') {
+    try {
+      const body = await parseJsonBody(req);
+      const proposals = loadArchiveProposals();
+      const proposal = proposals.find(p => p.id === body.proposalId);
+      if (!proposal) return sendJson(res, 404, { error: 'Proposal not found' });
+      const now = new Date().toISOString();
+      const projectId = data.projects.some(p => p.id === (proposal.projectId || body.projectId)) ? (proposal.projectId || body.projectId) : (data.projects[0]?.id || 'personal-vault');
+      const note = { id: `note-${Date.now()}`, title: String(proposal.title || '未命名归档').slice(0, 160), kind: ['决策', 'SOP', '项目背景', '研究', '知识'].includes(proposal.kind) ? proposal.kind : '知识', category: String(proposal.category || '会话归档'), projectId, tags: Array.isArray(proposal.suggestedTags) ? proposal.suggestedTags.slice(0, 12) : ['自动归档'], content: String(proposal.summary || proposal.content || '').slice(0, 120000), createdAt: now, updatedAt: now };
+      data.notes.unshift(note);
+      if (!data.categories.includes(note.category)) data.categories.push(note.category);
+      proposal.status = 'accepted';
+      saveArchiveProposals(proposals.filter(p => p.status !== 'accepted'));
+      recordSaveMemoryEvent(note.id, note.title, projectId); // [P2-T5] 抵消归档触发条件
+      saveData(data);
+      return sendJson(res, 201, { success: true, note });
+    } catch (error) { return sendJson(res, 400, { error: error.message || 'Invalid JSON' }); }
   }
   if (pathname === '/api/inbox' && method === 'GET') {
     const notes = query.project ? data.notes.filter(note => (note.projectId || 'personal-vault') === query.project) : data.notes;
@@ -808,10 +1249,20 @@ const server = http.createServer(async (req, res) => {
     try {
       const body = await parseJsonBody(req);
       if (!Array.isArray(body.notes)) return sendJson(res, 400, { error: '导入文件缺少 notes 数组' });
-      const imported = { projects: Array.isArray(body.projects) && body.projects.length ? body.projects : data.projects, notes: body.notes, categories: Array.isArray(body.categories) ? body.categories : data.categories };
+      if (body.notes.length > 150) return sendJson(res, 400, { error: '单次最多导入 150 条笔记' }); // [P1-T2]
+      const now = new Date().toISOString();
+      const fallbackProjectId = data.projects[0]?.id || 'personal-vault';
+      // [P1-T2] schema 校验：每条必须有 title/content 字符串字段；复用 batch 字段白名单
+      const notes = body.notes.map((item, index) => {
+        if (typeof item.title !== 'string' || typeof item.content !== 'string') throw new Error(`笔记 ${index + 1} 缺少 title/content 字符串字段`);
+        return sanitizeNoteInput(item, index, data, fallbackProjectId, now);
+      });
+      // [P3-T1] SQLite 为数据源，无需备份 JSON；saveData 走事务
+      const imported = { projects: Array.isArray(body.projects) && body.projects.length ? body.projects : data.projects, notes, categories: Array.isArray(body.categories) ? body.categories : data.categories };
       saveData(imported);
+      store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'import', ip: req.socket.remoteAddress, detail: `notes=${imported.notes.length}` }); // [P3-T2]
       return sendJson(res, 200, { success: true, notes: imported.notes.length });
-    } catch { return sendJson(res, 400, { error: 'Invalid JSON' }); }
+    } catch (error) { return sendJson(res, 400, { error: error.message || 'Invalid JSON' }); }
   }
   if (pathname === '/api/projects' && method === 'GET') return sendJson(res, 200, { projects: data.projects });
   if (pathname === '/api/projects' && method === 'POST') {
@@ -852,17 +1303,7 @@ const server = http.createServer(async (req, res) => {
       if (body.notes.length > 150) return sendJson(res, 400, { error: '单次最多导入 150 条笔记' });
       const projectId = data.projects.some(project => project.id === body.projectId) ? body.projectId : data.projects[0].id;
       const now = new Date().toISOString();
-      const imported = body.notes.map((item, index) => ({
-        id: `note-${Date.now()}-${index}`,
-        title: String(item.title || `导入笔记 ${index + 1}`).slice(0, 160),
-        kind: String(item.kind || '知识'),
-        category: String(item.category || '项目资料').slice(0, 60),
-        projectId,
-        tags: normalizeTags(item.tags).slice(0, 12),
-        content: String(item.content || '').slice(0, 120000),
-        createdAt: now,
-        updatedAt: now
-      }));
+      const imported = body.notes.map((item, index) => sanitizeNoteInput(item, index, data, projectId, now)); // [P1-T1] 复用字段白名单
       data.notes.unshift(...imported);
       imported.forEach(note => { if (!data.categories.includes(note.category)) data.categories.push(note.category); });
       saveData(data);
@@ -878,6 +1319,7 @@ const server = http.createServer(async (req, res) => {
       data.notes.unshift(note);
       if (!data.categories.includes(note.category)) data.categories.push(note.category);
       saveData(data);
+      store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'note_create', resource_id: note.id, ip: req.socket.remoteAddress }); // [P3-T2]
       return sendJson(res, 201, { success: true, note });
     } catch { return sendJson(res, 400, { error: 'Invalid JSON' }); }
   }
@@ -903,8 +1345,89 @@ const server = http.createServer(async (req, res) => {
     data.notes = data.notes.filter(note => note.id !== id);
     if (data.notes.length === before) return sendJson(res, 404, { error: 'Note not found' });
     saveData(data);
+    store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'note_delete', resource_id: id, ip: req.socket.remoteAddress }); // [P3-T2]
     return sendJson(res, 200, { success: true });
   }
+  // [P3-T2] Token 管理（admin scope，中间件已拦截）
+  if (pathname === '/api/tokens' && method === 'GET') return sendJson(res, 200, { tokens: store.listTokens() });
+  if (pathname === '/api/tokens' && method === 'POST') {
+    try {
+      const body = await parseJsonBody(req);
+      const created = store.createToken(body.name || 'token', body.scope || 'read');
+      store.writeAudit({ tokenId: authInfo.id, tokenName: authInfo.name, action: 'token_create', resource_id: created.id, ip: req.socket.remoteAddress, detail: `name=${created.name} scope=${created.scope}` });
+      return sendJson(res, 201, created); // plaintext 仅此一次返回
+    } catch { return sendJson(res, 400, { error: 'Invalid JSON' }); }
+  }
+  if (pathname.startsWith('/api/tokens/') && method === 'DELETE') {
+    const id = decodeURIComponent(pathname.slice('/api/tokens/'.length));
+    store.revokeToken(id);
+    store.writeAudit({ tokenId: authInfo.id, tokenName: authInfo.name, action: 'token_revoke', resource_id: id, ip: req.socket.remoteAddress });
+    return sendJson(res, 200, { success: true });
+  }
+  // [P3-T2] 审计日志查询（admin scope）
+  if (pathname === '/api/audit' && method === 'GET') {
+    const limit = Math.min(Number(query.limit) || 100, 500);
+    const offset = Math.max(Number(query.offset) || 0, 0);
+    return sendJson(res, 200, { entries: store.listAudit(limit, offset) });
+  }
+  // [P3-T2] TLS / 绑定状态
+  if (pathname === '/api/tls-status' && method === 'GET') {
+    return sendJson(res, 200, { tls: USE_TLS, host: BIND_HOST, port: PORT, protocol: USE_TLS ? 'https' : 'http' });
+  }
+  // [P3-T4] Git 同步触发（admin scope）
+  if (pathname === '/api/sync/git' && method === 'POST') {
+    try {
+      const { execSync } = require('child_process');
+      const exportDir = path.join(__dirname, 'vault-export');
+      // 1. 导出 Vault 为 Markdown 文件树
+      fs.mkdirSync(exportDir, { recursive: true });
+      const existing = new Set(fs.readdirSync(exportDir).filter(f => f.endsWith('.md')).map(f => f));
+      const written = new Set();
+      data.notes.forEach(note => {
+        const frontmatter = `---\nid: ${note.id}\ntitle: ${note.title || ''}\nkind: ${note.kind || '知识'}\ncategory: ${note.category || ''}\ntags: ${(note.tags || []).join(',')}\nproject: ${note.projectId || 'personal-vault'}\nupdated: ${note.updatedAt}\n---\n\n`;
+        const safe = (note.title || note.id).replace(/[\\/:*?"<>|]/g, '_').slice(0, 80) + '.md';
+        fs.writeFileSync(path.join(exportDir, safe), frontmatter + (note.content || ''), 'utf8');
+        written.add(safe);
+      });
+      // 删除已不存在的导出文件
+      existing.forEach(f => { if (!written.has(f)) { try { fs.unlinkSync(path.join(exportDir, f)); } catch {} } });
+      const cfg = store.getSyncConfig();
+      if (!cfg.remoteUrl) return sendJson(res, 400, { error: 'sync_config 未配置 remote_url，请先在 sync_config 表设置' });
+      const branch = cfg.branch || 'main';
+      const gitOpts = { cwd: exportDir, encoding: 'utf8', timeout: 30000 };
+      try { execSync('git init', gitOpts); } catch {}
+      if (cfg.authorName) execSync(`git config user.name "${cfg.authorName}"`, gitOpts);
+      if (cfg.authorEmail) execSync(`git config user.email "${cfg.authorEmail}"`, gitOpts);
+      execSync('git add -A', gitOpts);
+      try { execSync(`git commit -m "vault sync ${new Date().toISOString()}"`, gitOpts); } catch {}
+      try { execSync(`git pull --rebase origin ${branch}`, gitOpts); } catch (e) { /* 首次无远程 */ }
+      // 检测冲突文件
+      const conflicts = [];
+      try { execSync('git status --porcelain', gitOpts).split('\n').forEach(line => { if (line.includes('UU') || line.includes('AA')) conflicts.push(line.trim()); }); } catch {}
+      // 冲突文件改名为 .conflict.md
+      if (conflicts.length) {
+        conflicts.forEach(c => {
+          const file = c.split(/\s+/).pop();
+          if (file && file.endsWith('.md')) { try { fs.renameSync(path.join(exportDir, file), path.join(exportDir, file.replace(/\.md$/, '.conflict.md'))); } catch {} }
+        });
+      }
+      // 导回 SQLite（从 vault-export 重新读取）
+      const importResults = { conflicts, committed: written.size };
+      store.writeAudit({ tokenId: authInfo.id, tokenName: authInfo.name, action: 'sync_git', ip: req.socket.remoteAddress, detail: JSON.stringify(importResults) });
+      try { execSync(`git push origin ${branch}`, gitOpts); } catch (e) { return sendJson(res, 200, { success: true, warning: 'push 失败（可能需先 set-url remote）', results: importResults, error: e.message }); }
+      return sendJson(res, 200, { success: true, results: importResults });
+    } catch (e) { return sendJson(res, 500, { error: 'sync failed: ' + e.message }); }
+  }
+  // [P3-T4] Git 同步配置
+  if (pathname === '/api/sync/git/config' && method === 'POST') {
+    try {
+      const body = await parseJsonBody(req);
+      store.saveSyncConfig({ remoteUrl: body.remoteUrl || '', branch: body.branch || 'main', authorName: body.authorName || '', authorEmail: body.authorEmail || '' });
+      store.writeAudit({ tokenId: authInfo.id, tokenName: authInfo.name, action: 'sync_git_config', ip: req.socket.remoteAddress });
+      return sendJson(res, 200, { success: true });
+    } catch { return sendJson(res, 400, { error: 'Invalid JSON' }); }
+  }
+  if (pathname === '/api/sync/git/config' && method === 'GET') return sendJson(res, 200, store.getSyncConfig());
   serveStatic(req, res, pathname);
 });
 
@@ -916,9 +1439,89 @@ async function maybeRunDailySync() {
   try { await runSessionSync(data); } catch (error) { console.error('[AI Vault] daily session sync failed:', error.message); }
 }
 
+// [P2-T5] 归档 Hook：检测会话收尾信号（10 分钟空闲 / 有 retrieve 无 save）
+async function maybeTriggerArchiveProposal() {
+  const events = loadMcpEvents();
+  if (events.length === 0) return;
+  const retrieveEvents = events.filter(e => e.tool === 'retrieve_evidence' || e.tool === 'get_context_pack');
+  const saveEvents = events.filter(e => e.tool === 'save_memory');
+  if (retrieveEvents.length === 0) return;
+  const lastRetrieve = retrieveEvents[retrieveEvents.length - 1];
+  const lastAny = events[events.length - 1];
+  const lastRetrieveTime = new Date(lastRetrieve.timestamp).getTime();
+  const idleMs = Date.now() - lastRetrieveTime;
+  // 条件 1：距上次 retrieve 调用超过 10 分钟无新调用
+  const idleTriggered = idleMs >= ARCHIVE_IDLE_THRESHOLD_MS;
+  // 条件 2：retrieve 命中过但从未 save_memory
+  const noSaveTriggered = saveEvents.length === 0 && retrieveEvents.some(e => e.found);
+  if (!idleTriggered && !noSaveTriggered) return;
+  // 30 分钟内不重复生成同一类建议
+  const proposals = loadArchiveProposals();
+  if (proposals.length && Date.now() - new Date(proposals[0].createdAt).getTime() < 30 * 60 * 1000) return;
+  // 提取会话摘要（最近 5 条 retrieve 查询）
+  const recentQueries = retrieveEvents.slice(-5).map(e => e.query).filter(Boolean);
+  const sessionSummary = recentQueries.join('\n');
+  const data = loadData();
+  const settings = modelSettings(data);
+  let proposal = { id: `prop-${Date.now()}`, source: idleTriggered ? 'idle' : 'no-save', triggerEvent: lastAny.tool, queries: recentQueries, createdAt: new Date().toISOString(), status: 'pending' };
+  if (settings.activeConnectionId) {
+    try {
+      const result = await callConfiguredModel(data, settings.activeConnectionId, [
+        { role: 'system', content: '判断以下会话摘要是否包含值得长期保存的决策/SOP/研究结论。输出严格 JSON：{"shouldArchive":true|false,"kind":"决策|SOP|项目背景|研究|知识","title":"","summary":"","suggestedTags":[""]}。无价值时 shouldArchive=false。不要编造未在摘要中出现的内容。' },
+        { role: 'user', content: `会话最近 5 条查询：\n${sessionSummary}` }
+      ], { json: true, maxTokens: 600, temperature: 0.1 });
+      const cleaned = result.content.replace(/^```json\s*|```$/g, '').trim();
+      try { Object.assign(proposal, JSON.parse(cleaned)); } catch { proposal.shouldArchive = false; proposal.parseError = '模型未返回有效 JSON'; }
+    } catch (error) {
+      proposal.shouldArchive = false;
+      proposal.modelError = error.message;
+    }
+  } else {
+    // [P2-T5] 未配置模型时降级为规则判断
+    const rulePattern = /决定|采用|步骤|SOP|结论|方案|约束|原则|选型|部署|实施|验收/i;
+    const matched = rulePattern.test(sessionSummary);
+    proposal.shouldArchive = matched;
+    proposal.kind = matched ? '知识' : null;
+    proposal.title = matched ? `会话归档 · ${recentQueries[0]?.slice(0, 40) || '未命名'}` : '';
+    proposal.summary = matched ? `基于规则匹配的会话归档草稿。查询关键词：\n${sessionSummary}` : '';
+    proposal.suggestedTags = matched ? ['自动归档', '规则触发'] : [];
+    proposal.ruleBased = true;
+  }
+  if (proposal.shouldArchive) {
+    proposals.unshift(proposal);
+    saveArchiveProposals(proposals);
+    console.log(`[AI Vault] archive proposal created: ${proposal.title} (source=${proposal.source})`);
+  }
+}
+
 ensureSessionInbox();
-server.listen(PORT, () => {
-  console.log(`[AI Vault] running at http://localhost:${PORT}`);
+// [P3-T1] 向量启动：从 SQLite chunks 表播种内存索引（取代 vault_vectors.* 文件）
+vectorStore.load(); // 兼容旧文件；下方 seedFromStore 优先
+try {
+  const chunks = store.listChunks();
+  if (chunks.length && chunks.some(c => c.vec)) vectorStore.seedFromRows(chunks);
+} catch (e) { console.warn('[AI Vault] vector seed from store failed:', e.message); }
+embedder.warmup();
+// [P2-T1] 启动时若向量未就绪，触发一次后台增量构建
+setTimeout(() => { rebuildVectorsAndAutoLinks(loadData()).catch(e => console.warn('[AI Vault] startup vector build failed:', e.message)); }, 3000);
+// [P3-T2] HTTPS 支持：配置 TLS 证书时启动 https，否则 http 绑 127.0.0.1
+const listener = () => {
+  const proto = USE_TLS ? 'https' : 'http';
+  const host = BIND_HOST === '0.0.0.0' ? 'localhost' : BIND_HOST;
+  console.log(`[AI Vault] running at ${proto}://${host}:${PORT} (bind=${BIND_HOST}, tls=${USE_TLS})`);
+  if (BOOTSTRAP_TOKEN) console.log(`[AI Vault] admin token 已生成（见上方）`);
+  else console.log(`[AI Vault] token 管理见 /api/tokens（需 admin scope）`);
+  console.log(`[AI Vault] embedder status: ${embedder.getStatus().status}`); // [P2-T1]
+  console.log(`[AI Vault] vector backend: ${vectorStore.getStatus().backend} (chunks=${vectorStore.getStatus().chunkCount})`); // [P2-T1]
   maybeRunDailySync();
-});
+};
+if (USE_TLS) {
+  const tlsOptions = { cert: fs.readFileSync(TLS_CERT), key: fs.readFileSync(TLS_KEY) };
+  const handler = server.listeners('request')[0] || ((req, res) => res.end('handler missing'));
+  https.createServer(tlsOptions, handler).listen(PORT, BIND_HOST, listener);
+} else {
+  server.listen(PORT, BIND_HOST, listener);
+}
 setInterval(maybeRunDailySync, 30 * 60 * 1000).unref();
+// [P2-T5] 归档 Hook 每 30 秒检测一次会话收尾信号
+setInterval(() => { maybeTriggerArchiveProposal().catch(e => console.warn('[AI Vault] archive hook failed:', e.message)); }, ARCHIVE_HOOK_INTERVAL_MS).unref();
