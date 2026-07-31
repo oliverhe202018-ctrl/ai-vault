@@ -1,0 +1,23 @@
+# Dependencies and build output
+node_modules/
+dist/
+build/
+coverage/
+
+# Local Vault content, generated indexes, and sync state
+vault_data.json
+vault_index.json
+sync_state.json
+session-inbox/
+data.json
+
+# Credentials and machine-local configuration
+vault_secrets.json
+.env
+.env.*
+!.env.example
+
+# Logs and operating-system files
+*.log
+.DS_Store
+Thumbs.db
