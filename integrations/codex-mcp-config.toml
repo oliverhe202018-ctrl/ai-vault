@@ -1,0 +1,54 @@
+# [P3-T5] Codex CLI MCP 配置示例
+#
+# 将以下 [mcp_servers.ai_vault] 段落合并到：
+#   C:\Users\<你的用户名>\.codex\config.toml
+#
+# 前置条件：
+#   1. 启动 AI Vault 服务：node d:/project/ai-vault/server.js
+#   2. 获取 admin token（首次启动时控制台打印，或通过 /api/tokens 创建）
+#   3. 将 token 填入下方 AI_VAULT_TOKEN
+#
+# Token Scope 说明：
+#   - read  scope：仅检索（search_vault / retrieve_evidence / get_context_pack）
+#   - write scope：可写笔记（save_memory / propose_archive）
+#   - admin scope：可管理 token / 审计日志 / 索引重建
+#   Codex 作为 Agent 需要检索 + 归档，建议使用 write scope。
+
+[mcp_servers.ai_vault]
+
+# Node.js 启动命令（使用系统 node）
+command = "node"
+
+# MCP 桥脚本路径
+args = ["d:/project/ai-vault/mcp-server.js"]
+
+# 启动超时（首次加载 embedder 可能较慢）
+startup_timeout_sec = 60
+
+[mcp_servers.ai_vault.env]
+# AI Vault 服务地址（默认 http://127.0.0.1:3000）
+AI_VAULT_SERVER = "http://127.0.0.1:3000"
+
+# Vault Token（write scope，用于检索 + 归档）
+# 替换为实际 token：启动 server.js 后查看控制台输出
+AI_VAULT_TOKEN = "<REDACTED_AI_VAULT_TOKEN>"
+
+# 可选：调试模式
+# AI_VAULT_DEBUG = "1"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 配置完成后，重启 Codex CLI，Codex 会自动加载 MCP 服务器。
+#
+# 可用的工具（Codex 会自动调用）：
+#   - search_vault        关键词搜索笔记
+#   - retrieve_evidence   混合检索（关键词 + 向量 RRF），返回置信度
+#   - get_context_pack    组装任务上下文包（Markdown 格式）
+#   - list_projects       列出可用项目
+#   - get_archive_queue    查看待归档笔记
+#   - propose_archive     提交归档草稿（进入收件箱待确认）
+#   - save_memory         保存正式笔记（永久记忆）
+#
+# 在 Codex 中使用：
+#   "先检索 AI Vault，看看有没有关于 X 的决策记录"
+#   "这个方案确定后，调用 save_memory 归档到 AI Vault"
+# ─────────────────────────────────────────────────────────────────────────────

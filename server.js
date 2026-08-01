@@ -16,7 +16,8 @@ const SESSION_INBOX_DIR = path.join(__dirname, 'session-inbox');
 // [P3-T1] DATA_FILE/INDEX_FILE/SECRETS_FILE/ARCHIVE/MCP_EVENTS/SYNC_STATE 常量全部移入 store.js
 const ARCHIVE_IDLE_THRESHOLD_MS = 10 * 60 * 1000;   // [P2-T5] 10 分钟空闲触发
 const ARCHIVE_HOOK_INTERVAL_MS = 30 * 1000;          // [P2-T5] 30 秒检测一次
-const SYNC_SOURCES = new Set(['hermes', 'antigravity', 'trae', 'perplexity']);
+// [P3-auto-bridge] codex 加入同步源，配合 auto-bridge 自动抓取本地会话
+const SYNC_SOURCES = new Set(['hermes', 'antigravity', 'trae', 'perplexity', 'codex']);
 const PROJECTS_ROOT = path.resolve(process.env.AI_VAULT_PROJECTS_ROOT || path.dirname(__dirname));
 const ARCHIVE_ALLOWED_EXTENSIONS = new Set(['.md', '.txt', '.json', '.yaml', '.yml', '.js', '.jsx', '.ts', '.tsx', '.py', '.html', '.css', '.sql', '.java', '.go', '.rs', '.php', '.vue', '.svelte', '.sh', '.bat']);
 const ARCHIVE_IGNORED_DIRECTORIES = new Set(['node_modules', '.git', 'dist', 'build', '.next', 'coverage', 'vendor', 'target', '.venv', 'venv', '__pycache__']);
@@ -939,9 +940,20 @@ function sanitizeNoteInput(item, index, data, fallbackProjectId, now) {
   };
 }
 
+const DEBUG = process.env.AI_VAULT_DEBUG === '1' || process.env.DEBUG === '1';
 const server = http.createServer(async (req, res) => {
+  const startedAt = process.hrtime.bigint();
   const { pathname, query } = url.parse(req.url, true);
   const method = req.method.toUpperCase();
+  // [debug] 响应结束时打印请求日志（受 AI_VAULT_DEBUG=1 控制）
+  if (DEBUG) {
+    res.on('finish', () => {
+      const ms = Number(process.hrtime.bigint() - startedAt) / 1e6;
+      const tokenHdr = req.headers['x-vault-token'];
+      const tokenTag = tokenHdr ? `${tokenHdr.slice(0, 8)}…` : 'no-token';
+      console.log(`[vault] ${method} ${pathname} → ${res.statusCode} ${ms.toFixed(1)}ms (token=${tokenTag} ip=${req.socket.remoteAddress})`);
+    });
+  }
   // [P1-T1] CORS 收紧：仅允许无 Origin（本地 curl/MCP）或 localhost/null；TLS 下额外允许
   const origin = req.headers.origin;
   const allowedOrigin = !origin || origin === 'null' || origin === `http://localhost:${PORT}` || origin === `https://localhost:${PORT}` || (USE_TLS && origin === `https://${BIND_HOST}:${PORT}`);
@@ -1230,6 +1242,50 @@ const server = http.createServer(async (req, res) => {
       const body = await parseJsonBody(req);
       return sendJson(res, 200, await runSessionSync(data, { force: Boolean(body.force) }));
     } catch (error) { return sendJson(res, 400, { error: error.message || '会话同步失败' }); }
+  }
+  // [P3-auto-bridge] 自动桥接：扫描 Codex/Trae/Hermes 本地存储 → session-inbox → 异步入库
+  if (pathname === '/api/sync/auto-bridge' && method === 'POST') {
+    try {
+      const body = await parseJsonBody(req);
+      const { runAutoBridge } = require('./scripts/auto-bridge');
+      const bridgeReport = await runAutoBridge({ dryRun: Boolean(body.dryRun), sourceFilter: body.source || null });
+      // 非 dry-run 时，桥接写入 inbox 后异步触发同步入库（不阻塞响应）
+      if (!body.dryRun && (bridgeReport.totalWritten || 0) > 0) {
+        setImmediate(async () => {
+          try {
+            const syncResult = await runSessionSync(data, { force: false });
+            console.log(`[bridge] background sync: ${syncResult.created.length} created, ${syncResult.skipped} skipped`);
+          } catch (e) { console.warn('[bridge] background sync failed:', e.message); }
+        });
+      }
+      return sendJson(res, 200, { bridge: bridgeReport, syncQueued: !body.dryRun && (bridgeReport.totalWritten || 0) > 0 });
+    } catch (error) { return sendJson(res, 400, { error: error.message || '自动桥接失败' }); }
+  }
+  // [P3-auto-bridge] 获取桥接状态（各工具本地目录是否可达、文件数量）
+  if (pathname === '/api/sync/auto-bridge/status' && method === 'GET') {
+    try {
+      const { SOURCES } = require('./scripts/auto-bridge');
+      const status = {};
+      for (const [key, src] of Object.entries(SOURCES)) {
+        const dirs = [];
+        if (src.sessionsDir) dirs.push(src.sessionsDir);
+        if (src.memoryDir) dirs.push(src.memoryDir);
+        if (src.memoriesDir) dirs.push(src.memoriesDir);
+        let totalFiles = 0;
+        let reachable = false;
+        for (const d of dirs) {
+          if (fs.existsSync(d)) {
+            reachable = true;
+            try {
+              const entries = fs.readdirSync(d, { withFileTypes: true, recursive: true });
+              totalFiles += entries.filter(e => e.isFile()).length;
+            } catch { totalFiles += 0; }
+          }
+        }
+        status[key] = { label: src.label, reachable, totalFiles, dirs };
+      }
+      return sendJson(res, 200, { sources: status });
+    } catch (error) { return sendJson(res, 400, { error: error.message }); }
   }
   if (pathname === '/api/workspace-projects' && method === 'GET') {
     const archivedRoots = new Set(data.projects.map(project => project.sourceRoot).filter(Boolean));

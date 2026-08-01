@@ -28,6 +28,30 @@ function getDb() {
   db.pragma('journal_mode = WAL');
   db.pragma('busy_timeout = 5000');
   db.pragma('foreign_keys = ON');
+  if (process.env.AI_VAULT_DEBUG === '1' || process.env.DEBUG === '1') {
+    db.pragma('temp_store = MEMORY');
+    // [debug] 打印每条 SQL 与参数 + 耗时
+    const origPrepare = db.prepare.bind(db);
+    db.prepare = function (...args) {
+      const stmt = origPrepare(...args);
+      const sql = String(args[0] || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+      const origRun = stmt.run.bind(stmt);
+      const origGet = stmt.get.bind(stmt);
+      const origAll = stmt.all.bind(stmt);
+      const wrap = (fn, label) => (...p) => {
+        const t0 = process.hrtime.bigint();
+        try { return fn(...p); }
+        finally {
+          const ms = Number(process.hrtime.bigint() - t0) / 1e6;
+          console.log(`[sql] ${label} ${ms.toFixed(1)}ms ${sql} ${p.length ? JSON.stringify(p).slice(0, 200) : ''}`);
+        }
+      };
+      stmt.run = wrap(origRun, 'run');
+      stmt.get = wrap(origGet, 'get');
+      stmt.all = wrap(origAll, 'all');
+      return stmt;
+    };
+  }
   migrateSchema(db);
   return db;
 }
