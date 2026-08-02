@@ -88,6 +88,105 @@ async function retrieveEvidence(query, projectId, limit, mode) {
   };
 }
 
+// [P3-compact] 命中窗口截取：以命中词为中心截取，而非硬截断开头
+function clipAroundMatch(text, queryTerms, maxChars = 450) {
+  const source = String(text || '').replace(/\s+/g, ' ').trim();
+  if (source.length <= maxChars) return source;
+  const lower = source.toLowerCase();
+  const hit = (queryTerms || []).map(t => lower.indexOf(String(t).toLowerCase())).find(i => i >= 0);
+  if (hit === undefined) return `${source.slice(0, maxChars - 1)}…`;
+  const start = Math.max(0, hit - Math.floor(maxChars * 0.35));
+  const end = Math.min(source.length, start + maxChars);
+  return `${start > 0 ? '…' : ''}${source.slice(start, end)}${end < source.length ? '…' : ''}`;
+}
+
+// [P3-compact] 精简检索结果：控制 MCP 文本响应在 6KB 以下
+function compactEvidencePayload(result, options = {}) {
+  const maxChars = Math.min(Number(options.maxChars) || 6000, 8000);
+  const excerptChars = Math.min(Number(options.excerptChars) || 450, 700);
+  const limit = Math.min(Number(options.limit) || 3, 5);
+  const queryTerms = tokenizeQuery(result.query);
+  const excerpts = (result.excerpts || []).slice(0, limit);
+  let used = 0;
+  const items = [];
+  for (const excerpt of excerpts) {
+    if (used >= maxChars && items.length > 0) break;
+    const chunk = excerpt.chunks && excerpt.chunks[0];
+    if (!chunk) continue;
+    const text = clipAroundMatch(chunk.text, queryTerms, excerptChars);
+    const compact = {
+      id: excerpt.id,
+      title: excerpt.title,
+      kind: excerpt.kind,
+      score: Number(excerpt.score).toFixed(4),
+      chunkHeading: chunk.heading,
+      excerpt: text
+    };
+    const itemChars = JSON.stringify(compact).length;
+    if (used + itemChars > maxChars && items.length > 0) {
+      items[items.length - 1].truncated = true;
+      break;
+    }
+    items.push(compact);
+    used += itemChars;
+  }
+  return {
+    found: result.found,
+    confidence: result.confidence,
+    mode: result.mode,
+    query: result.query,
+    truncated: items.length < (result.excerpts || []).length,
+    evidenceCount: items.length,
+    proof: result.proof ? {
+      reductionPercent: result.proof.reductionPercent,
+      optimizedBytes: result.proof.optimizedBytes,
+      baselineBytes: result.proof.baselineBytes
+    } : null,
+    instruction: '如需某条证据的完整内容，请使用 read_evidence 工具并传入 id 参数。',
+    items
+  };
+}
+
+function tokenizeQuery(query) {
+  const text = String(query || '').toLowerCase();
+  const latin = text.match(/[a-z0-9][a-z0-9_-]{1,}/g) || [];
+  const cjkRuns = text.match(/[\u4e00-\u9fff]+/g) || [];
+  const bigrams = cjkRuns.flatMap(run =>
+    run.length === 1 ? [run] : Array.from({ length: run.length - 1 }, (_, i) => run.slice(i, i + 2)));
+  return [...new Set([...latin, ...bigrams])];
+}
+
+// [P3-compact] read_evidence：按 ID 精读单条证据的完整内容
+async function readEvidence(id, chunkHeading, maxChars) {
+  const payload = await apiRequest('GET', '/api/notes', { query: {} });
+  const notes = (payload && Array.isArray(payload.notes)) ? payload.notes : [];
+  const note = notes.find(n => n.id === id);
+  if (!note) return { found: false, message: `未找到 ID 为 "${id}" 的笔记` };
+  const limit = Math.min(Number(maxChars) || 4000, 6000);
+  const content = String(note.content || '');
+  const chunks = String(note.content || '').split(/\n\s*\n/).map(b => b.trim()).filter(Boolean);
+  let selectedChunk = null;
+  if (chunkHeading) {
+    selectedChunk = chunks.find(block => {
+      const title = block.match(/^#{1,4}\s+(.+)$/m)?.[1];
+      return title && title.trim() === chunkHeading;
+    });
+  }
+  const text = selectedChunk || content;
+  const clipped = text.length > limit ? `${text.slice(0, limit)}…` : text;
+  return {
+    found: true,
+    id: note.id,
+    title: note.title,
+    kind: note.kind || '知识',
+    category: note.category,
+    tags: tags(note.tags),
+    chunkHeading: chunkHeading || null,
+    content: clipped,
+    truncated: text.length > limit
+  };
+}
+
 // [P3-T1] contextPack：基于 /api/retrieve 组装 markdown（与原 mcp-server 结构兼容）
 async function contextPack(task, projectId, limit) {
   const retrieval = await retrieveEvidence(task, projectId, limit, 'hybrid');
@@ -171,7 +270,8 @@ function tool(name, description, inputSchema) {
 
 const tools = [
   tool('search_vault', 'Search AI Vault for evidence before answering a project question. Returns ranked notes and citations.', { type: 'object', properties: { query: { type: 'string' }, project_id: { type: 'string' }, limit: { type: 'number', minimum: 1, maximum: 12 } }, required: ['query'] }),
-  tool('retrieve_evidence', 'Run hybrid retrieval (keyword + vector via RRF) with multi-signal reranking. Returns confidence and refuses to fabricate when confidence < 0.35. Supports mode: keyword|vector|hybrid.', { type: 'object', properties: { query: { type: 'string' }, project_id: { type: 'string' }, limit: { type: 'number', minimum: 1, maximum: 6 }, mode: { type: 'string', enum: ['keyword', 'vector', 'hybrid'] } }, required: ['query'] }),
+  tool('retrieve_evidence', 'Run hybrid retrieval (keyword + vector via RRF) with multi-signal reranking. Returns confidence and refuses to fabricate when confidence < 0.35. Supports keyword, vector, or hybrid modes. Returns compact evidence list (id, title, score, excerpt) under 6KB.', { type: 'object', properties: { query: { type: 'string' }, project_id: { type: 'string' }, limit: { type: 'number', minimum: 1, maximum: 5 }, mode: { type: 'string', enum: ['keyword', 'vector', 'hybrid'] }, excerpt_chars: { type: 'number', minimum: 100, maximum: 700 }, max_chars: { type: 'number', minimum: 1000, maximum: 8000 } }, required: ['query'] }),
+  tool('read_evidence', 'Read the full content of a specific evidence by note ID. Use this after retrieve_evidence to get complete text of the most relevant result. Optional chunkHeading to read a specific section.', { type: 'object', properties: { id: { type: 'string' }, chunk_heading: { type: 'string' }, max_chars: { type: 'number', minimum: 500, maximum: 6000 } }, required: ['id'] }),
   tool('get_context_pack', 'Build a concise, evidence-only context pack for the current task (uses hybrid retrieval).', { type: 'object', properties: { task: { type: 'string' }, project_id: { type: 'string' }, limit: { type: 'number', minimum: 1, maximum: 12 } } }),
   tool('list_projects', 'List the available AI Vault projects.', { type: 'object', properties: {} }),
   tool('get_archive_queue', 'List notes that need structured metadata, tags, or explicit links. Use this proactively before ending meaningful work.', { type: 'object', properties: { project_id: { type: 'string' } } }),
@@ -197,7 +297,26 @@ async function callTool(name, args) {
     }
     if (name === 'retrieve_evidence') {
       const payload = await retrieveEvidence(args.query, args.project_id, args.limit, args.mode || 'hybrid');
-      return toolResult(JSON.stringify(payload, null, 2), payload);
+      const compact = compactEvidencePayload(payload, { maxChars: args.max_chars, excerptChars: args.excerpt_chars, limit: args.limit });
+      const markdown = compact.found
+        ? [
+            `找到 ${compact.evidenceCount} 条证据（confidence: ${compact.confidence}, mode: ${compact.mode}）。`,
+            `Token 节省：${compact.proof ? compact.proof.reductionPercent + '%' : 'N/A'}（${compact.proof ? compact.proof.optimizedBytes : 0} / ${compact.proof ? compact.proof.baselineBytes : 0} bytes）。`,
+            ...compact.items.map((item, index) =>
+              `\n${index + 1}. **${item.title}** (id: ${item.id}, score: ${item.score})\n   [${item.chunkHeading}]\n   ${item.excerpt}`
+            ),
+            compact.truncated ? '\n结果已按 MCP 响应预算截断；需要全文请用 read_evidence 按 id 读取。' : '',
+            '\n如需某条证据的完整内容，请使用 read_evidence 工具并传入 id 参数。'
+          ].join('\n')
+        : `未找到足够可靠的 Vault 记录（confidence: ${compact.confidence}）。请补充笔记或更换查询词。`;
+      return toolResult(markdown, compact);
+    }
+    if (name === 'read_evidence') {
+      const payload = await readEvidence(args.id, args.chunk_heading, args.max_chars);
+      const markdown = payload.found
+        ? `# ${payload.title}\n\n- ID: ${payload.id}\n- 类型: ${payload.kind}\n- 分类: ${payload.category}\n- 标签: ${(payload.tags || []).join(', ') || '无'}\n- 段落: ${payload.chunkHeading || '全文'}\n- 截断: ${payload.truncated ? '是' : '否'}\n\n---\n\n${payload.content}`
+        : payload.message || '未找到指定证据';
+      return toolResult(markdown, payload);
     }
     if (name === 'get_context_pack') {
       const payload = await contextPack(args.task, args.project_id, args.limit);
@@ -238,7 +357,7 @@ function reply(id, result, error) {
 readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line', line => {
   try {
     const request = JSON.parse(line);
-    if (request.method === 'initialize') return reply(request.id, { protocolVersion: request.params?.protocolVersion || '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'ai-vault', version: '1.3.0' }, instructions: 'Before answering a project-specific question, call retrieve_evidence (mode defaults to hybrid: keyword+vector via RRF). Cite only candidate excerpts, and report proof metrics. When found=false or confidence < 0.35, state explicitly that the Vault lacks sufficient evidence instead of fabricating. At session wrap-up (durable decision/SOP/finding emerged but unsaved), call propose_archive; user confirmation happens in the AI Vault UI. After confirmed save, call save_memory. Check get_archive_queue before ending substantial work.' });
+    if (request.method === 'initialize') return reply(request.id, { protocolVersion: request.params?.protocolVersion || '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'ai-vault', version: '1.4.0' }, instructions: 'Before answering a project-specific question, call retrieve_evidence (mode defaults to hybrid: keyword+vector via RRF). It returns compact evidence list (id, title, score, excerpt) under 6KB. If a result is relevant, call read_evidence with the id to get full content. Cite only retrieved evidence, and report proof metrics. When found=false or confidence < 0.35, state explicitly that the Vault lacks sufficient evidence instead of fabricating. At session wrap-up (durable decision/SOP/finding emerged but unsaved), call propose_archive; user confirmation happens in the AI Vault UI. After confirmed save, call save_memory. Check get_archive_queue before ending substantial work.' });
     if (request.method === 'tools/list') return reply(request.id, { tools });
     if (request.method === 'tools/call') {
       const promise = callTool(request.params?.name, request.params?.arguments || {});
