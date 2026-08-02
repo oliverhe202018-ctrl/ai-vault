@@ -9,6 +9,8 @@ const store = require('./store');
 // [P2-T1] 向量检索基础设施（本地离线推理 + 可选 hnswlib）
 const embedder = require('./embedder');
 const vectorStore = require('./vector-store');
+// [P1-T2] Cross-encoder 精排层
+const reranker = require('./reranker');
 
 const PORT = process.env.PORT || 3000;
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -115,10 +117,83 @@ function scheduleVectorAndLinksUpdate(data) {
     vectorUpdateTimer = null;
     try { await rebuildVectorsAndAutoLinks(data); }
     catch (error) { console.warn('[AI Vault] background vector/links update failed:', error.message); }
+    // [P3-T2] 检查是否需要自动生成 handoff
+    try { await autoGenerateHandoffIfNeeded(data); }
+    catch (error) { console.warn('[AI Vault] auto handoff generation failed:', error.message); }
   }, 800);
 }
 
-// [P2-T1][P2-T4] 全量重建向量 + 自动连线（防抖后调用）
+// [P3-T2] Handoff 自动再生成：当项目有重大更新时（新增决策/SOP/项目背景），自动生成新的 handoff
+async function autoGenerateHandoffIfNeeded(data) {
+  const projects = data.projects || [];
+  for (const project of projects) {
+    const projectNotes = data.notes.filter(n => n.projectId === project.id);
+    // 检查最近 24 小时内是否有重大更新（决策/SOP/项目背景）
+    const recentMajorUpdates = projectNotes.filter(n => {
+      if (!['决策', 'SOP', '项目背景'].includes(n.kind)) return false;
+      const updatedAt = new Date(n.updatedAt).getTime();
+      return Date.now() - updatedAt < 24 * 60 * 60 * 1000;
+    });
+    if (recentMajorUpdates.length === 0) continue;
+    // 检查是否已有最新 handoff（24 小时内）
+    const latestHandoff = store.getLatestHandoff(project.id);
+    if (latestHandoff && Date.now() - new Date(latestHandoff.createdAt).getTime() < 24 * 60 * 60 * 1000) continue;
+    // 生成新的 handoff
+    const handoffContent = generateHandoffContent(project, recentMajorUpdates, data);
+    const newHandoff = {
+      id: `handoff-${Date.now()}`,
+      projectId: project.id,
+      content: handoffContent,
+      supersedesId: latestHandoff ? latestHandoff.id : null,
+      createdAt: new Date().toISOString()
+    };
+    store.saveHandoff(newHandoff);
+    console.log(`[AI Vault] auto-generated handoff for project ${project.name}: ${newHandoff.id}`);
+  }
+}
+
+// [P3-T2] 生成 handoff 内容：汇总项目状态、关键决策、待办事项
+function generateHandoffContent(project, recentMajorUpdates, data) {
+  const projectNotes = data.notes.filter(n => n.projectId === project.id);
+  const decisions = projectNotes.filter(n => n.kind === '决策');
+  const sops = projectNotes.filter(n => n.kind === 'SOP');
+  const research = projectNotes.filter(n => n.kind === '研究');
+  // 提取最近更新的笔记标题
+  const recentUpdates = recentMajorUpdates.map(n => `- ${n.kind}: ${n.title}`).join('\n');
+  // 提取关键决策（最近 5 条）
+  const keyDecisions = decisions.slice(0, 5).map(d => `- ${d.title}`).join('\n') || '暂无';
+  // 提取 SOP（最近 3 条）
+  const activeSOPs = sops.slice(0, 3).map(s => `- ${s.title}`).join('\n') || '暂无';
+  // 提取研究发现（最近 3 条）
+  const recentResearch = research.slice(0, 3).map(r => `- ${r.title}`).join('\n') || '暂无';
+  return `# 项目交接文档：${project.name}
+
+生成时间：${new Date().toISOString()}
+
+## 最近重大更新（24 小时内）
+${recentUpdates}
+
+## 关键决策
+${keyDecisions}
+
+## 活跃 SOP
+${activeSOPs}
+
+## 最新研究发现
+${recentResearch}
+
+## 待办事项
+- 检查归档队列中是否有待确认的草稿
+- 审阅最新的决策和 SOP
+- 更新项目状态
+
+## 注意事项
+- 本 handoff 已 supersede 旧版本
+- 如需更多信息，请使用 retrieve_evidence 检索具体笔记
+`;
+}
+
+// [P2-T1][P2-T4][P1-T1] 全量重建向量 + 自动连线（防抖后调用）
 async function rebuildVectorsAndAutoLinks(data) {
   const index = ensureVaultIndex(data);
   // [P3-T1] 持久化 chunks 到 SQLite（供 seedFromRows 启动时加载）
@@ -133,13 +208,16 @@ async function rebuildVectorsAndAutoLinks(data) {
     });
   });
   const vectorResult = await vectorStore.buildIncremental(chunksToIndex, {});
-  // [P3-T1] 向量写回 SQLite chunks.embedding BLOB（统一存储）
+  // [P1-T1] 向量同时写入 sqlite-vec 持久化索引 + SQLite BLOB 备份
   vectorStore.forEachChunk && vectorStore.forEachChunk(chunk => {
-    if (chunk.vec) store.saveChunkEmbedding(chunk.chunkId, chunk.vec);
+    if (chunk.vec) {
+      store.saveChunkEmbedding(chunk.chunkId, chunk.vec);
+      store.saveChunkEmbeddingVec(chunk.chunkId, chunk.vec);
+    }
   });
   // 2. 为每篇笔记生成 autoLinks（仅对有向量的笔记）
   if (vectorResult.total > 0) {
-    // [P3-T1] autoLinks 改写 links 表（type=semantic），不再内嵌 note.autoLinks
+    // [P3-T1][P2-T2] autoLinks 改写 links 表（type=semantic, rel_type=similar）
     store.clearLinks('semantic');
     for (const note of data.notes) {
       const noteId = note.id;
@@ -147,9 +225,8 @@ async function rebuildVectorsAndAutoLinks(data) {
       const rejectedPairs = (data.rejectedLinks || []).filter(pair => pair.from === noteId || pair.to === noteId).map(pair => pair.from === noteId ? pair.to : pair.from);
       neighbors
         .filter(hit => hit.similarity > 0.72 && !rejectedPairs.includes(hit.docId))
-        .forEach(hit => store.saveLink(noteId, hit.docId, 'semantic', Number((hit.similarity * 12).toFixed(2)), Number(hit.similarity.toFixed(4))));
+        .forEach(hit => store.saveLink(noteId, hit.docId, 'semantic', Number((hit.similarity * 12).toFixed(2)), Number(hit.similarity.toFixed(4)), 'similar'));
     }
-    // [P3-T1] autoLinks 不再写回 note 字段；buildGraph 从 links 表读取
   }
   return vectorResult;
 }
@@ -373,14 +450,32 @@ function rrfMerge(rankings, k = 60) {
   return fused;
 }
 
-// [P2-T2] 向量召回：取查询向量后在 vectorStore 中 KNN 搜索
+// [P2-T2][P1-T1] 向量召回：优先 sqlite-vec，降级到内存 vectorStore
 async function vectorRank(query, projectId, topK = 20) {
   const embedStatus = embedder.getStatus();
   if (embedStatus.status !== 'ready') return { hits: [], available: false };
   const vectors = await embedder.embed([query]);
   if (!vectors.length || !vectors[0].length) return { hits: [], available: false };
-  const hits = vectorStore.searchKnn(vectors[0], topK, docId => !projectId || true); // projectId 过滤在融合后做
-  return { hits, available: true, queryVec: vectors[0] };
+  const queryVec = vectors[0];
+  let hits = [];
+  // [P1-T1] 优先 sqlite-vec 持久化检索
+  if (store.hasVecSupport()) {
+    const vecHits = store.searchVecKnn(queryVec, topK * 2);
+    const chunkToDoc = new Map(store.listChunks().map(c => [c.chunkId, c.docId]));
+    const docMap = new Map();
+    vecHits.forEach(h => {
+      const docId = chunkToDoc.get(h.chunkId);
+      if (!docId) return;
+      const existing = docMap.get(docId);
+      if (!existing || h.similarity > existing.similarity) docMap.set(docId, { docId, similarity: h.similarity });
+    });
+    hits = [...docMap.values()].sort((a, b) => b.similarity - a.similarity).slice(0, topK);
+  }
+  // 降级到内存 vectorStore
+  if (!hits.length) {
+    hits = vectorStore.searchKnn(queryVec, topK, docId => !projectId || true);
+  }
+  return { hits, available: true, queryVec };
 }
 
 // [P2-T2] 多信号重排：时间衰减 + 图中心度 + 类型加权
@@ -474,16 +569,40 @@ async function hybridRetrieve(data, query, projectId, limit = 3, mode = 'hybrid'
     candidateDocs.sort((a, b) => (b.rrfScore || 0) - (a.rrfScore || 0));
   }
 
-  const topN = candidateDocs.slice(0, Math.min(Math.max(Number(limit) || 3, 1), 6));
-  // 多信号重排
-  trace.push('重排');
-  const reranked = multiSignalRerank(topN, data.notes, fused);
-  reranked.sort((a, b) => b.score - a.score || String(b.updatedAt).localeCompare(String(a.updatedAt)));
+  // [P1-T2] 粗排取 Top 20，供 cross-encoder 精排
+  const coarseN = candidateDocs.slice(0, Math.min(Math.max(Number(limit) || 3, 1) * 4, 20));
+  // [P1-T2] Cross-encoder 精排（可选，降级到规则重排）
+  let reranked;
+  const rerankerStatus = reranker.getStatus();
+  if (rerankerStatus.status === 'ready' && coarseN.length > 0) {
+    trace.push('cross-encoder精排');
+    try {
+      const pairs = coarseN.flatMap(doc =>
+        doc.chunks.slice(0, 2).map(c => ({ doc, text: `${c.heading}\n${c.text}`.slice(0, 512) })));
+      if (pairs.length > 0) {
+        const scores = await reranker.score(query, pairs.map(p => p.text));
+        const docScores = new Map();
+        pairs.forEach((p, i) => {
+          const prev = docScores.get(p.doc.id);
+          if (prev === undefined || scores[i] > prev) docScores.set(p.doc.id, scores[i]);
+        });
+        reranked = coarseN.map(doc => {
+          const ceScore = docScores.get(doc.id) || 0;
+          return { ...doc, ceScore, score: ceScore, scores: { ...(doc.scores || {}), ce: Number(ceScore.toFixed(4)) } };
+        }).sort((a, b) => b.ceScore - a.ceScore);
+      }
+    } catch (e) { console.warn('[AI Vault] reranker failed, fallback:', e.message); }
+  }
+  if (!reranked) {
+    trace.push('规则重排(降级)');
+    reranked = multiSignalRerank(coarseN, data.notes, fused);
+    reranked.sort((a, b) => b.score - a.score || String(b.updatedAt).localeCompare(String(a.updatedAt)));
+  }
   const candidateDocuments = reranked.slice(0, Math.min(Math.max(Number(limit) || 3, 1), 6));
 
-  // [P2-T2] 归一化置信度：取 Top-1 final 分
+  // [P1-T3] 置信度校准：sigmoid 替代 Math.min(topScore, 1)
   const topScore = candidateDocuments[0]?.score || 0;
-  const confidence = Math.min(topScore, 1);
+  const confidence = 1 / (1 + Math.exp(-(topScore * 5 - 2.5))); // sigmoid 校准
   const found = candidateDocuments.length > 0 && confidence >= 0.35; // [P1-T6] 兜底阈值保留
   const terms = tokenize(query);
 
@@ -1366,6 +1485,17 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 201, { success: true, imported: imported.length, notes: imported });
     } catch { return sendJson(res, 400, { error: 'Invalid JSON' }); }
   }
+  // [P3-T4] 跨项目实体共现分析
+  if (pathname === '/api/entities/cross-project' && method === 'GET') {
+    const minProjects = Math.max(1, Math.min(10, Number(query.minProjects) || 2));
+    const entities = store.getCrossProjectEntities(minProjects);
+    return sendJson(res, 200, { entities, count: entities.length });
+  }
+  // [P3-T4] 实体列表查询
+  if (pathname === '/api/entities' && method === 'GET') {
+    const entities = store.listEntities(query.project);
+    return sendJson(res, 200, { entities, count: entities.length });
+  }
   if (pathname === '/api/notes' && method === 'POST') {
     try {
       const body = await parseJsonBody(req);
@@ -1440,9 +1570,15 @@ const server = http.createServer(async (req, res) => {
       const existing = new Set(fs.readdirSync(exportDir).filter(f => f.endsWith('.md')).map(f => f));
       const written = new Set();
       data.notes.forEach(note => {
+        // [P2-T4] 获取笔记关联实体，生成 [[实体]] 双向链接
+        const entities = store.getNoteEntities(note.id);
+        const entityLinks = entities.length > 0
+          ? '\n\n## 相关实体\n' + entities.map(e => `- [[${e.name}]]`).join('\n')
+          : '';
+
         const frontmatter = `---\nid: ${note.id}\ntitle: ${note.title || ''}\nkind: ${note.kind || '知识'}\ncategory: ${note.category || ''}\ntags: ${(note.tags || []).join(',')}\nproject: ${note.projectId || 'personal-vault'}\nupdated: ${note.updatedAt}\n---\n\n`;
         const safe = (note.title || note.id).replace(/[\\/:*?"<>|]/g, '_').slice(0, 80) + '.md';
-        fs.writeFileSync(path.join(exportDir, safe), frontmatter + (note.content || ''), 'utf8');
+        fs.writeFileSync(path.join(exportDir, safe), frontmatter + (note.content || '') + entityLinks, 'utf8');
         written.add(safe);
       });
       // 删除已不存在的导出文件
@@ -1495,7 +1631,7 @@ async function maybeRunDailySync() {
   try { await runSessionSync(data); } catch (error) { console.error('[AI Vault] daily session sync failed:', error.message); }
 }
 
-// [P2-T5] 归档 Hook：检测会话收尾信号（10 分钟空闲 / 有 retrieve 无 save）
+// [P2-T5][P1-T4] 归档 Hook：检测会话收尾信号（10 分钟空闲 / 有 retrieve 无 save / 新笔记未归档）
 async function maybeTriggerArchiveProposal() {
   const events = loadMcpEvents();
   if (events.length === 0) return;
@@ -1548,6 +1684,35 @@ async function maybeTriggerArchiveProposal() {
     saveArchiveProposals(proposals);
     console.log(`[AI Vault] archive proposal created: ${proposal.title} (source=${proposal.source})`);
   }
+}
+
+// [P1-T4] 服务端归档兜底 Trigger：不依赖 Agent 自觉，确定性判断
+function archiveTriggerCheck(projectId) {
+  const events = loadMcpEvents();
+  const retrieveEvents = events.filter(e => e.tool === 'retrieve_evidence');
+  const saveEvents = events.filter(e => e.tool === 'save_memory');
+  if (retrieveEvents.length === 0) return;
+  const lastRetrieve = retrieveEvents[retrieveEvents.length - 1];
+  const lastRetrieveTime = new Date(lastRetrieve.timestamp).getTime();
+  const idleMs = Date.now() - lastRetrieveTime;
+  // 条件：retrieve 命中过 + 超过 5 分钟无 save + 30 分钟内无新 proposal
+  if (!retrieveEvents.some(e => e.found)) return;
+  if (saveEvents.length > 0 && Date.now() - new Date(saveEvents[saveEvents.length - 1].timestamp).getTime() < 5 * 60 * 1000) return;
+  const proposals = loadArchiveProposals();
+  if (proposals.length && Date.now() - new Date(proposals[0].createdAt).getTime() < 30 * 60 * 1000) return;
+  // 自动创建兜底 proposal（规则触发，无需模型）
+  const recentQueries = retrieveEvents.slice(-5).map(e => e.query).filter(Boolean);
+  const proposal = {
+    id: `prop-${Date.now()}`, source: 'auto-trigger', triggerEvent: 'retrieve',
+    queries: recentQueries, createdAt: new Date().toISOString(), status: 'pending',
+    shouldArchive: true, kind: '知识',
+    title: `会话归档 · ${recentQueries[0]?.slice(0, 40) || '未命名'}`,
+    summary: `基于服务端兜底触发的会话归档。查询关键词：\n${recentQueries.join('\n')}`,
+    suggestedTags: ['自动归档', '兜底触发'], ruleBased: true
+  };
+  proposals.unshift(proposal);
+  saveArchiveProposals(proposals);
+  console.log(`[AI Vault] auto-trigger archive proposal: ${proposal.title}`);
 }
 
 ensureSessionInbox();

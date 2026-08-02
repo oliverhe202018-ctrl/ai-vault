@@ -1,12 +1,13 @@
-// [P3-T1] store.js — SQLite 数据访问层
+// [P3-T1][P1-T1][P2-T1][P2-T2][P2-T3][P3-T1] store.js — SQLite 数据访问层
 // 接替 Phase 1/2 的 vault_data.json / vault_index.json / vault_archive_proposals.json /
 // vault_mcp_events.json / sync_state.json / .vault-token，统一由 vault.db 管理。
 // 接口与原 server.js 调用点同构（loadData/saveData/loadArchiveProposals/...），
 // server.js 只需把 require 替换为本模块，业务逻辑不变。
 //
-// 向量采用混合方案：embedding BLOB 存 chunks.embedding 列（统一存储），
-// KNN 检索由 vector-store.js 在内存中执行（hnswlib 优先 / 线性降级）。
-// 启动时 server.js 调用 store.listChunks() 喂给 vectorStore.seedFromRows() 构建内存索引。
+// [P1-T1] 向量采用 sqlite-vec（vec0 虚拟表）持久化存储，不再依赖内存 hnswlib 重建。
+// [P2-T1] notes 增加时间感知字段（valid_from/valid_until/supersedes_id）。
+// [P2-T2] links 增加 rel_type（similar|supersedes|contradicts|part-of）。
+// [P2-T3] 新增 entities 表（实体抽取）+ jobs 表（异步消化队列）+ handoffs 表（会话交接）。
 
 const fs = require('fs');
 const path = require('path');
@@ -15,6 +16,12 @@ const crypto = require('crypto');
 let Database = null;
 try { Database = require('better-sqlite3'); } catch (e) {
   throw new Error('[AI Vault] better-sqlite3 未安装。请运行 npm install better-sqlite3（需 node-gyp 或预编译二进制）。原始错误：' + e.message);
+}
+
+// [P1-T1] sqlite-vec 扩展：提供 vec0 虚拟表用于持久化向量索引
+let sqliteVec = null;
+try { sqliteVec = require('sqlite-vec'); } catch (e) {
+  console.warn('[AI Vault] sqlite-vec 未安装，向量将回退到内存 hnswlib/线性模式:', e.message);
 }
 
 const DB_FILE = process.env.AI_VAULT_DB || path.join(__dirname, 'vault.db');
@@ -28,6 +35,10 @@ function getDb() {
   db.pragma('journal_mode = WAL');
   db.pragma('busy_timeout = 5000');
   db.pragma('foreign_keys = ON');
+  // [P1-T1] 加载 sqlite-vec 扩展（若可用）
+  if (sqliteVec) {
+    try { sqliteVec.load(db); } catch (e) { console.warn('[AI Vault] sqlite-vec load failed:', e.message); }
+  }
   if (process.env.AI_VAULT_DEBUG === '1' || process.env.DEBUG === '1') {
     db.pragma('temp_store = MEMORY');
     // [debug] 打印每条 SQL 与参数 + 耗时
@@ -56,8 +67,15 @@ function getDb() {
   return db;
 }
 
-// [P3-T1] Schema：projects/notes/chunks/links/categories/proof_runs/archive_queue/
-// sync_state/sync_config/tokens/audit_log/mcp_events/rejected_links/model_settings/secrets_meta
+// [P3-T1][P1-T1][P2-T1][P2-T2][P2-T3][P3-T1] Schema
+// 原有表 + 新增/扩展：
+//   notes: + valid_from, valid_until, supersedes_id（时间感知）
+//   links: + rel_type（关系类型化）
+//   chunk_embeddings: vec0 虚拟表（sqlite-vec 持久化向量索引）
+//   entities: 实体抽取结果
+//   entity_links: 实体-笔记关联
+//   jobs: 异步消化队列
+//   handoffs: 会话交接文档
 function migrateSchema(conn) {
   conn.exec(`
     CREATE TABLE IF NOT EXISTS projects (
@@ -84,10 +102,14 @@ function migrateSchema(conn) {
       hash TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
+      valid_from TEXT,
+      valid_until TEXT,
+      supersedes_id TEXT,
       FOREIGN KEY (project_id) REFERENCES projects(id)
     );
     CREATE INDEX IF NOT EXISTS idx_notes_project ON notes(project_id);
     CREATE INDEX IF NOT EXISTS idx_notes_updated ON notes(updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_notes_valid ON notes(valid_from, valid_until);
     CREATE TABLE IF NOT EXISTS chunks (
       id TEXT PRIMARY KEY,
       note_id TEXT NOT NULL,
@@ -102,7 +124,8 @@ function migrateSchema(conn) {
     CREATE TABLE IF NOT EXISTS links (
       source_id TEXT NOT NULL,
       target_id TEXT NOT NULL,
-      type TEXT NOT NULL,
+      type TEXT NOT NULL DEFAULT 'semantic',
+      rel_type TEXT DEFAULT 'similar',
       score REAL DEFAULT 0,
       similarity REAL,
       created_at TEXT NOT NULL,
@@ -110,6 +133,7 @@ function migrateSchema(conn) {
     );
     CREATE INDEX IF NOT EXISTS idx_links_source ON links(source_id);
     CREATE INDEX IF NOT EXISTS idx_links_target ON links(target_id);
+    CREATE INDEX IF NOT EXISTS idx_links_rel ON links(rel_type);
     CREATE TABLE IF NOT EXISTS categories (
       project_id TEXT,
       name TEXT,
@@ -201,7 +225,61 @@ function migrateSchema(conn) {
       ai_refinement INTEGER DEFAULT 1,
       updated_at TEXT
     );
+    -- [P2-T3] 实体抽取表
+    CREATE TABLE IF NOT EXISTS entities (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      type TEXT DEFAULT 'concept',
+      aliases_json TEXT,
+      project_id TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_entities_name ON entities(name);
+    CREATE INDEX IF NOT EXISTS idx_entities_type ON entities(type);
+    -- [P2-T3] 实体-笔记关联
+    CREATE TABLE IF NOT EXISTS entity_links (
+      entity_id TEXT NOT NULL,
+      note_id TEXT NOT NULL,
+      mention_count INTEGER DEFAULT 1,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (entity_id, note_id)
+    );
+    -- [P2-T5] 异步消化队列
+    CREATE TABLE IF NOT EXISTS jobs (
+      id TEXT PRIMARY KEY,
+      type TEXT NOT NULL,
+      payload_json TEXT,
+      status TEXT DEFAULT 'pending',
+      retry_count INTEGER DEFAULT 0,
+      error TEXT,
+      created_at TEXT NOT NULL,
+      started_at TEXT,
+      completed_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
+    -- [P3-T1] 会话交接文档
+    CREATE TABLE IF NOT EXISTS handoffs (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL,
+      content TEXT,
+      supersedes_id TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_handoffs_project ON handoffs(project_id);
   `);
+  // [P1-T1] 创建 vec0 虚拟表（若 sqlite-vec 可用）
+  if (sqliteVec) {
+    try {
+      conn.exec(`
+        CREATE VIRTUAL TABLE IF NOT EXISTS chunk_embeddings USING vec0(
+          chunk_id TEXT PRIMARY KEY,
+          embedding FLOAT[512]
+        );
+      `);
+    } catch (e) {
+      console.warn('[AI Vault] vec0 table creation failed:', e.message);
+    }
+  }
 }
 
 // [P3-T1] JSON 辅助
@@ -259,7 +337,10 @@ function rowToNote(row) {
     bytes: row.bytes || 0,
     hash: row.hash || '',
     createdAt: row.created_at,
-    updatedAt: row.updated_at
+    updatedAt: row.updated_at,
+    validFrom: row.valid_from || null,
+    validUntil: row.valid_until || null,
+    supersedesId: row.supersedes_id || null
   };
 }
 
@@ -282,9 +363,9 @@ function saveData(data) {
       });
     }
     if (data.notes) {
-      const upsertNote = conn.prepare(`INSERT INTO notes (id,project_id,title,kind,category,content,tags_json,source,bytes,hash,created_at,updated_at)
-        VALUES (@id,@project_id,@title,@kind,@category,@content,@tags_json,@source,@bytes,@hash,@created_at,@updated_at)
-        ON CONFLICT(id) DO UPDATE SET project_id=@project_id,title=@title,kind=@kind,category=@category,content=@content,tags_json=@tags_json,source=@source,bytes=@bytes,hash=@hash,updated_at=@updated_at`);
+      const upsertNote = conn.prepare(`INSERT INTO notes (id,project_id,title,kind,category,content,tags_json,source,bytes,hash,created_at,updated_at,valid_from,valid_until,supersedes_id)
+        VALUES (@id,@project_id,@title,@kind,@category,@content,@tags_json,@source,@bytes,@hash,@created_at,@updated_at,@valid_from,@valid_until,@supersedes_id)
+        ON CONFLICT(id) DO UPDATE SET project_id=@project_id,title=@title,kind=@kind,category=@category,content=@content,tags_json=@tags_json,source=@source,bytes=@bytes,hash=@hash,updated_at=@updated_at,valid_from=@valid_from,valid_until=@valid_until,supersedes_id=@supersedes_id`);
       const ids = new Set(data.notes.map(n => n.id));
       const placeholders = [...ids].map(() => '?').join(',');
       conn.prepare('DELETE FROM notes WHERE id NOT IN (' + placeholders + ')').run(...ids);
@@ -294,7 +375,8 @@ function saveData(data) {
           id: n.id, project_id: n.projectId || 'personal-vault', title: n.title || '无标题', kind: n.kind || '知识',
           category: n.category || '未分类', content: n.content || '', tags_json: stringifyJson(n.tags || []),
           source: n.source || '', bytes: n.bytes || Buffer.byteLength(String(n.content || ''), 'utf8'),
-          hash: n.hash || '', created_at: n.createdAt || new Date().toISOString(), updated_at: n.updatedAt || new Date().toISOString()
+          hash: n.hash || '', created_at: n.createdAt || new Date().toISOString(), updated_at: n.updatedAt || new Date().toISOString(),
+          valid_from: n.validFrom || null, valid_until: n.validUntil || null, supersedes_id: n.supersedesId || null
         });
       });
     }
@@ -326,17 +408,18 @@ function saveData(data) {
   tx();
 }
 
-// [P3-T1] 单笔记增删（避免全量 saveData 的开销）
+// [P3-T1][P2-T1] 单笔记增删（避免全量 saveData 的开销）
 function saveNote(note) {
   const conn = getDb();
-  conn.prepare(`INSERT INTO notes (id,project_id,title,kind,category,content,tags_json,source,bytes,hash,created_at,updated_at)
-    VALUES (@id,@project_id,@title,@kind,@category,@content,@tags_json,@source,@bytes,@hash,@created_at,@updated_at)
-    ON CONFLICT(id) DO UPDATE SET project_id=@project_id,title=@title,kind=@kind,category=@category,content=@content,tags_json=@tags_json,source=@source,bytes=@bytes,hash=@hash,updated_at=@updated_at`)
+  conn.prepare(`INSERT INTO notes (id,project_id,title,kind,category,content,tags_json,source,bytes,hash,created_at,updated_at,valid_from,valid_until,supersedes_id)
+    VALUES (@id,@project_id,@title,@kind,@category,@content,@tags_json,@source,@bytes,@hash,@created_at,@updated_at,@valid_from,@valid_until,@supersedes_id)
+    ON CONFLICT(id) DO UPDATE SET project_id=@project_id,title=@title,kind=@kind,category=@category,content=@content,tags_json=@tags_json,source=@source,bytes=@bytes,hash=@hash,updated_at=@updated_at,valid_from=@valid_from,valid_until=@valid_until,supersedes_id=@supersedes_id`)
     .run({
       id: note.id, project_id: note.projectId || 'personal-vault', title: note.title || '无标题', kind: note.kind || '知识',
       category: note.category || '未分类', content: note.content || '', tags_json: stringifyJson(note.tags || []),
       source: note.source || '', bytes: note.bytes || Buffer.byteLength(String(note.content || ''), 'utf8'),
-      hash: note.hash || '', created_at: note.createdAt || new Date().toISOString(), updated_at: note.updatedAt || new Date().toISOString()
+      hash: note.hash || '', created_at: note.createdAt || new Date().toISOString(), updated_at: note.updatedAt || new Date().toISOString(),
+      valid_from: note.validFrom || null, valid_until: note.validUntil || null, supersedes_id: note.supersedesId || null
     });
 }
 function deleteNote(id) {
@@ -347,10 +430,10 @@ function getNote(id) {
   return row ? rowToNote(row) : null;
 }
 
-// [P3-T1] links（替代 note.autoLinks 内嵌）
-function saveLink(sourceId, targetId, type, score, similarity) {
-  getDb().prepare('INSERT INTO links (source_id,target_id,type,score,similarity,created_at) VALUES (?,?,?,?,?,?) ON CONFLICT(source_id,target_id,type) DO UPDATE SET score=?,similarity=?')
-    .run(sourceId, targetId, type, score, similarity || null, new Date().toISOString(), score, similarity || null);
+// [P3-T1][P2-T2] links（替代 note.autoLinks 内嵌）
+function saveLink(sourceId, targetId, type, score, similarity, relType) {
+  getDb().prepare('INSERT INTO links (source_id,target_id,type,rel_type,score,similarity,created_at) VALUES (?,?,?,?,?,?,?) ON CONFLICT(source_id,target_id,type) DO UPDATE SET score=?,similarity=?,rel_type=?')
+    .run(sourceId, targetId, type, relType || 'similar', score, similarity || null, new Date().toISOString(), score, similarity || null, relType || 'similar');
 }
 function clearLinks(type) {
   if (type) getDb().prepare('DELETE FROM links WHERE type=?').run(type);
@@ -522,15 +605,181 @@ function listAudit(limit = 100, offset = 0) {
     .map(r => ({ id: r.id, timestamp: r.timestamp, tokenId: r.token_id, tokenName: r.token_name, action: r.action, resourceId: r.resource_id, ip: r.ip, detail: r.detail }));
 }
 
+// ─ [P1-T1] sqlite-vec 向量操作 ──
+function hasVecSupport() { return Boolean(sqliteVec); }
+
+function saveChunkEmbeddingVec(chunkId, vec) {
+  if (!sqliteVec) return;
+  try {
+    const float32 = new Float32Array(vec);
+    const buf = Buffer.from(float32.buffer);
+    getDb().prepare('INSERT OR REPLACE INTO chunk_embeddings(chunk_id, embedding) VALUES (?, ?)').run(chunkId, buf);
+  } catch (e) { console.warn('[AI Vault] vec save failed:', e.message); }
+}
+
+function searchVecKnn(queryVec, topK = 50) {
+  if (!sqliteVec) return [];
+  try {
+    const float32 = new Float32Array(queryVec);
+    const buf = Buffer.from(float32.buffer);
+    const rows = getDb().prepare(
+      `SELECT chunk_id, distance FROM chunk_embeddings
+       ORDER BY vec_distance_L2(embedding, ?) LIMIT ?`
+    ).all(buf, topK);
+    return rows.map(r => ({ chunkId: r.chunk_id, distance: r.distance, similarity: 1 - r.distance }));
+  } catch (e) { console.warn('[AI Vault] vec search failed:', e.message); return []; }
+}
+
+function deleteChunkEmbeddings(noteId) {
+  if (!sqliteVec) return;
+  try {
+    const chunkIds = getDb().prepare('SELECT id FROM chunks WHERE note_id=?').all(noteId).map(r => r.id);
+    if (!chunkIds.length) return;
+    const placeholders = chunkIds.map(() => '?').join(',');
+    getDb().prepare(`DELETE FROM chunk_embeddings WHERE chunk_id IN (${placeholders})`).run(...chunkIds);
+  } catch (e) { console.warn('[AI Vault] vec delete failed:', e.message); }
+}
+
+// ── [P2-T3] 实体操作 ──
+function saveEntity(entity) {
+  getDb().prepare('INSERT INTO entities (id,name,type,aliases_json,project_id,created_at) VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=?,type=?,aliases_json=?')
+    .run(entity.id, entity.name, entity.type || 'concept', stringifyJson(entity.aliases || []), entity.projectId || null, entity.createdAt || new Date().toISOString(),
+         entity.name, entity.type || 'concept', stringifyJson(entity.aliases || []));
+}
+function listEntities(projectId) {
+  const sql = projectId
+    ? 'SELECT * FROM entities WHERE project_id=? ORDER BY name'
+    : 'SELECT * FROM entities ORDER BY name';
+  return getDb().prepare(sql).all(projectId || null)
+    .map(r => ({ id: r.id, name: r.name, type: r.type, aliases: parseJson(r.aliases_json, []), projectId: r.project_id, createdAt: r.created_at }));
+}
+function saveEntityLink(entityId, noteId, mentionCount) {
+  getDb().prepare('INSERT INTO entity_links (entity_id,note_id,mention_count,created_at) VALUES (?,?,?,?) ON CONFLICT(entity_id,note_id) DO UPDATE SET mention_count=mention_count+?')
+    .run(entityId, noteId, mentionCount || 1, new Date().toISOString(), mentionCount || 1);
+}
+function getEntityLinks(entityId) {
+  return getDb().prepare('SELECT * FROM entity_links WHERE entity_id=?').all(entityId);
+}
+function getNoteEntities(noteId) {
+  return getDb().prepare(
+    'SELECT e.*, el.mention_count FROM entities e JOIN entity_links el ON e.id=el.entity_id WHERE el.note_id=?'
+  ).all(noteId).map(r => ({ id: r.id, name: r.name, type: r.type, aliases: parseJson(r.aliases_json, []), mentionCount: r.mention_count }));
+}
+
+// [P3-T4] 跨项目实体共现分析
+function getCrossProjectEntities(minProjects = 2) {
+  // 找出在多个项目中出现的实体
+  const sql = `
+    SELECT
+      e.id, e.name, e.type, e.aliases_json,
+      COUNT(DISTINCT n.project_id) as project_count,
+      GROUP_CONCAT(DISTINCT n.project_id) as project_ids,
+      SUM(el.mention_count) as total_mentions
+    FROM entities e
+    JOIN entity_links el ON e.id = el.entity_id
+    JOIN notes n ON el.note_id = n.id
+    WHERE n.project_id IS NOT NULL
+    GROUP BY e.id
+    HAVING COUNT(DISTINCT n.project_id) >= ?
+    ORDER BY project_count DESC, total_mentions DESC
+  `;
+  return getDb().prepare(sql).all(minProjects).map(r => ({
+    id: r.id,
+    name: r.name,
+    type: r.type,
+    aliases: parseJson(r.aliases_json, []),
+    projectCount: r.project_count,
+    projectIds: r.project_ids.split(','),
+    totalMentions: r.total_mentions
+  }));
+}
+
+// ── [P2-T5] 异步消化队列 ──
+function enqueueJob(job) {
+  getDb().prepare('INSERT INTO jobs (id,type,payload_json,status,created_at) VALUES (?,?,?,?,?)')
+    .run(job.id, job.type, stringifyJson(job.payload || {}), job.status || 'pending', job.createdAt || new Date().toISOString());
+}
+function dequeueJobs(limit = 10) {
+  const tx = getDb().transaction(() => {
+    const jobs = getDb().prepare(
+      "SELECT * FROM jobs WHERE status='pending' ORDER BY created_at LIMIT ?"
+    ).all(limit);
+    if (jobs.length) {
+      const ids = jobs.map(j => j.id);
+      const placeholders = ids.map(() => '?').join(',');
+      getDb().prepare(
+        `UPDATE jobs SET status='running', started_at=? WHERE id IN (${placeholders})`
+      ).run(new Date().toISOString(), ...ids);
+    }
+    return jobs.map(j => ({ ...j, payload: parseJson(j.payload_json, {}) }));
+  });
+  return tx();
+}
+function completeJob(id, error) {
+  if (error) {
+    getDb().prepare("UPDATE jobs SET status='failed', error=?, completed_at=? WHERE id=?")
+      .run(String(error).slice(0, 500), new Date().toISOString(), id);
+  } else {
+    getDb().prepare("UPDATE jobs SET status='done', completed_at=? WHERE id=?")
+      .run(new Date().toISOString(), id);
+  }
+}
+function retryJob(id) {
+  getDb().prepare("UPDATE jobs SET status='pending', retry_count=retry_count+1, error=NULL, started_at=NULL WHERE id=?").run(id);
+}
+function listJobs(status, limit = 50) {
+  const sql = status
+    ? "SELECT * FROM jobs WHERE status=? ORDER BY created_at DESC LIMIT ?"
+    : "SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?";
+  return getDb().prepare(sql).all(status || null, limit)
+    .map(j => ({ ...j, payload: parseJson(j.payload_json, {}) }));
+}
+
+// ── [P3-T1] 会话交接文档 ─
+function saveHandoff(handoff) {
+  getDb().prepare('INSERT INTO handoffs (id,project_id,content,supersedes_id,created_at) VALUES (?,?,?,?,?)')
+    .run(handoff.id, handoff.projectId, handoff.content, handoff.supersedesId || null, handoff.createdAt || new Date().toISOString());
+}
+function getLatestHandoff(projectId) {
+  const row = getDb().prepare(
+    'SELECT * FROM handoffs WHERE project_id=? ORDER BY created_at DESC LIMIT 1'
+  ).get(projectId);
+  if (!row) return null;
+  return { id: row.id, projectId: row.project_id, content: row.content, supersedesId: row.supersedes_id, createdAt: row.created_at };
+}
+function listHandoffs(projectId, limit = 10) {
+  const sql = projectId
+    ? 'SELECT * FROM handoffs WHERE project_id=? ORDER BY created_at DESC LIMIT ?'
+    : 'SELECT * FROM handoffs ORDER BY created_at DESC LIMIT ?';
+  return getDb().prepare(sql).all(projectId || null, limit)
+    .map(r => ({ id: r.id, projectId: r.project_id, content: r.content, supersedesId: r.supersedes_id, createdAt: r.created_at }));
+}
+
+// ── [P2-T1] 时间感知辅助 ──
+function markNoteSuperseded(noteId, supersededBy) {
+  getDb().prepare('UPDATE notes SET valid_until=?, supersedes_id=? WHERE id=?')
+    .run(new Date().toISOString(), supersededBy, noteId);
+}
+function getCurrentNotes(projectId) {
+  const sql = projectId
+    ? "SELECT * FROM notes WHERE project_id=? AND (valid_until IS NULL OR valid_until > datetime('now')) ORDER BY updated_at DESC"
+    : "SELECT * FROM notes WHERE valid_until IS NULL OR valid_until > datetime('now') ORDER BY updated_at DESC";
+  return getDb().prepare(sql).all(projectId || null).map(rowToNote);
+}
+
 module.exports = {
-  DB_FILE, SECRETS_FILE, getDb, migrateSchema,
+  DB_FILE, SECRETS_FILE, getDb, migrateSchema, hasVecSupport,
   loadData, saveData, saveNote, deleteNote, getNote,
   saveLink, clearLinks, listLinks,
-  listChunks, saveChunkEmbedding, replaceChunks,
+  listChunks, saveChunkEmbedding, saveChunkEmbeddingVec, searchVecKnn, deleteChunkEmbeddings, replaceChunks,
   loadArchiveProposals, saveArchiveProposal, saveArchiveProposals, deleteArchiveProposal, acceptArchiveProposal,
   loadMcpEvents, saveMcpEvents, recordMcpEvent,
   loadSyncState, saveSyncState, getSyncConfig, saveSyncConfig,
   loadSecrets, saveSecrets,
   hashToken, initTokens, findTokenByValue, listTokens, createToken, revokeToken,
-  writeAudit, listAudit
+  writeAudit, listAudit,
+  saveEntity, listEntities, saveEntityLink, getEntityLinks, getNoteEntities, getCrossProjectEntities,
+  enqueueJob, dequeueJobs, completeJob, retryJob, listJobs,
+  saveHandoff, getLatestHandoff, listHandoffs,
+  markNoteSuperseded, getCurrentNotes
 };
