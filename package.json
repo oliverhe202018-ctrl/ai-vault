@@ -5,8 +5,6 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "migrate": "node migrate_to_sqlite.js",
-    "migrate:apply": "node migrate_to_sqlite.js --apply",
     "discord": "node discord-bot.js",
     "sync": "node scripts/vault-sync.js"
   },

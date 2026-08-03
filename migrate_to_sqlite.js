@@ -1,4 +1,5 @@
 // [P3-T1] migrate_to_sqlite.js — 一次性迁移：vault_data.json → vault.db
+// 仅供灾难恢复/重新迁移使用，正常运行不依赖此脚本。
 // 用法：
 //   node migrate_to_sqlite.js            # dry-run，只校验不写入
 //   node migrate_to_sqlite.js --apply    # 实际写入，原 JSON 重命名为 .migrated

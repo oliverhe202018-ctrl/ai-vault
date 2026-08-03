@@ -1067,7 +1067,10 @@ function sanitizeNoteInput(item, index, data, fallbackProjectId, now) {
 const DEBUG = process.env.AI_VAULT_DEBUG === '1' || process.env.DEBUG === '1';
 const server = http.createServer(async (req, res) => {
   const startedAt = process.hrtime.bigint();
-  const { pathname, query } = url.parse(req.url, true);
+  // [M3] url.parse() → new URL()（消除 DEP0169 警告）
+  const parsedUrl = new URL(req.url, 'http://localhost');
+  const pathname = parsedUrl.pathname;
+  const query = Object.fromEntries(parsedUrl.searchParams);
   const method = req.method.toUpperCase();
   // [debug] 响应结束时打印请求日志（受 AI_VAULT_DEBUG=1 控制）
   if (DEBUG) {
@@ -1579,7 +1582,7 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/audit' && method === 'GET') {
     const limit = Math.min(Number(query.limit) || 100, 500);
     const offset = Math.max(Number(query.offset) || 0, 0);
-    return sendJson(res, 200, { entries: store.listAudit(limit, offset) });
+    return sendJson(res, 200, { entries: store.listAudit(limit, offset), total: store.countAudit() });
   }
   // [P3-T2] TLS / 绑定状态
   if (pathname === '/api/tls-status' && method === 'GET') {

@@ -41,3 +41,6 @@ vault_secrets.json
 *.log
 .DS_Store
 Thumbs.db
+
+# Test artifacts (regenerable evidence output)
+tests/test-evidence/

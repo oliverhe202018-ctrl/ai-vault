@@ -744,6 +744,10 @@ function listAudit(limit = 100, offset = 0) {
   return getDb().prepare('SELECT * FROM audit_log ORDER BY id DESC LIMIT ? OFFSET ?').all(limit, offset)
     .map(r => ({ id: r.id, timestamp: r.timestamp, tokenId: r.token_id, tokenName: r.token_name, action: r.action, resourceId: r.resource_id, ip: r.ip, detail: r.detail }));
 }
+// [M2] 审计日志总行数（供 /api/audit total 字段）
+function countAudit() {
+  return getDb().prepare('SELECT COUNT(*) AS n FROM audit_log').get().n;
+}
 
 // ─ [P1-T1] sqlite-vec 向量操作 ──
 function hasVecSupport() { return Boolean(sqliteVec); }
@@ -881,7 +885,7 @@ module.exports = {
   loadSyncState, saveSyncState, getSyncConfig, saveSyncConfig,
   loadSecrets, saveSecrets,
   hashToken, initTokens, findTokenByValue, listTokens, createToken, revokeToken,
-  writeAudit, listAudit,
+  writeAudit, listAudit, countAudit,
   saveEntity, listEntities, saveEntityLink, getEntityLinks, getNoteEntities, getCrossProjectEntities,
   saveHandoff, getLatestHandoff, listHandoffs,
   markNoteSuperseded, getCurrentNotes
