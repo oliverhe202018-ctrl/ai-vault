@@ -2,6 +2,34 @@
 
 对标「理想 AI Vault」7 大核心机制的三阶段实施计划。**v3 版：三个阶段已全部交付（commit 85b21b0），剩余工作为部署联调与改进项。**
 
+## 2026-08-04 — 集成收口：任务闭环、Live Map 折叠与数据完整性
+
+### Added
+
+- Jobs 队列、handoff MCP 工具、archive 自动触发闭环打通（fingerprint 去重、jobs enqueue/claim/complete/fail/recover 全流程）
+- Live Map 折叠架构：默认仅渲染 note.kind 聚合节点（约 4–5 个），单篇笔记按需展开，中性组间聚合边（线宽 = 1 + log2(跨组边数)）
+- 向量存储读写一致性常驻健康检查：`GET /api/health/vectors`（admin-only），支持全量、按 note、按 chunk 校验
+- 结构化向量初始化状态机（`not_started → seeding → rebuilding → ready/failed`），暴露于健康检查接口，替代固定 sleep 等待
+
+### Changed
+
+- Live Map 默认视图 SVG 文字元素数从约 219 降至 6，DOM 元素总数在折叠视图下减少约 98.6%，重建耗时减少约 91.6%
+- `/api/notes` 冷启动响应时间优化，正式进程内存占用从约 2.1–2.5 GB 降至约 367–606 MB
+- `archive_queue` 全部运行时写操作（create/accept/delete/auto-trigger）改为精确 SQL（单条 INSERT、`UPDATE ... WHERE id`、`DELETE ... WHERE id`），移除“读取 LIMIT 子集后整表覆写”模式
+- 迁移脚本与维护路径清理：`url.parse` 迁移至 `new URL()`、audit total 计数修复、废弃迁移脚本移除
+
+### Fixed
+
+- 修复 SQLite BLOB 向量解码 bug：Buffer 被误按字节数组转换为 2048 维，实际应为 512 维，导致历史 semantic 边相似度计算污染（已确认当前正式数据 598 notes / 2,319 semantic edges 基准干净，无需重算）
+- 修复 `chunk_embeddings`（vec0 虚拟表）不支持标准 UPSERT/REPLACE 语法导致的静默覆盖失败，改为事务化 DELETE + INSERT，新增 `vector_sync_failures` 失败追踪表
+- 修复 `archive_queue` 潜在整表数据丢失风险（超过 50 条 pending 或存在 non-pending 记录时可能被截断）
+
+### Notes
+
+- 历史 semantic 边数量（721/1643/1863/2030）已确认不可信，不应作为未来对比基准；当前基准为 598 notes 快照下 2,319 条 undirected semantic edges
+- `AGENTS.md` 新增数据库完整性规则：禁止运行时子集整表回写；完整快照/环形窗口例外（`/api/import`、categories、rejected_links 等）需显式声明
+- `/api/import` 当前无显式 replace 确认、dry-run 或 admin-only 限制，属于已知强化项，待后续单独处理
+
 ## 7 大机制达成状态
 
 | # | 机制 | 状态 | 说明 |
@@ -69,10 +97,28 @@
 
 ### 改进与修复
 
-- [ ] 🔧 suggested 边过多（17,931 条）：bigram 分词后 relatedScore ≥ 4 命中过泛，建议阈值提至 ≥6 或每节点 Top-5 截断
-- [ ] 🐛 /api/audit 响应的 total 字段为空（entries 正常）
-- [ ] 🧹 url.parse() DEP0169 警告：改用 new URL()
-- [ ] 🧹 删除遗留的一次性脚本 migrate_to_d_project.bat
+- [x] 🔧 suggested 边过多（17,931 条）：已实施每节点 Top-5 并集截断，fixture 测试 72 条（降幅 99.6%），explicit/semantic 不受影响（2026-08-03）
+- [x] 🐛 /api/audit 响应的 total 字段为空：store.js 新增 countAudit()，server.js 响应加 total 字段（2026-08-03）
+- [x] 🧹 url.parse() DEP0169 警告：server.js 改用 new URL(req.url, 'http://localhost')（2026-08-03）
+- [x] 🧹 删除遗留的一次性脚本 migrate_to_d_project.bat；migrate_to_sqlite.js 保留但从 package.json scripts 移除快捷命令（2026-08-03）
+
+### 维护与评估（2026-08-03）
+
+| 任务 | 状态 | 说明 |
+|------|------|------|
+| suggested 边 Top-5 并集截断 | ✅ | server.js buildGraph，每节点双向 Top-5 并集保留 |
+| /api/audit total 字段 | ✅ | store.js countAudit() + server.js 响应字段 |
+| DEP0169 警告消除 | ✅ | server.js url.parse → new URL |
+| 遗留脚本清理 | ✅ | migrate_to_d_project.bat 删除，migrate_to_sqlite.js 保留+scripts 清理 |
+| vault-sync union-merge 评估 | 📋 | 评估完成：推荐应用层合并方案（~120 行），待确认后实施 |
+| suggested 边社区检测评估 | 📋 | 评估完成：Louvain 方案中期推荐，500+ 笔记再引入 |
+
+### 已知限制与监控项
+
+| 事项 | 状态 | 说明 |
+|------|------|------|
+| package-lock.json 异常变更 | ⚠️ 已恢复 | 触发源未知，与本轮任务无关，已通过 `git checkout` 恢复干净；npm ls 校验通过 |
+| Live Map 渲染性能 | ✅ 阶段一完成 | 边分级显示（suggested 默认隐藏）+ 视口裁剪已实施；方向 1/4/5/6 待后续 |
 
 ## 审查问题 → 任务映射（全部解决）
 
