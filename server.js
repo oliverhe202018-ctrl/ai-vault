@@ -889,7 +889,9 @@ function relatedScore(left, right, keywordCache) {
 
 // [P2-T4] buildGraph 输出三类边：explicit（人工[[链接]]）/ semantic（autoLinks）/ suggested（关键词重叠降级）
 // 性能：预计算 noteKeywords 缓存消除内层正则；semantic 与 suggested 允许跨项目，同项目 ×1.5
-function buildGraph(notes) {
+function buildGraph(notes, options = {}) {
+  // [T9] includeSuggested=false 时跳过 suggested 边计算（/api/notes 默认不下发，前端按需懒加载）
+  const includeSuggested = options.includeSuggested !== false;
   const start = Date.now();
   const titles = new Map(notes.map(note => [note.title.trim().toLowerCase(), note]));
   const links = [];
@@ -899,6 +901,9 @@ function buildGraph(notes) {
   notes.forEach(note => keywordCache.set(note.id, noteKeywords(note)));
 
   // 1. explicit 边：人工 [[链接]]（同项目或跨项目均允许，但同项目 ×1.5）
+  // [P3-T3-fix] rel_type 透传：从 links 表建立 (source:target:type) → rel_type 索引，供 Live Map 着色
+  const allLinks = store.listLinks();
+  const relTypeOf = new Map(allLinks.map(l => [`${l.source_id}:${l.target_id}:${l.type}`, l.rel_type || 'similar']));
   notes.forEach(note => {
     noteLinks(note).forEach(title => {
       const target = titles.get(title.toLowerCase());
@@ -907,7 +912,7 @@ function buildGraph(notes) {
         if (knownPairs.has(key)) return;
         knownPairs.add(key);
         const sameProject = (note.projectId || 'personal-vault') === (target.projectId || 'personal-vault');
-        links.push({ source: note.id, target: target.id, type: 'explicit', score: sameProject ? 15 : 10 });
+        links.push({ source: note.id, target: target.id, type: 'explicit', score: sameProject ? 15 : 10, relType: relTypeOf.get(`${key}:explicit`) || 'similar' });
       }
     });
   });
@@ -915,7 +920,7 @@ function buildGraph(notes) {
   // 2. semantic 边：[P3-T1] 改从 links 表读取（type=semantic），不再用 note.autoLinks
   const seenSemantic = new Set();
   const noteById = new Map(notes.map(n => [n.id, n]));
-  store.listLinks().filter(l => l.type === 'semantic').forEach(link => {
+  allLinks.filter(l => l.type === 'semantic').forEach(link => {
     const note = noteById.get(link.source_id);
     const target = noteById.get(link.target_id);
     if (!note || !target) return;
@@ -925,10 +930,13 @@ function buildGraph(notes) {
     const explicitKey = `${note.id}:${target.id}`;
     if (knownPairs.has(explicitKey) || knownPairs.has(`${target.id}:${note.id}`)) return;
     const sameProject = (note.projectId || 'personal-vault') === (target.projectId || 'personal-vault');
-    links.push({ source: note.id, target: target.id, type: 'semantic', score: Number(((link.similarity || 0.5) * (sameProject ? 12 : 8)).toFixed(2)), similarity: link.similarity });
+    links.push({ source: note.id, target: target.id, type: 'semantic', score: Number(((link.similarity || 0.5) * (sameProject ? 12 : 8)).toFixed(2)), similarity: link.similarity, relType: link.rel_type || 'similar' });
   });
 
   // 3. suggested 边：关键词重叠 ≥ 4（保留作为无向量时的降级），允许跨项目
+  // [M1] Top-5 并集截断：每节点（source+target 双向）按分数排序只保留 Top-5，并集策略
+  if (includeSuggested) {
+  const suggestedCandidates = [];
   notes.forEach((note, index) => notes.slice(index + 1).forEach(target => {
     if (knownPairs.has(`${note.id}:${target.id}`) || knownPairs.has(`${target.id}:${note.id}`)) return;
     const semanticKey = [note.id, target.id].sort().join('::');
@@ -936,9 +944,29 @@ function buildGraph(notes) {
     const score = relatedScore(note, target, keywordCache);
     if (score < 4) return;
     const sameProject = (note.projectId || 'personal-vault') === (target.projectId || 'personal-vault');
-    links.push({ source: note.id, target: target.id, type: 'suggested', score: sameProject ? Math.round(score * 1.5) : score });
+    suggestedCandidates.push({ source: note.id, target: target.id, type: 'suggested', score: sameProject ? Math.round(score * 1.5) : score });
   }));
+  // 每节点按分数降序取 Top-5（并集：source 或 target 任一方向进入即保留）
+  // 注意：O(N²) 遍历中 edge 的 source 始终在前（slice(index+1)），因此需将 edge 同时加入两端节点的候选列表
+  const nodeCandidates = new Map(); // nodeId → [edge, ...]
+  suggestedCandidates.forEach(edge => {
+    for (const nodeId of [edge.source, edge.target]) {
+      if (!nodeCandidates.has(nodeId)) nodeCandidates.set(nodeId, []);
+      nodeCandidates.get(nodeId).push(edge);
+    }
+  });
+  // 并集：一条边只要在其任一端点的 Top-5 中即被保留
+  const keptEdges = new Set();
+  nodeCandidates.forEach((edges, nodeId) => {
+    const sorted = [...edges].sort((a, b) => b.score - a.score);
+    sorted.slice(0, 5).forEach(e => keptEdges.add(e));
+  });
+  links.push(...keptEdges);
+  }
 
+  const explicit = links.filter(link => link.type === 'explicit').length;
+  const semantic = links.filter(link => link.type === 'semantic').length;
+  const suggested = links.filter(link => link.type === 'suggested').length;
   return {
     nodes: notes.map(note => ({
       id: note.id,
@@ -952,7 +980,7 @@ function buildGraph(notes) {
       updatedAt: note.updatedAt
     })),
     links,
-    meta: { generatedIn: Date.now() - start, explicit: links.filter(l => l.type === 'explicit').length, semantic: links.filter(l => l.type === 'semantic').length, suggested: links.filter(l => l.type === 'suggested').length }
+    meta: { generatedIn: Date.now() - start, explicit, semantic, suggested, visibleLinks: explicit + semantic, hiddenLinks: suggested }
   };
 }
 
@@ -1127,9 +1155,11 @@ const server = http.createServer(async (req, res) => {
     const category = String(query.category || '');
     const notes = data.notes.filter(note => !category || note.category === category)
       .filter(note => !search || [note.title, note.content, note.category, ...normalizeTags(note.tags)].join(' ').toLowerCase().includes(search));
-    return sendJson(res, 200, { notes, categories: data.categories, projects: data.projects, graph: buildGraph(data.notes) });
+    // [T9] suggested 边默认不下发（前端默认隐藏且未加载），?includeSuggested=1 时按需返回
+    const graph = buildGraph(data.notes, { includeSuggested: query.includeSuggested === '1' });
+    return sendJson(res, 200, { notes, categories: data.categories, projects: data.projects, graph });
   }
-  if (pathname === '/api/graph' && method === 'GET') return sendJson(res, 200, buildGraph(query.project ? data.notes.filter(note => (note.projectId || 'personal-vault') === query.project) : data.notes));
+  if (pathname === '/api/graph' && method === 'GET') return sendJson(res, 200, buildGraph(query.project ? data.notes.filter(note => (note.projectId || 'personal-vault') === query.project) : data.notes, { includeSuggested: query.includeSuggested === '1' }));
   if (pathname === '/api/templates' && method === 'GET') return sendJson(res, 200, { templates: KNOWLEDGE_TEMPLATES });
   if (pathname === '/api/memory' && method === 'GET') {
     const project = data.projects.find(item => item.id === query.project);
