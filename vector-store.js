@@ -13,6 +13,15 @@ const embedder = require('./embedder');
 
 const VECTORS_BIN = path.join(__dirname, 'vault_vectors.bin');
 const VECTORS_MAP = path.join(__dirname, 'vault_vectors.json');
+const EXPECTED_DIMENSION = 512;
+
+function isValidVector(vec) {
+  return Boolean(vec && (Array.isArray(vec) || ArrayBuffer.isView(vec)) && vec.length === EXPECTED_DIMENSION);
+}
+
+function warnInvalidVector(context, vec) {
+  console.warn(`[AI Vault] rejected invalid embedding in ${context}: expected ${EXPECTED_DIMENSION} dimensions, received ${vec?.length ?? 0}`);
+}
 
 // [P2-T1] 可选 hnswlib 加载；失败优雅降级
 let Hnswlib = null;
@@ -42,6 +51,10 @@ function load() {
   try {
     const map = JSON.parse(fs.readFileSync(VECTORS_MAP, 'utf8'));
     if (!map || !Array.isArray(map.chunks)) return false;
+    if (map.dimension !== EXPECTED_DIMENSION) {
+      warnInvalidVector('persisted vector metadata', { length: map.dimension || 0 });
+      return false;
+    }
     store.dimension = map.dimension || 0;
     store.model = map.model || '';
     store.chunks = map.chunks.map(item => ({ ...item, vec: null })); // 向量暂不载入内存
@@ -67,6 +80,14 @@ function load() {
       try {
         const vectors = JSON.parse(fs.readFileSync(VECTORS_BIN, 'utf8'));
         if (Array.isArray(vectors) && vectors.length === store.chunks.length) {
+          if (!vectors.every(isValidVector)) {
+            const invalid = vectors.find(vec => !isValidVector(vec));
+            warnInvalidVector('persisted linear vector data', invalid);
+            store.chunks = [];
+            store.dimension = 0;
+            store.backend = 'none';
+            return false;
+          }
           store.chunks.forEach((chunk, i) => { chunk.vec = vectors[i]; });
           store.backend = 'linear';
           return true;
@@ -107,18 +128,25 @@ async function buildIncremental(chunksToIndex, options = {}) {
   const existingByHash = new Map(store.chunks.filter(c => c.hash).map(c => [`${c.docId}:${c.hash}`, c]));
   const newChunks = [];
   const reused = [];
+  let validInputCount = 0;
 
   for (const item of chunksToIndex) {
     if (!item || !item.chunkId || !item.docId || !item.hash) continue;
+    validInputCount++;
+    if (item.vec && item.vec.length !== dim) {
+      warnInvalidVector(`incremental chunk ${item.chunkId}`, item.vec);
+      newChunks.push({ ...item, vec: null });
+      continue;
+    }
     if (force) { newChunks.push(item); continue; }
     const sameId = existingByChunkId.get(item.chunkId);
-    if (sameId && sameId.hash === item.hash && sameId.vec) {
+    if (sameId && sameId.hash === item.hash && sameId.vec && sameId.vec.length === dim) {
       reused.push(item);
       continue;
     }
     // 同 docId 下相同 hash 的旧向量可复用
     const sameHash = existingByHash.get(`${item.docId}:${item.hash}`);
-    if (sameHash && sameHash.vec) {
+    if (sameHash && sameHash.vec && sameHash.vec.length === dim) {
       // 复用旧向量但更新 chunkId 引用
       newChunks.push({ ...item, vec: sameHash.vec, reusedFrom: sameHash.chunkId });
       continue;
@@ -126,10 +154,20 @@ async function buildIncremental(chunksToIndex, options = {}) {
     newChunks.push(item);
   }
 
-  // 批量 embed 新 chunk
+  // [T9-followup] 冷启动时 SQLite 已播种全部同 hash 向量，则无需重建索引或重写大型持久化文件。
+  if (!force && newChunks.length === 0 && reused.length === validInputCount && store.chunks.length === validInputCount) {
+    return { added: 0, reused: validInputCount, total: store.chunks.length, backend: store.backend, changed: false, updatedChunkIds: [], updatedDocIds: [] };
+  }
+
+  // 批量 embed 新 chunk（[T9] 分批 + setImmediate 让出事件循环，避免冷启动全量重建阻塞 HTTP 请求）
   const toEmbed = newChunks.filter(c => !c.vec);
-  const embedded = toEmbed.length ? await embedder.embed(toEmbed.map(c => c.text)) : [];
-  toEmbed.forEach((c, i) => { c.vec = embedded[i] || []; });
+  const EMBED_BATCH = 32;
+  for (let i = 0; i < toEmbed.length; i += EMBED_BATCH) {
+    const batch = toEmbed.slice(i, i + EMBED_BATCH);
+    const vecs = await embedder.embed(batch.map(c => c.text));
+    batch.forEach((c, j) => { c.vec = vecs[j] || []; });
+    await new Promise(resolve => setImmediate(resolve));
+  }
 
   // 合并结果：保留旧 chunk + 复用的 + 新计算的
   const keepOld = new Map(store.chunks.filter(c => {
@@ -176,12 +214,16 @@ async function buildIncremental(chunksToIndex, options = {}) {
     }
   }
 
-  persist();
+  // SQLite 是正式持久层时由调用方增量回写变化 chunk；避免每次改动都重写遗留全量向量文件。
+  if (options.persist !== false) persist();
   return {
-    added: newChunks.length - reused.length,
-    reused: reused.length + (newChunks.length - toEmbed.length),
+    added: toEmbed.length,
+    reused: validInputCount - toEmbed.length,
     total: store.chunks.length,
-    backend: store.backend
+    backend: store.backend,
+    changed: true,
+    updatedChunkIds: newChunks.filter(chunk => chunk.vec && chunk.vec.length === dim).map(chunk => chunk.chunkId),
+    updatedDocIds: [...new Set(newChunks.filter(chunk => chunk.vec && chunk.vec.length === dim).map(chunk => chunk.docId))]
   };
 }
 
@@ -274,9 +316,11 @@ function clear() {
 // rows: [{ chunkId, docId, hash, vec: number[], heading, text }]
 function seedFromRows(rows) {
   if (!Array.isArray(rows) || rows.length === 0) return { total: 0, backend: 'none' };
-  const valid = rows.filter(r => r.vec && Array.isArray(r.vec) && r.vec.length > 0);
+  const invalid = rows.filter(r => r.vec && !isValidVector(r.vec));
+  invalid.forEach(r => warnInvalidVector(`SQLite seed chunk ${r.chunkId || 'unknown'}`, r.vec));
+  const valid = rows.filter(r => isValidVector(r.vec));
   if (valid.length === 0) return { total: 0, backend: 'none' };
-  const dim = valid[0].vec.length;
+  const dim = EXPECTED_DIMENSION;
   store.dimension = dim;
   store.chunks = valid.map(r => ({ chunkId: r.chunkId, docId: r.docId, hash: r.hash, vec: r.vec }));
   store.index = null;

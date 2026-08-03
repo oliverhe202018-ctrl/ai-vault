@@ -26,6 +26,8 @@ try { sqliteVec = require('sqlite-vec'); } catch (e) {
 
 const DB_FILE = process.env.AI_VAULT_DB || path.join(__dirname, 'vault.db');
 const SECRETS_FILE = path.join(__dirname, 'vault_secrets.json'); // [P3-T1] 密钥独立文件，不进 DB 避免被同步
+const EMBEDDING_DIMENSION = 512;
+const EMBEDDING_BYTES = EMBEDDING_DIMENSION * Float32Array.BYTES_PER_ELEMENT;
 
 // [P3-T1] 单例连接（WAL + busy_timeout），全进程共享
 let db = null;
@@ -191,6 +193,15 @@ function migrateSchema(conn) {
       detail TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(timestamp DESC);
+    CREATE TABLE IF NOT EXISTS vector_sync_failures (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      chunk_id TEXT NOT NULL,
+      operation TEXT NOT NULL,
+      error TEXT NOT NULL,
+      attempted_at TEXT NOT NULL,
+      resolved_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_vector_sync_failures_chunk ON vector_sync_failures(chunk_id, resolved_at);
     CREATE TABLE IF NOT EXISTS mcp_events (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       timestamp TEXT NOT NULL,
@@ -459,28 +470,69 @@ function clearLinks(type) {
   if (type) getDb().prepare('DELETE FROM links WHERE type=?').run(type);
   else getDb().prepare('DELETE FROM links').run();
 }
+function deleteLinksForNotes(noteIds, type) {
+  const ids = [...new Set((noteIds || []).filter(Boolean))];
+  if (!ids.length) return 0;
+  const placeholders = ids.map(() => '?').join(',');
+  const params = type ? [type, ...ids, ...ids] : [...ids, ...ids];
+  const sql = type
+    ? `DELETE FROM links WHERE type=? AND (source_id IN (${placeholders}) OR target_id IN (${placeholders}))`
+    : `DELETE FROM links WHERE source_id IN (${placeholders}) OR target_id IN (${placeholders})`;
+  return getDb().prepare(sql).run(...params).changes;
+}
 function listLinks() {
   return getDb().prepare('SELECT * FROM links').all();
 }
 
 // [P3-T1] chunks + embeddings（混合方案：BLOB 存 SQLite，KNN 走内存）
+function rowToChunk(r) {
+  const embedding = r.embedding ? (Buffer.isBuffer(r.embedding) ? r.embedding : Buffer.from(r.embedding)) : null;
+  let vec = null;
+  if (embedding) {
+    if (embedding.byteLength !== EMBEDDING_BYTES) {
+      console.warn(`[AI Vault] rejected invalid embedding BLOB for chunk ${r.id}: expected ${EMBEDDING_BYTES} bytes (${EMBEDDING_DIMENSION} dimensions), received ${embedding.byteLength}`);
+    } else {
+      vec = new Float32Array(embedding.buffer.slice(embedding.byteOffset, embedding.byteOffset + embedding.byteLength));
+    }
+  }
+  return {
+    chunkId: r.id, docId: r.note_id, heading: r.heading, text: r.text, hash: r.hash, seq: r.seq,
+    vec
+  };
+}
 function listChunks() {
-  return getDb().prepare('SELECT id, note_id, heading, text, hash, seq, embedding FROM chunks').all()
-    .map(r => ({
-      chunkId: r.id, docId: r.note_id, heading: r.heading, text: r.text, hash: r.hash, seq: r.seq,
-      vec: r.embedding ? Array.from(new Float32Array(r.embedding.buffer ? r.embedding : Buffer.from(r.embedding))) : null
-    }));
+  return getDb().prepare('SELECT id, note_id, heading, text, hash, seq, embedding FROM chunks').all().map(rowToChunk);
+}
+function listChunksBatch(limit = 250, offset = 0) {
+  return getDb().prepare('SELECT id, note_id, heading, text, hash, seq, embedding FROM chunks ORDER BY rowid LIMIT ? OFFSET ?')
+    .all(Math.max(1, limit), Math.max(0, offset)).map(rowToChunk);
 }
 function saveChunkEmbedding(chunkId, vec) {
+  if (!vec || vec.length !== EMBEDDING_DIMENSION) {
+    throw new RangeError(`Invalid embedding dimension for chunk ${chunkId}: expected ${EMBEDDING_DIMENSION}, received ${vec?.length ?? 0}`);
+  }
   const buf = Buffer.from(new Float32Array(vec).buffer);
   getDb().prepare('UPDATE chunks SET embedding=? WHERE id=?').run(buf, chunkId);
 }
 function replaceChunks(noteId, chunks) {
   const conn = getDb();
   const tx = conn.transaction(() => {
+    const existing = conn.prepare('SELECT id, heading, text, hash, seq FROM chunks WHERE note_id=? ORDER BY seq').all(noteId);
+    const unchanged = existing.length === chunks.length && chunks.every((chunk, index) => {
+      const old = existing[index];
+      return old && old.id === chunk.id && old.heading === chunk.heading && old.text === chunk.text && old.hash === chunk.hash && old.seq === index;
+    });
+    // [T9-followup] 同 hash/内容的 chunk 已持久化时直接复用，避免冷启动删除并重插全部 chunk。
+    if (unchanged) return;
+    // [T9] 保留 hash 未变更 chunk 的 embedding BLOB，避免每次重建清空向量导致下次冷启动全量重算
+    const preserved = new Map(conn.prepare('SELECT id, hash, embedding FROM chunks WHERE note_id=? AND embedding IS NOT NULL').all(noteId)
+      .map(r => [r.id, r]));
     conn.prepare('DELETE FROM chunks WHERE note_id=?').run(noteId);
-    const ins = conn.prepare('INSERT INTO chunks (id,note_id,heading,text,hash,seq) VALUES (?,?,?,?,?,?)');
-    chunks.forEach((c, i) => ins.run(c.id, noteId, c.heading, c.text, c.hash, i));
+    const ins = conn.prepare('INSERT INTO chunks (id,note_id,heading,text,hash,seq,embedding) VALUES (?,?,?,?,?,?,?)');
+    chunks.forEach((c, i) => {
+      const old = preserved.get(c.id);
+      ins.run(c.id, noteId, c.heading, c.text, c.hash, i, old && old.hash === c.hash ? old.embedding : null);
+    });
   });
   tx();
 }
@@ -533,7 +585,7 @@ function saveArchiveProposals(proposals) {
   tx();
 }
 function deleteArchiveProposal(id) {
-  getDb().prepare('DELETE FROM archive_queue WHERE id=?').run(id);
+  return getDb().prepare('DELETE FROM archive_queue WHERE id=?').run(id).changes;
 }
 function acceptArchiveProposal(id) {
   return getDb().prepare("UPDATE archive_queue SET status='accepted' WHERE id=? AND status='pending'").run(id).changes;
@@ -753,16 +805,135 @@ function countAudit() {
 function hasVecSupport() { return Boolean(sqliteVec); }
 
 function saveChunkEmbeddingVec(chunkId, vec) {
-  if (!sqliteVec) return;
+  if (!sqliteVec) return { success: false, skipped: true, error: 'sqlite-vec unavailable' };
+  if (!vec || vec.length !== EMBEDDING_DIMENSION) {
+    const error = `Invalid sqlite-vec embedding dimension: expected ${EMBEDDING_DIMENSION}, received ${vec?.length ?? 0}`;
+    getDb().prepare('INSERT INTO vector_sync_failures (chunk_id,operation,error,attempted_at) VALUES (?,?,?,?)')
+      .run(String(chunkId || ''), 'replace', error, new Date().toISOString());
+    console.warn(`[AI Vault] rejected invalid sqlite-vec embedding for chunk ${chunkId}: ${error}`);
+    return { success: false, skipped: false, chunkId, error };
+  }
+  const conn = getDb();
   try {
     const float32 = new Float32Array(vec);
     const buf = Buffer.from(float32.buffer);
-    getDb().prepare('INSERT OR REPLACE INTO chunk_embeddings(chunk_id, embedding) VALUES (?, ?)').run(chunkId, buf);
-  } catch (e) { console.warn('[AI Vault] vec save failed:', e.message); }
+    // sqlite-vec vec0 不支持 UPSERT/REPLACE；必须在同一事务中精确删除后插入。
+    const replace = conn.transaction(() => {
+      const deleted = conn.prepare('DELETE FROM chunk_embeddings WHERE chunk_id=?').run(chunkId).changes;
+      const inserted = conn.prepare('INSERT INTO chunk_embeddings(chunk_id, embedding) VALUES (?, ?)').run(chunkId, buf);
+      return { deleted, inserted: inserted.changes };
+    });
+    const result = replace.immediate();
+    conn.prepare('UPDATE vector_sync_failures SET resolved_at=? WHERE chunk_id=? AND resolved_at IS NULL')
+      .run(new Date().toISOString(), chunkId);
+    return { success: true, skipped: false, chunkId, deleted: result.deleted, inserted: result.inserted };
+  } catch (e) {
+    const error = String(e.message || e);
+    try {
+      conn.prepare('INSERT INTO vector_sync_failures (chunk_id,operation,error,attempted_at) VALUES (?,?,?,?)')
+        .run(String(chunkId || ''), 'replace', error, new Date().toISOString());
+    } catch (logError) {
+      console.error('[AI Vault] vector sync failure log write failed:', logError.message);
+    }
+    console.warn('[AI Vault] vec save failed:', error);
+    return { success: false, skipped: false, chunkId, error };
+  }
+}
+
+function listVectorSyncFailures(options = {}) {
+  const limit = Math.max(1, Math.min(1000, Number(options.limit) || 100));
+  const rows = options.unresolvedOnly
+    ? getDb().prepare('SELECT * FROM vector_sync_failures WHERE resolved_at IS NULL ORDER BY id DESC LIMIT ?').all(limit)
+    : getDb().prepare('SELECT * FROM vector_sync_failures ORDER BY id DESC LIMIT ?').all(limit);
+  return rows.map(row => ({
+    id: row.id,
+    chunkId: row.chunk_id,
+    operation: row.operation,
+    error: row.error,
+    attemptedAt: row.attempted_at,
+    resolvedAt: row.resolved_at
+  }));
+}
+
+function checkVectorConsistency(options = {}) {
+  const conn = getDb();
+  const requestedChunkIds = [...new Set((options.chunkIds || []).map(String).filter(Boolean))].slice(0, 500);
+  const noteId = options.noteId ? String(options.noteId) : null;
+  let chunkWhere = 'c.embedding IS NOT NULL';
+  let chunkParams = [];
+  let vecWhere = '(c.id IS NULL OR c.embedding IS NULL)';
+  let vecParams = [];
+
+  if (requestedChunkIds.length) {
+    const placeholders = requestedChunkIds.map(() => '?').join(',');
+    chunkWhere += ` AND c.id IN (${placeholders})`;
+    chunkParams = requestedChunkIds;
+    vecWhere += ` AND v.chunk_id IN (${placeholders})`;
+    vecParams = requestedChunkIds;
+  } else if (noteId) {
+    chunkWhere += ' AND c.note_id=?';
+    chunkParams = [noteId];
+    // 已删除的 vec 孤儿不再携带 note_id；noteId 子集只能检查仍可关联到该笔记的 vec 行。
+    vecWhere += ' AND c.note_id=?';
+    vecParams = [noteId];
+  }
+
+  const mismatches = [];
+  const orphanedInChunks = [];
+  let totalChecked = 0;
+  const chunkRows = conn.prepare(`
+    SELECT c.id AS chunk_id, c.embedding AS chunk_embedding, v.embedding AS vec_embedding
+    FROM chunks c
+    LEFT JOIN chunk_embeddings v ON v.chunk_id=c.id
+    WHERE ${chunkWhere}
+  `).iterate(...chunkParams);
+  for (const row of chunkRows) {
+    totalChecked += 1;
+    if (row.vec_embedding == null) {
+      orphanedInChunks.push({ chunkId: row.chunk_id, reason: 'missing_in_chunk_embeddings' });
+      continue;
+    }
+    const chunkEmbedding = Buffer.isBuffer(row.chunk_embedding) ? row.chunk_embedding : Buffer.from(row.chunk_embedding);
+    const vecEmbedding = Buffer.isBuffer(row.vec_embedding) ? row.vec_embedding : Buffer.from(row.vec_embedding);
+    if (chunkEmbedding.length !== EMBEDDING_BYTES || vecEmbedding.length !== EMBEDDING_BYTES) {
+      mismatches.push({
+        chunkId: row.chunk_id,
+        reason: 'invalid_embedding_size',
+        chunkBytes: chunkEmbedding.length,
+        vecBytes: vecEmbedding.length
+      });
+    } else if (!chunkEmbedding.equals(vecEmbedding)) {
+      mismatches.push({
+        chunkId: row.chunk_id,
+        reason: 'embedding_content_mismatch',
+        chunkBytes: chunkEmbedding.length,
+        vecBytes: vecEmbedding.length
+      });
+    }
+  }
+
+  const orphanedInVec = conn.prepare(`
+    SELECT v.chunk_id, CASE WHEN c.id IS NULL THEN 'missing_chunk' ELSE 'missing_chunk_embedding' END AS reason
+    FROM chunk_embeddings v
+    LEFT JOIN chunks c ON c.id=v.chunk_id
+    WHERE ${vecWhere}
+    ORDER BY v.chunk_id
+  `).all(...vecParams).map(row => ({ chunkId: row.chunk_id, reason: row.reason }));
+
+  return {
+    totalChecked,
+    mismatches,
+    orphanedInVec,
+    orphanedInChunks
+  };
 }
 
 function searchVecKnn(queryVec, topK = 50) {
   if (!sqliteVec) return [];
+  if (!queryVec || queryVec.length !== EMBEDDING_DIMENSION) {
+    console.warn(`[AI Vault] rejected invalid sqlite-vec query: expected ${EMBEDDING_DIMENSION} dimensions, received ${queryVec?.length ?? 0}`);
+    return [];
+  }
   try {
     const float32 = new Float32Array(queryVec);
     const buf = Buffer.from(float32.buffer);
@@ -876,8 +1047,8 @@ function getCurrentNotes(projectId) {
 module.exports = {
   DB_FILE, SECRETS_FILE, getDb, migrateSchema, hasVecSupport,
   loadData, saveData, saveNote, deleteNote, getNote,
-  saveLink, clearLinks, listLinks,
-  listChunks, saveChunkEmbedding, saveChunkEmbeddingVec, searchVecKnn, deleteChunkEmbeddings, replaceChunks,
+  saveLink, clearLinks, deleteLinksForNotes, listLinks,
+  listChunks, listChunksBatch, saveChunkEmbedding, saveChunkEmbeddingVec, listVectorSyncFailures, checkVectorConsistency, searchVecKnn, deleteChunkEmbeddings, replaceChunks,
   loadArchiveProposals, getArchiveProposal, createArchiveProposal, saveArchiveProposal, saveArchiveProposals, deleteArchiveProposal, acceptArchiveProposal,
   createArchiveProposalIfAbsent, clearPendingAutoProposals,
   enqueueJob, claimJob, completeJob, failJob, recoverStaleJobs, listJobs, deleteEntityLinksForNote,

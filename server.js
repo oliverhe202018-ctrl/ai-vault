@@ -39,6 +39,15 @@ const BIND_HOST = USE_TLS ? (process.env.AI_VAULT_HOST || '0.0.0.0') : '127.0.0.
 // [P3-T2] 限流：每 token 每 IP 60 req/min 滑动窗口
 const RATE_LIMIT_PER_MIN = 60;
 const rateLimitMap = new Map(); // key: `${tokenId}:${ip}` → [timestamps]
+const vectorInitializationState = {
+  phase: 'not_started',
+  running: false,
+  batchesProcessed: 0,
+  chunksLoaded: 0,
+  startedAt: null,
+  completedAt: null,
+  error: null
+};
 const KNOWLEDGE_TEMPLATES = {
   '决策': '# 决策：\n\n## 结论\n\n## 背景与问题\n\n## 备选方案\n\n## 选择原因\n\n## 风险与复盘时间\n\n## 关联\n',
   'SOP': '# SOP：\n\n## 适用场景\n\n## 前置条件\n\n## 执行步骤\n1. \n\n## 验收标准\n\n## 异常处理\n\n## 关联\n',
@@ -91,7 +100,10 @@ function loadData() {
 
 // [P3-T1] 归档建议 / MCP 事件 / Secrets / SyncState 全部委托 store.js
 const loadArchiveProposals = store.loadArchiveProposals.bind(store);
-const saveArchiveProposals = store.saveArchiveProposals.bind(store);
+const getArchiveProposal = store.getArchiveProposal.bind(store);
+const createArchiveProposal = store.createArchiveProposal.bind(store);
+const deleteArchiveProposal = store.deleteArchiveProposal.bind(store);
+const acceptArchiveProposal = store.acceptArchiveProposal.bind(store);
 const loadMcpEvents = store.loadMcpEvents.bind(store);
 const saveMcpEvents = store.saveMcpEvents.bind(store);
 const recordMcpEvent = store.recordMcpEvent.bind(store);
@@ -200,11 +212,15 @@ ${recentResearch}
 
 // [P2-T1][P2-T4][P1-T1] 全量重建向量 + 自动连线（防抖后调用）
 async function rebuildVectorsAndAutoLinks(data) {
+  const perfStart = Date.now();
   const index = ensureVaultIndex(data);
+  const indexMs = Date.now() - perfStart;
   // [P3-T1] 持久化 chunks 到 SQLite（供 seedFromRows 启动时加载）
+  const replaceStart = Date.now();
   index.documents.forEach(doc => {
     store.replaceChunks(doc.id, doc.chunks.map(c => ({ id: c.id, heading: c.heading, text: c.text, hash: contentHash(`${doc.hash}:${c.heading}:${c.text.slice(0, 200)}`) })));
   });
+  const replaceChunksMs = Date.now() - replaceStart;
   // 1. 增量构建向量
   const chunksToIndex = [];
   index.documents.forEach(doc => {
@@ -212,19 +228,37 @@ async function rebuildVectorsAndAutoLinks(data) {
       chunksToIndex.push({ chunkId: chunk.id, docId: doc.id, hash: contentHash(`${doc.hash}:${chunk.heading}:${chunk.text.slice(0, 200)}`), text: `${chunk.heading}\n${chunk.text}` });
     });
   });
-  const vectorResult = await vectorStore.buildIncremental(chunksToIndex, {});
+  const incrementalStart = Date.now();
+  const vectorResult = await vectorStore.buildIncremental(chunksToIndex, { persist: false });
+  const incrementalMs = Date.now() - incrementalStart;
   // [P1-T1] 向量同时写入 sqlite-vec 持久化索引 + SQLite BLOB 备份
+  const writebackStart = Date.now();
+  const updatedChunkIds = new Set(vectorResult.updatedChunkIds || []);
+  const vecWriteFailures = [];
   vectorStore.forEachChunk && vectorStore.forEachChunk(chunk => {
-    if (chunk.vec) {
+    if (chunk.vec && updatedChunkIds.has(chunk.chunkId)) {
       store.saveChunkEmbedding(chunk.chunkId, chunk.vec);
-      store.saveChunkEmbeddingVec(chunk.chunkId, chunk.vec);
+      const vecWrite = store.saveChunkEmbeddingVec(chunk.chunkId, chunk.vec);
+      if (vecWrite && !vecWrite.success && !vecWrite.skipped) {
+        vecWriteFailures.push({ chunkId: chunk.chunkId, error: vecWrite.error });
+      }
     }
   });
+  vectorResult.vecWriteFailures = vecWriteFailures;
+  if (vecWriteFailures.length) {
+    console.error(`[AI Vault] ${vecWriteFailures.length} sqlite-vec write(s) failed; details persisted in vector_sync_failures`);
+  }
+  const writebackMs = Date.now() - writebackStart;
   // 2. 为每篇笔记生成 autoLinks（仅对有向量的笔记）
-  if (vectorResult.total > 0) {
+  const autoLinksStart = Date.now();
+  const hasSemanticLinks = store.listLinks().some(link => link.type === 'semantic');
+  if (vectorResult.total > 0 && (vectorResult.changed || !hasSemanticLinks)) {
     // [P3-T1][P2-T2] autoLinks 改写 links 表（type=semantic, rel_type=similar）
-    store.clearLinks('semantic');
-    for (const note of data.notes) {
+    const updatedDocIds = new Set(vectorResult.updatedDocIds || []);
+    const notesToLink = hasSemanticLinks ? data.notes.filter(note => updatedDocIds.has(note.id)) : data.notes;
+    if (hasSemanticLinks) store.deleteLinksForNotes([...updatedDocIds], 'semantic');
+    else store.clearLinks('semantic');
+    for (const note of notesToLink) {
       const noteId = note.id;
       const neighbors = vectorStore.searchDocNeighbors(noteId, 5);
       const rejectedPairs = (data.rejectedLinks || []).filter(pair => pair.from === noteId || pair.to === noteId).map(pair => pair.from === noteId ? pair.to : pair.from);
@@ -233,6 +267,8 @@ async function rebuildVectorsAndAutoLinks(data) {
         .forEach(hit => store.saveLink(noteId, hit.docId, 'semantic', Number((hit.similarity * 12).toFixed(2)), Number(hit.similarity.toFixed(4)), 'similar'));
     }
   }
+  const autoLinksMs = Date.now() - autoLinksStart;
+  console.log(`[perf] vector-rebuild index=${indexMs}ms replaceChunks=${replaceChunksMs}ms incremental=${incrementalMs}ms writeback=${writebackMs}ms autoLinks=${autoLinksMs}ms total=${Date.now() - perfStart}ms chunks=${chunksToIndex.length} added=${vectorResult.added} reused=${vectorResult.reused} changed=${Boolean(vectorResult.changed)}`);
   return vectorResult;
 }
 
@@ -1138,7 +1174,7 @@ const server = http.createServer(async (req, res) => {
     rateLimitMap.set(rlKey, hits);
     // [P3-T2] scope 拦截：write/admin 才能写，admin 才能删/管理 token
     const isWrite = method === 'POST' || method === 'PUT' || method === 'DELETE';
-    const isAdminOnly = pathname.startsWith('/api/tokens') || pathname.startsWith('/api/audit') || pathname === '/api/sync/git' || pathname.startsWith('/api/archive/proposals') && method === 'DELETE';
+    const isAdminOnly = pathname.startsWith('/api/tokens') || pathname.startsWith('/api/audit') || pathname.startsWith('/api/health/vectors') || pathname === '/api/sync/git' || pathname.startsWith('/api/archive/proposals') && method === 'DELETE';
     if (isWrite && !['write', 'admin'].includes(authInfo.scope)) {
       store.writeAudit({ tokenId: authInfo.id, tokenName: authInfo.name, action: 'forbidden_write', ip: req.socket.remoteAddress, detail: pathname });
       return sendJson(res, 403, { error: 'Forbidden: write scope required' });
@@ -1149,15 +1185,32 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  if (pathname === '/api/health/vectors' && method === 'GET') {
+    const chunkIds = String(query.chunkId || '').split(',').map(value => value.trim()).filter(Boolean);
+    const result = store.checkVectorConsistency({
+      noteId: query.noteId || undefined,
+      chunkIds
+    });
+    const healthy = result.mismatches.length === 0 && result.orphanedInVec.length === 0 && result.orphanedInChunks.length === 0;
+    return sendJson(res, 200, { healthy, initialization: { ...vectorInitializationState }, ...result });
+  }
+
+  const tLoad0 = Date.now();
   const data = loadData();
+  const loadDataMs = Date.now() - tLoad0;
   if (pathname === '/api/notes' && method === 'GET') {
+    const t0 = Date.now();
     const search = String(query.search || '').toLowerCase();
     const category = String(query.category || '');
     const notes = data.notes.filter(note => !category || note.category === category)
       .filter(note => !search || [note.title, note.content, note.category, ...normalizeTags(note.tags)].join(' ').toLowerCase().includes(search));
+    const tFilter = Date.now();
     // [T9] suggested 边默认不下发（前端默认隐藏且未加载），?includeSuggested=1 时按需返回
     const graph = buildGraph(data.notes, { includeSuggested: query.includeSuggested === '1' });
-    return sendJson(res, 200, { notes, categories: data.categories, projects: data.projects, graph });
+    const tGraph = Date.now();
+    sendJson(res, 200, { notes, categories: data.categories, projects: data.projects, graph });
+    console.log(`[perf] /api/notes loadData=${loadDataMs}ms filter=${tFilter - t0}ms buildGraph=${tGraph - tFilter}ms send=${Date.now() - tGraph}ms total=${Date.now() - tLoad0}ms notes=${notes.length} links=${graph.links.length} meta=${JSON.stringify(graph.meta)}`);
+    return;
   }
   if (pathname === '/api/graph' && method === 'GET') return sendJson(res, 200, buildGraph(query.project ? data.notes.filter(note => (note.projectId || 'personal-vault') === query.project) : data.notes, { includeSuggested: query.includeSuggested === '1' }));
   if (pathname === '/api/templates' && method === 'GET') return sendJson(res, 200, { templates: KNOWLEDGE_TEMPLATES });
@@ -1289,36 +1342,34 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/archive/proposals' && method === 'POST') {
     try {
       const body = await parseJsonBody(req);
-      const proposals = loadArchiveProposals();
-      const proposal = { id: `prop-${Date.now()}`, ...body, createdAt: new Date().toISOString(), status: 'pending' };
-      proposals.unshift(proposal);
-      saveArchiveProposals(proposals);
-      return sendJson(res, 201, { success: true, proposal });
+      const proposal = { id: `prop-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`, ...body, createdAt: new Date().toISOString(), status: 'pending' };
+      const result = createArchiveProposal(proposal);
+      return sendJson(res, 201, { success: true, inserted: result.changes === 1, changes: result.changes, lastInsertRowid: result.lastInsertRowid, proposal });
     } catch { return sendJson(res, 400, { error: 'Invalid JSON' }); }
   }
   if (pathname.startsWith('/api/archive/proposals/') && method === 'DELETE') {
     const id = decodeURIComponent(pathname.slice('/api/archive/proposals/'.length));
-    const proposals = loadArchiveProposals().filter(p => p.id !== id);
-    saveArchiveProposals(proposals);
-    return sendJson(res, 200, { success: true });
+    const changes = deleteArchiveProposal(id);
+    if (changes === 0) return sendJson(res, 404, { success: false, error: 'Proposal not found' });
+    return sendJson(res, 200, { success: true, deleted: true });
   }
   // [P2-T5] 接受归档草稿：转为正式笔记
   if (pathname === '/api/archive/proposals/accept' && method === 'POST') {
     try {
       const body = await parseJsonBody(req);
-      const proposals = loadArchiveProposals();
-      const proposal = proposals.find(p => p.id === body.proposalId);
+      const proposal = getArchiveProposal(body.proposalId);
       if (!proposal) return sendJson(res, 404, { error: 'Proposal not found' });
+      if (proposal.status !== 'pending') return sendJson(res, 409, { success: false, error: 'Proposal is not pending' });
+      const changes = acceptArchiveProposal(proposal.id);
+      if (changes === 0) return sendJson(res, 409, { success: false, error: 'Proposal is not pending' });
       const now = new Date().toISOString();
       const projectId = data.projects.some(p => p.id === (proposal.projectId || body.projectId)) ? (proposal.projectId || body.projectId) : (data.projects[0]?.id || 'personal-vault');
       const note = { id: `note-${Date.now()}`, title: String(proposal.title || '未命名归档').slice(0, 160), kind: ['决策', 'SOP', '项目背景', '研究', '知识'].includes(proposal.kind) ? proposal.kind : '知识', category: String(proposal.category || '会话归档'), projectId, tags: Array.isArray(proposal.suggestedTags) ? proposal.suggestedTags.slice(0, 12) : ['自动归档'], content: String(proposal.summary || proposal.content || '').slice(0, 120000), createdAt: now, updatedAt: now };
       data.notes.unshift(note);
       if (!data.categories.includes(note.category)) data.categories.push(note.category);
-      proposal.status = 'accepted';
-      saveArchiveProposals(proposals.filter(p => p.status !== 'accepted'));
       recordSaveMemoryEvent(note.id, note.title, projectId); // [P2-T5] 抵消归档触发条件
       saveData(data);
-      return sendJson(res, 201, { success: true, note });
+      return sendJson(res, 201, { success: true, updated: true, changes, note });
     } catch (error) { return sendJson(res, 400, { error: error.message || 'Invalid JSON' }); }
   }
   // [P3-T1-fix] handoffs HTTP 端点：供 MCP create_handoff/get_handoff 工具调用
@@ -1835,15 +1886,50 @@ JOB_HANDLERS.set('entity-extract', async (payload) => {
 });
 
 ensureSessionInbox();
-// [P3-T1] 向量启动：从 SQLite chunks 表播种内存索引（取代 vault_vectors.* 文件）
-vectorStore.load(); // 兼容旧文件；下方 seedFromStore 优先
-try {
-  const chunks = store.listChunks();
-  if (chunks.length && chunks.some(c => c.vec)) vectorStore.seedFromRows(chunks);
-} catch (e) { console.warn('[AI Vault] vector seed from store failed:', e.message); }
-embedder.warmup();
-// [P2-T1] 启动时若向量未就绪，触发一次后台增量构建
-setTimeout(() => { rebuildVectorsAndAutoLinks(loadData()).catch(e => console.warn('[AI Vault] startup vector build failed:', e.message)); }, 3000);
+// [T9-followup] 服务先监听；SQLite 向量在后台分批反序列化并让出事件循环，避免大库冷启动阻断 /api/notes。
+async function initializeVectorStore() {
+  const started = Date.now();
+  Object.assign(vectorInitializationState, {
+    phase: 'seeding',
+    running: true,
+    batchesProcessed: 0,
+    chunksLoaded: 0,
+    startedAt: new Date(started).toISOString(),
+    completedAt: null,
+    error: null
+  });
+  const rows = [];
+  const batchSize = 250;
+  try {
+    for (let offset = 0; ; offset += batchSize) {
+      const batch = store.listChunksBatch(batchSize, offset);
+      if (!batch.length) break;
+      rows.push(...batch);
+      vectorInitializationState.batchesProcessed += 1;
+      vectorInitializationState.chunksLoaded = rows.length;
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    if (rows.length && rows.some(chunk => chunk.vec)) vectorStore.seedFromRows(rows);
+    else vectorStore.load(); // 仅无 SQLite 向量时兼容遗留文件
+    console.log(`[perf] vector-seed batches=${Math.ceil(rows.length / batchSize)} chunks=${rows.length} total=${Date.now() - started}ms`);
+    vectorInitializationState.phase = 'rebuilding';
+    embedder.warmup();
+    await rebuildVectorsAndAutoLinks(loadData());
+    Object.assign(vectorInitializationState, {
+      phase: 'ready',
+      running: false,
+      completedAt: new Date().toISOString()
+    });
+  } catch (error) {
+    Object.assign(vectorInitializationState, {
+      phase: 'failed',
+      running: false,
+      completedAt: new Date().toISOString(),
+      error: String(error.message || error)
+    });
+    throw error;
+  }
+}
 // [P3-T2] HTTPS 支持：配置 TLS 证书时启动 https，否则 http 绑 127.0.0.1
 const listener = () => {
   const proto = USE_TLS ? 'https' : 'http';
@@ -1854,6 +1940,7 @@ const listener = () => {
   console.log(`[AI Vault] embedder status: ${embedder.getStatus().status}`); // [P2-T1]
   console.log(`[AI Vault] vector backend: ${vectorStore.getStatus().backend} (chunks=${vectorStore.getStatus().chunkCount})`); // [P2-T1]
   maybeRunDailySync();
+  setTimeout(() => { initializeVectorStore().catch(e => console.warn('[AI Vault] startup vector build failed:', e.message)); }, 0);
 };
 if (USE_TLS) {
   const tlsOptions = { cert: fs.readFileSync(TLS_CERT), key: fs.readFileSync(TLS_KEY) };
@@ -1873,4 +1960,9 @@ if (ARCHIVE_TRIGGER_ENABLED) {
 store.recoverStaleJobs();
 setInterval(() => { jobWorkerTick().catch(e => console.warn('[AI Vault] job worker failed:', e.message)); }, 5000).unref();
 
-module.exports = { server, maybeTriggerArchiveProposal, archiveTriggerCheck };
+module.exports = {
+  server,
+  maybeTriggerArchiveProposal,
+  archiveTriggerCheck,
+  getVectorInitializationState: () => ({ ...vectorInitializationState })
+};
