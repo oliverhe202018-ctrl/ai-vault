@@ -18,6 +18,11 @@ const SESSION_INBOX_DIR = path.join(__dirname, 'session-inbox');
 // [P3-T1] DATA_FILE/INDEX_FILE/SECRETS_FILE/ARCHIVE/MCP_EVENTS/SYNC_STATE 常量全部移入 store.js
 const ARCHIVE_IDLE_THRESHOLD_MS = 10 * 60 * 1000;   // [P2-T5] 10 分钟空闲触发
 const ARCHIVE_HOOK_INTERVAL_MS = 30 * 1000;          // [P2-T5] 30 秒检测一次
+// [P1-T4-fix] archiveTriggerCheck 兜底触发配置：可开关；idle 阈值钳制 >= 60s；fingerprint 去重窗口
+const ARCHIVE_TRIGGER_ENABLED = process.env.ARCHIVE_TRIGGER_ENABLED !== 'false';
+const ARCHIVE_TRIGGER_IDLE_MS = Math.max(60000, Number.parseInt(process.env.ARCHIVE_TRIGGER_IDLE_MS || '300000', 10) || 300000);
+const ARCHIVE_TRIGGER_WINDOW_MS = 30 * 60 * 1000;
+const ARCHIVE_TRIGGER_SWEEP_MS = 60 * 1000;          // 60s 空闲巡检（archiveTriggerCheck 唯一自动入口）
 // [P3-auto-bridge] codex 加入同步源，配合 auto-bridge 自动抓取本地会话
 const SYNC_SOURCES = new Set(['hermes', 'antigravity', 'trae', 'perplexity', 'codex']);
 const PROJECTS_ROOT = path.resolve(process.env.AI_VAULT_PROJECTS_ROOT || path.dirname(__dirname));
@@ -1283,6 +1288,22 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 201, { success: true, note });
     } catch (error) { return sendJson(res, 400, { error: error.message || 'Invalid JSON' }); }
   }
+  // [P3-T1-fix] handoffs HTTP 端点：供 MCP create_handoff/get_handoff 工具调用
+  if (pathname === '/api/handoffs' && method === 'GET') {
+    const projectId = query.project || data.projects[0]?.id || 'personal-vault';
+    return sendJson(res, 200, { projectId, latest: store.getLatestHandoff(projectId), history: store.listHandoffs(projectId, 10) });
+  }
+  if (pathname === '/api/handoffs' && method === 'POST') {
+    try {
+      const body = await parseJsonBody(req);
+      const projectId = data.projects.some(p => p.id === body.projectId) ? body.projectId : (data.projects[0]?.id || 'personal-vault');
+      const latest = store.getLatestHandoff(projectId);
+      const handoff = { id: `handoff-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`, projectId, content: String(body.content || '').slice(0, 60000), supersedesId: latest?.id || null, createdAt: new Date().toISOString() };
+      store.saveHandoff(handoff);
+      store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'handoff_create', resource_id: handoff.id, ip: req.socket.remoteAddress });
+      return sendJson(res, 201, { success: true, handoff });
+    } catch { return sendJson(res, 400, { error: 'Invalid JSON' }); }
+  }
   if (pathname === '/api/inbox' && method === 'GET') {
     const notes = query.project ? data.notes.filter(note => (note.projectId || 'personal-vault') === query.project) : data.notes;
     return sendJson(res, 200, { suggestions: archiveSuggestions(notes, buildGraph(notes)) });
@@ -1505,6 +1526,9 @@ const server = http.createServer(async (req, res) => {
       data.notes.unshift(note);
       if (!data.categories.includes(note.category)) data.categories.push(note.category);
       saveData(data);
+      recordSaveMemoryEvent(note.id, note.title, projectId); // [P1-T4-fix] save_memory 成功后刷新触发条件（不新建 proposal）
+      store.clearPendingAutoProposals(projectId);            // [P1-T4-fix] 清理本项目 pending 自动建议
+      store.enqueueJob('entity-extract', { noteId: note.id }, { dedupeKey: note.id }); // [P2-T5-fix] 低风险队列闭环证明（幂等入队）
       store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'note_create', resource_id: note.id, ip: req.socket.remoteAddress }); // [P3-T2]
       return sendJson(res, 201, { success: true, note });
     } catch { return sendJson(res, 400, { error: 'Invalid JSON' }); }
@@ -1522,6 +1546,7 @@ const server = http.createServer(async (req, res) => {
       data.notes[index] = note;
       if (!data.categories.includes(note.category)) data.categories.push(note.category);
       saveData(data);
+      store.enqueueJob('entity-extract', { noteId: note.id }, { dedupeKey: note.id }); // [P2-T5-fix] 更新后幂等重提取
       return sendJson(res, 200, { success: true, note });
     } catch { return sendJson(res, 400, { error: 'Invalid JSON' }); }
   }
@@ -1647,15 +1672,15 @@ async function maybeTriggerArchiveProposal() {
   // 条件 2：retrieve 命中过但从未 save_memory
   const noSaveTriggered = saveEvents.length === 0 && retrieveEvents.some(e => e.found);
   if (!idleTriggered && !noSaveTriggered) return;
-  // 30 分钟内不重复生成同一类建议
-  const proposals = loadArchiveProposals();
-  if (proposals.length && Date.now() - new Date(proposals[0].createdAt).getTime() < 30 * 60 * 1000) return;
   // 提取会话摘要（最近 5 条 retrieve 查询）
-  const recentQueries = retrieveEvents.slice(-5).map(e => e.query).filter(Boolean);
+  const recentQueries = [...new Set(retrieveEvents.slice(-5).map(e => String(e.query || '').trim().toLowerCase()).filter(Boolean))].sort();
   const sessionSummary = recentQueries.join('\n');
   const data = loadData();
   const settings = modelSettings(data);
-  let proposal = { id: `prop-${Date.now()}`, source: idleTriggered ? 'idle' : 'no-save', triggerEvent: lastAny.tool, queries: recentQueries, createdAt: new Date().toISOString(), status: 'pending' };
+  const projectId = lastRetrieve.projectId || 'personal-vault';
+  const timeWindow = Math.floor(Date.now() / ARCHIVE_TRIGGER_WINDOW_MS);
+  const fingerprint = crypto.createHash('sha256').update(`${projectId}|${recentQueries.join('\n')}|${timeWindow}`).digest('hex');
+  let proposal = { id: `prop-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`, source: idleTriggered ? 'idle' : 'no-save', triggerEvent: lastAny.tool, projectId, queries: recentQueries, createdAt: new Date().toISOString(), status: 'pending', fingerprint };
   if (settings.activeConnectionId) {
     try {
       const result = await callConfiguredModel(data, settings.activeConnectionId, [
@@ -1680,40 +1705,101 @@ async function maybeTriggerArchiveProposal() {
     proposal.ruleBased = true;
   }
   if (proposal.shouldArchive) {
-    proposals.unshift(proposal);
-    saveArchiveProposals(proposals);
-    console.log(`[AI Vault] archive proposal created: ${proposal.title} (source=${proposal.source})`);
+    const result = store.createArchiveProposalIfAbsent(proposal);
+    if (result.created) console.log(`[AI Vault] archive proposal created: ${proposal.title} (source=${proposal.source}, rowid=${result.lastInsertRowid})`);
+    return result;
   }
+  return { created: false, changes: 0, lastInsertRowid: null, reason: 'not-archive-worthy' };
 }
 
 // [P1-T4] 服务端归档兜底 Trigger：不依赖 Agent 自觉，确定性判断
+// [P1-T4-fix] 仅由 60s 空闲巡检调用；触发条件可配置；fingerprint=SHA-256(projectId+规范化查询+时间窗口)，
+//             由 SQLite 唯一索引 + 事务保证去重；只写 pending 建议，绝不自动正式归档。
 function archiveTriggerCheck(projectId) {
-  const events = loadMcpEvents();
+  if (!ARCHIVE_TRIGGER_ENABLED) return;
+  const pid = projectId || 'personal-vault';
+  const events = loadMcpEvents().filter(e => (e.projectId || 'personal-vault') === pid);
   const retrieveEvents = events.filter(e => e.tool === 'retrieve_evidence');
-  const saveEvents = events.filter(e => e.tool === 'save_memory');
   if (retrieveEvents.length === 0) return;
-  const lastRetrieve = retrieveEvents[retrieveEvents.length - 1];
-  const lastRetrieveTime = new Date(lastRetrieve.timestamp).getTime();
-  const idleMs = Date.now() - lastRetrieveTime;
-  // 条件：retrieve 命中过 + 超过 5 分钟无 save + 30 分钟内无新 proposal
-  if (!retrieveEvents.some(e => e.found)) return;
-  if (saveEvents.length > 0 && Date.now() - new Date(saveEvents[saveEvents.length - 1].timestamp).getTime() < 5 * 60 * 1000) return;
-  const proposals = loadArchiveProposals();
-  if (proposals.length && Date.now() - new Date(proposals[0].createdAt).getTime() < 30 * 60 * 1000) return;
-  // 自动创建兜底 proposal（规则触发，无需模型）
-  const recentQueries = retrieveEvents.slice(-5).map(e => e.query).filter(Boolean);
+  if (!retrieveEvents.some(e => e.found)) return; // 条件 1：近期存在命中检索
+  const lastRetrieveTime = new Date(retrieveEvents[retrieveEvents.length - 1].timestamp).getTime();
+  const saveEvents = events.filter(e => e.tool === 'save_memory');
+  const lastSaveTime = saveEvents.length ? new Date(saveEvents[saveEvents.length - 1].timestamp).getTime() : 0;
+  if (lastSaveTime >= lastRetrieveTime) return;   // 条件 2：末次检索后尚未归档
+  if (Date.now() - lastRetrieveTime < ARCHIVE_TRIGGER_IDLE_MS) return; // 条件 3：空闲超过阈值
+  // 规范化 recentQueries：去空白、小写、去重、排序，保证同会话语义等价查询得到同一 fingerprint
+  const recentQueries = [...new Set(retrieveEvents.slice(-5).map(e => String(e.query || '').trim().toLowerCase()).filter(Boolean))].sort();
+  const timeWindow = Math.floor(Date.now() / ARCHIVE_TRIGGER_WINDOW_MS);
+  const fingerprint = crypto.createHash('sha256').update(`${pid}|${recentQueries.join('\n')}|${timeWindow}`).digest('hex');
   const proposal = {
-    id: `prop-${Date.now()}`, source: 'auto-trigger', triggerEvent: 'retrieve',
+    id: `prop-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+    source: 'auto-trigger', triggerEvent: 'retrieve', projectId: pid,
     queries: recentQueries, createdAt: new Date().toISOString(), status: 'pending',
     shouldArchive: true, kind: '知识',
     title: `会话归档 · ${recentQueries[0]?.slice(0, 40) || '未命名'}`,
     summary: `基于服务端兜底触发的会话归档。查询关键词：\n${recentQueries.join('\n')}`,
-    suggestedTags: ['自动归档', '兜底触发'], ruleBased: true
+    suggestedTags: ['自动归档', '兜底触发'], ruleBased: true, fingerprint
   };
-  proposals.unshift(proposal);
-  saveArchiveProposals(proposals);
-  console.log(`[AI Vault] auto-trigger archive proposal: ${proposal.title}`);
+  // 事务化插入：fingerprint 唯一索引冲突时返回 changes=0（同窗口重复建议被确定性抑制）
+  const created = store.createArchiveProposalIfAbsent(proposal);
+  if (created.created) console.log(`[AI Vault] auto-trigger archive proposal: ${proposal.title} (rowid=${created.lastInsertRowid})`);
+  return created;
 }
+
+// [P1-T4-fix] 60s 空闲巡检入口：对近期有检索活动的项目逐一执行兜底检查
+function archiveTriggerSweep() {
+  const projectIds = [...new Set(loadMcpEvents()
+    .filter(e => e.tool === 'retrieve_evidence')
+    .map(e => e.projectId || 'personal-vault'))];
+  projectIds.forEach(id => archiveTriggerCheck(id));
+}
+
+// ── [P2-T5-fix] jobs worker：单循环 5s 轮询、unref、进程内防重入；仅 SQLite，无外部 MQ ──
+const JOB_HANDLERS = new Map();
+let jobWorkerBusy = false;
+async function jobWorkerTick() {
+  if (jobWorkerBusy) return; // 防重入：上一 tick 未结束时跳过
+  jobWorkerBusy = true;
+  try {
+    store.recoverStaleJobs(); // 周期回收超时 running job（启动时另执行一次，见文件底部）
+    const job = store.claimJob();
+    if (!job) return;
+    const handler = JOB_HANDLERS.get(job.type);
+    if (!handler) { store.failJob(job.id, `unknown job type: ${job.type}`, { exhausted: true }); return; } // 未知 type 直接 failed
+    try {
+      await handler(job.payload, job);
+      store.completeJob(job.id);
+    } catch (error) {
+      store.failJob(job.id, error.message || String(error));
+    }
+  } catch (error) {
+    console.warn('[AI Vault] job worker tick failed:', error.message);
+  } finally {
+    jobWorkerBusy = false;
+  }
+}
+
+// [P2-T5-fix] 低风险证明任务：entity-extract。从笔记内容提取 [[实体]] 写入 entities/entity_links。
+// 幂等：实体按确定性 id upsert；entity_links 先清后插；noteId 级入队去重由 enqueueJob(dedupeKey) 保证。
+JOB_HANDLERS.set('entity-extract', async (payload) => {
+  const noteId = String(payload?.noteId || '');
+  if (!noteId) throw new Error('entity-extract: missing noteId');
+  const note = store.getNote(noteId);
+  if (!note) return { entities: 0 }; // 笔记已删除：幂等完成，不视为失败
+  const names = [...new Set([...String(note.content || '').matchAll(/\[\[([^\[\]]+)\]\]/g)]
+    .map(m => m[1].trim()).filter(n => n && n.length <= 80))];
+  const conn = store.getDb();
+  const tx = conn.transaction(() => {
+    store.deleteEntityLinksForNote(noteId);
+    for (const name of names) {
+      const id = 'ent-' + crypto.createHash('sha256').update(`${note.projectId || 'personal-vault'}|${name.toLowerCase()}`).digest('hex').slice(0, 20);
+      store.saveEntity({ id, name, type: 'concept', projectId: note.projectId || 'personal-vault' });
+      store.saveEntityLink(id, noteId, 1);
+    }
+  });
+  tx();
+  return { entities: names.length };
+});
 
 ensureSessionInbox();
 // [P3-T1] 向量启动：从 SQLite chunks 表播种内存索引（取代 vault_vectors.* 文件）
@@ -1746,3 +1832,12 @@ if (USE_TLS) {
 setInterval(maybeRunDailySync, 30 * 60 * 1000).unref();
 // [P2-T5] 归档 Hook 每 30 秒检测一次会话收尾信号
 setInterval(() => { maybeTriggerArchiveProposal().catch(e => console.warn('[AI Vault] archive hook failed:', e.message)); }, ARCHIVE_HOOK_INTERVAL_MS).unref();
+// [P1-T4-fix] 60s 空闲巡检：archiveTriggerCheck 的唯一自动入口；ENABLED=false 时不启动
+if (ARCHIVE_TRIGGER_ENABLED) {
+  setInterval(() => { try { archiveTriggerSweep(); } catch (e) { console.warn('[AI Vault] archive trigger sweep failed:', e.message); } }, ARCHIVE_TRIGGER_SWEEP_MS).unref();
+}
+// [P2-T5-fix] jobs worker 启动：先回收一次超时 running job，再 5s 轮询（unref，不阻碍进程退出）
+store.recoverStaleJobs();
+setInterval(() => { jobWorkerTick().catch(e => console.warn('[AI Vault] job worker failed:', e.message)); }, 5000).unref();
+
+module.exports = { server, maybeTriggerArchiveProposal, archiveTriggerCheck };

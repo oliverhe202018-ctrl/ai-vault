@@ -277,7 +277,10 @@ const tools = [
   tool('get_archive_queue', 'List notes that need structured metadata, tags, or explicit links. Use this proactively before ending meaningful work.', { type: 'object', properties: { project_id: { type: 'string' } } }),
   // [P2-T5] Hook 式归档触发：Agent 在任务收尾时主动调用，归档草稿进入收件箱待用户确认
   tool('propose_archive', 'Propose a draft archive note at session wrap-up. The draft enters the archive queue for user confirmation. Call this when a durable decision/SOP/finding emerged but is not yet saved.', { type: 'object', properties: { title: { type: 'string' }, kind: { type: 'string', enum: ['决策', 'SOP', '项目背景', '研究', '知识'] }, category: { type: 'string' }, summary: { type: 'string' }, suggestedTags: { type: 'array', items: { type: 'string' } }, project_id: { type: 'string' } }, required: ['title', 'summary'] }),
-  tool('save_memory', 'Save a durable decision, SOP, project context, research finding, or knowledge note to AI Vault after the user confirms it is worth retaining.', { type: 'object', properties: { project_id: { type: 'string' }, title: { type: 'string' }, kind: { type: 'string', enum: ['决策', 'SOP', '项目背景', '研究', '知识'] }, category: { type: 'string' }, tags: { type: 'array', items: { type: 'string' } }, content: { type: 'string' } }, required: ['title', 'kind', 'content'] })
+  tool('save_memory', 'Save a durable decision, SOP, project context, research finding, or knowledge note to AI Vault after the user confirms it is worth retaining.', { type: 'object', properties: { project_id: { type: 'string' }, title: { type: 'string' }, kind: { type: 'string', enum: ['决策', 'SOP', '项目背景', '研究', '知识'] }, category: { type: 'string' }, tags: { type: 'array', items: { type: 'string' } }, content: { type: 'string' } }, required: ['title', 'kind', 'content'] }),
+  // [P3-T1-fix] handoff 工具：会话交接文档的创建与读取（走 server.js HTTP API）
+  tool('create_handoff', 'Create a session handoff document for a project so another agent/session can resume work. Content should summarize goal, current state, key decisions, and next steps.', { type: 'object', properties: { project_id: { type: 'string' }, content: { type: 'string' } }, required: ['content'] }),
+  tool('get_handoff', 'Get the latest session handoff document for a project, with recent history.', { type: 'object', properties: { project_id: { type: 'string' } } })
 ];
 
 function toolResult(text, structuredContent) {
@@ -342,6 +345,16 @@ async function callTool(name, args) {
       const note = await saveMemory(args);
       return toolResult(note ? `Saved '${note.title}' to AI Vault.` : 'Failed to save memory.', { success: Boolean(note), note });
     }
+    // [P3-T1-fix] handoff 创建/读取
+    if (name === 'create_handoff') {
+      const payload = await apiRequest('POST', '/api/handoffs', { body: { projectId: args.project_id, content: args.content } });
+      return toolResult(payload.success ? `Handoff created: ${payload.handoff.id} (project: ${payload.handoff.projectId})` : 'Failed to create handoff.', payload);
+    }
+    if (name === 'get_handoff') {
+      const payload = await apiRequest('GET', '/api/handoffs', { query: args.project_id ? { project: args.project_id } : {} });
+      const h = payload.latest;
+      return toolResult(h ? `# Latest Handoff\n- ID: ${h.id}\n- 项目: ${h.projectId}\n- 创建时间: ${h.createdAt}\n- supersedes: ${h.supersedesId || '无'}\n\n${h.content}` : '该项目暂无 handoff。', payload);
+    }
     return toolError(`Unknown tool: ${name}`);
   } catch (error) {
     const status = error.status ? ` (HTTP ${error.status})` : '';
@@ -357,7 +370,7 @@ function reply(id, result, error) {
 readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line', line => {
   try {
     const request = JSON.parse(line);
-    if (request.method === 'initialize') return reply(request.id, { protocolVersion: request.params?.protocolVersion || '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'ai-vault', version: '1.4.0' }, instructions: 'Before answering a project-specific question, call retrieve_evidence (mode defaults to hybrid: keyword+vector via RRF). It returns compact evidence list (id, title, score, excerpt) under 6KB. If a result is relevant, call read_evidence with the id to get full content. Cite only retrieved evidence, and report proof metrics. When found=false or confidence < 0.35, state explicitly that the Vault lacks sufficient evidence instead of fabricating. At session wrap-up (durable decision/SOP/finding emerged but unsaved), call propose_archive; user confirmation happens in the AI Vault UI. After confirmed save, call save_memory. Check get_archive_queue before ending substantial work.' });
+    if (request.method === 'initialize') return reply(request.id, { protocolVersion: request.params?.protocolVersion || '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'ai-vault', version: '1.4.0' }, instructions: 'Before answering a project-specific question, call retrieve_evidence (mode defaults to hybrid: keyword+vector via RRF). It returns compact evidence list (id, title, score, excerpt) under 6KB. If a result is relevant, call read_evidence with the id to get full content. Cite only retrieved evidence, and report proof metrics. When found=false or confidence < 0.35, state explicitly that the Vault lacks sufficient evidence instead of fabricating. At session wrap-up (durable decision/SOP/finding emerged but unsaved), call propose_archive; user confirmation happens in the AI Vault UI. After confirmed save, call save_memory. WRAP-UP GATE: before ending any substantial work, you MUST run this checkpoint — check get_archive_queue, and if a durable decision/SOP/finding emerged but is unsaved, call propose_archive (user confirms in the AI Vault UI); never skip this gate.' });
     if (request.method === 'tools/list') return reply(request.id, { tools });
     if (request.method === 'tools/call') {
       const promise = callTool(request.params?.name, request.params?.arguments || {});

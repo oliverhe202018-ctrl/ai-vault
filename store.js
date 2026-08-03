@@ -109,7 +109,6 @@ function migrateSchema(conn) {
     );
     CREATE INDEX IF NOT EXISTS idx_notes_project ON notes(project_id);
     CREATE INDEX IF NOT EXISTS idx_notes_updated ON notes(updated_at DESC);
-    CREATE INDEX IF NOT EXISTS idx_notes_valid ON notes(valid_from, valid_until);
     CREATE TABLE IF NOT EXISTS chunks (
       id TEXT PRIMARY KEY,
       note_id TEXT NOT NULL,
@@ -131,9 +130,6 @@ function migrateSchema(conn) {
       created_at TEXT NOT NULL,
       PRIMARY KEY (source_id, target_id, type)
     );
-    CREATE INDEX IF NOT EXISTS idx_links_source ON links(source_id);
-    CREATE INDEX IF NOT EXISTS idx_links_target ON links(target_id);
-    CREATE INDEX IF NOT EXISTS idx_links_rel ON links(rel_type);
     CREATE TABLE IF NOT EXISTS categories (
       project_id TEXT,
       name TEXT,
@@ -267,6 +263,30 @@ function migrateSchema(conn) {
     );
     CREATE INDEX IF NOT EXISTS idx_handoffs_project ON handoffs(project_id);
   `);
+  // [P1-T4-fix] 纯增量迁移：archive_queue 增加 fingerprint 列 + 部分唯一索引（NULL 不参与约束，兼容旧行）
+  const archiveQueueCols = conn.prepare('PRAGMA table_info(archive_queue)').all().map(c => c.name);
+  if (!archiveQueueCols.includes('fingerprint')) conn.exec('ALTER TABLE archive_queue ADD COLUMN fingerprint TEXT');
+  conn.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_archive_queue_fingerprint ON archive_queue(fingerprint) WHERE fingerprint IS NOT NULL');
+  // [P2-T5-fix] 纯增量迁移：jobs 队列闭环字段（attempts/max_attempts/run_after/locked_at/last_error）
+  const jobCols = conn.prepare('PRAGMA table_info(jobs)').all().map(c => c.name);
+  if (!jobCols.includes('attempts')) conn.exec('ALTER TABLE jobs ADD COLUMN attempts INTEGER DEFAULT 0');
+  if (!jobCols.includes('max_attempts')) conn.exec('ALTER TABLE jobs ADD COLUMN max_attempts INTEGER DEFAULT 3');
+  if (!jobCols.includes('run_after')) conn.exec('ALTER TABLE jobs ADD COLUMN run_after TEXT');
+  if (!jobCols.includes('locked_at')) conn.exec('ALTER TABLE jobs ADD COLUMN locked_at TEXT');
+  if (!jobCols.includes('last_error')) conn.exec('ALTER TABLE jobs ADD COLUMN last_error TEXT');
+  conn.exec('CREATE INDEX IF NOT EXISTS idx_jobs_poll ON jobs(status, run_after)');
+  // [M1-fix] 纯增量迁移：notes 表时间感知字段（valid_from/valid_until/supersedes_id）
+  const noteCols = conn.prepare('PRAGMA table_info(notes)').all().map(c => c.name);
+  if (!noteCols.includes('valid_from')) conn.exec('ALTER TABLE notes ADD COLUMN valid_from TEXT');
+  if (!noteCols.includes('valid_until')) conn.exec('ALTER TABLE notes ADD COLUMN valid_until TEXT');
+  if (!noteCols.includes('supersedes_id')) conn.exec('ALTER TABLE notes ADD COLUMN supersedes_id TEXT');
+  conn.exec('CREATE INDEX IF NOT EXISTS idx_notes_valid ON notes(valid_from, valid_until)');
+  // [M1-fix] 纯增量迁移：links 表 rel_type 列 + 索引（CREATE INDEX 须放 ALTER 后，避免对已有 DB 引用不存在的列）
+  const linkCols = conn.prepare('PRAGMA table_info(links)').all().map(c => c.name);
+  if (!linkCols.includes('rel_type')) conn.exec('ALTER TABLE links ADD COLUMN rel_type TEXT DEFAULT \'similar\'');
+  conn.exec('CREATE INDEX IF NOT EXISTS idx_links_source ON links(source_id)');
+  conn.exec('CREATE INDEX IF NOT EXISTS idx_links_target ON links(target_id)');
+  conn.exec('CREATE INDEX IF NOT EXISTS idx_links_rel ON links(rel_type)');
   // [P1-T1] 创建 vec0 虚拟表（若 sqlite-vec 可用）
   if (sqliteVec) {
     try {
@@ -466,27 +486,43 @@ function replaceChunks(noteId, chunks) {
 }
 
 // [P3-T1] archive_queue（替代 vault_archive_proposals.json）
+function rowToArchiveProposal(r) {
+  if (!r) return null;
+  return {
+    id: r.id, title: r.title, kind: r.kind, category: r.category, summary: r.summary,
+    suggestedTags: parseJson(r.suggested_tags_json, []), projectId: r.project_id, source: r.source,
+    triggerEvent: r.trigger_event, queries: parseJson(r.queries_json, []),
+    shouldArchive: !!r.should_archive, createdAt: r.created_at, status: r.status,
+    fingerprint: r.fingerprint || null
+  };
+}
 function loadArchiveProposals() {
   return getDb().prepare('SELECT * FROM archive_queue WHERE status=? ORDER BY datetime(created_at) DESC LIMIT 50').all('pending')
-    .map(r => ({
-      id: r.id, title: r.title, kind: r.kind, category: r.category, summary: r.summary,
-      suggestedTags: parseJson(r.suggested_tags_json, []), projectId: r.project_id, source: r.source,
-      triggerEvent: r.trigger_event, queries: parseJson(r.queries_json, []),
-      shouldArchive: !!r.should_archive, createdAt: r.created_at, status: r.status
-    }));
+    .map(rowToArchiveProposal);
+}
+function getArchiveProposal(id) {
+  return rowToArchiveProposal(getDb().prepare('SELECT * FROM archive_queue WHERE id=?').get(id));
+}
+function archiveProposalParams(proposal) {
+  return {
+    id: proposal.id, title: proposal.title, kind: proposal.kind, category: proposal.category || null,
+    summary: proposal.summary, suggested_tags_json: stringifyJson(proposal.suggestedTags || []),
+    project_id: proposal.projectId || 'personal-vault', source: proposal.source,
+    trigger_event: proposal.triggerEvent, queries_json: stringifyJson(proposal.queries || []),
+    should_archive: proposal.shouldArchive ? 1 : 0, status: proposal.status || 'pending',
+    created_at: proposal.createdAt || new Date().toISOString(), fingerprint: proposal.fingerprint || null
+  };
+}
+function createArchiveProposal(proposal) {
+  return getDb().prepare(`INSERT INTO archive_queue (id,title,kind,category,summary,suggested_tags_json,project_id,source,trigger_event,queries_json,should_archive,status,created_at,fingerprint)
+    VALUES (@id,@title,@kind,@category,@summary,@suggested_tags_json,@project_id,@source,@trigger_event,@queries_json,@should_archive,@status,@created_at,@fingerprint)`)
+    .run(archiveProposalParams(proposal));
 }
 function saveArchiveProposal(proposal) {
-  getDb().prepare(`INSERT INTO archive_queue (id,title,kind,category,summary,suggested_tags_json,project_id,source,trigger_event,queries_json,should_archive,status,created_at)
-    VALUES (@id,@title,@kind,@category,@summary,@suggested_tags_json,@project_id,@source,@trigger_event,@queries_json,@should_archive,@status,@created_at)
+  return getDb().prepare(`INSERT INTO archive_queue (id,title,kind,category,summary,suggested_tags_json,project_id,source,trigger_event,queries_json,should_archive,status,created_at,fingerprint)
+    VALUES (@id,@title,@kind,@category,@summary,@suggested_tags_json,@project_id,@source,@trigger_event,@queries_json,@should_archive,@status,@created_at,@fingerprint)
     ON CONFLICT(id) DO UPDATE SET status=@status`)
-    .run({
-      id: proposal.id, title: proposal.title, kind: proposal.kind, category: proposal.category,
-      summary: proposal.summary, suggested_tags_json: stringifyJson(proposal.suggestedTags || []),
-      project_id: proposal.projectId || 'personal-vault', source: proposal.source,
-      trigger_event: proposal.triggerEvent, queries_json: stringifyJson(proposal.queries || []),
-      should_archive: proposal.shouldArchive ? 1 : 0, status: proposal.status || 'pending',
-      created_at: proposal.createdAt || new Date().toISOString()
-    });
+    .run(archiveProposalParams(proposal));
 }
 function saveArchiveProposals(proposals) {
   const conn = getDb();
@@ -500,7 +536,111 @@ function deleteArchiveProposal(id) {
   getDb().prepare('DELETE FROM archive_queue WHERE id=?').run(id);
 }
 function acceptArchiveProposal(id) {
-  getDb().prepare('UPDATE archive_queue SET status=? WHERE id=?').run('accepted', id);
+  return getDb().prepare("UPDATE archive_queue SET status='accepted' WHERE id=? AND status='pending'").run(id).changes;
+}
+// [P1-T4-fix] 事务化创建归档建议：fingerprint 唯一约束保证幂等，返回真实 changes/lastInsertRowid（非先查后写）
+function createArchiveProposalIfAbsent(proposal) {
+  const conn = getDb();
+  const insert = conn.prepare(`INSERT INTO archive_queue (id,title,kind,category,summary,suggested_tags_json,project_id,source,trigger_event,queries_json,should_archive,status,created_at,fingerprint)
+    VALUES (@id,@title,@kind,@category,@summary,@suggested_tags_json,@project_id,@source,@trigger_event,@queries_json,@should_archive,@status,@created_at,@fingerprint)`);
+  const tx = conn.transaction(() => insert.run(archiveProposalParams(proposal)));
+  try {
+    const result = tx.immediate();
+    return { created: result.changes === 1, changes: result.changes, lastInsertRowid: result.lastInsertRowid, proposal };
+  } catch (e) {
+    if (String(e.code || '').startsWith('SQLITE_CONSTRAINT')) {
+      return { created: false, changes: 0, lastInsertRowid: null, proposal: null, reason: 'duplicate' };
+    }
+    throw e;
+  }
+}
+// [P1-T4-fix] save_memory 成功后清理对应项目的 pending 自动建议（仅清自动来源，不动人工建议）
+function clearPendingAutoProposals(projectId) {
+  return getDb().prepare("DELETE FROM archive_queue WHERE status='pending' AND project_id=? AND source LIKE 'auto-%'").run(projectId).changes;
+}
+
+// ── [P2-T5-fix] jobs 异步队列最小闭环（仅 SQLite，无外部 MQ） ──
+function mapJob(r) {
+  if (!r) return null;
+  return { id: r.id, type: r.type, payload: parseJson(r.payload_json, {}), status: r.status,
+    attempts: r.attempts, maxAttempts: r.max_attempts, runAfter: r.run_after, lockedAt: r.locked_at,
+    lastError: r.last_error, createdAt: r.created_at, startedAt: r.started_at, completedAt: r.completed_at };
+}
+// 入队：dedupeKey 派生确定性 id；同 id 处于 pending/running 时不重复入队（事务内原子判断+写入）
+function enqueueJob(type, payload, opts = {}) {
+  const id = opts.id || (opts.dedupeKey
+    ? `job-${crypto.createHash('sha256').update(`${type}|${opts.dedupeKey}`).digest('hex').slice(0, 24)}`
+    : `job-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`);
+  const conn = getDb();
+  let enqueued = false;
+  const tx = conn.transaction(() => {
+    const active = conn.prepare("SELECT 1 FROM jobs WHERE id=? AND status IN ('pending','running')").get(id);
+    if (active) return;
+    conn.prepare(`INSERT OR REPLACE INTO jobs (id,type,payload_json,status,attempts,max_attempts,run_after,created_at)
+      VALUES (?,?,?,?,0,?,?,?)`)
+      .run(id, type, stringifyJson(payload || {}), 'pending', opts.maxAttempts || 3, opts.runAfter || null, new Date().toISOString());
+    enqueued = true;
+  });
+  tx.immediate();
+  return { id, enqueued };
+}
+// 认领：BEGIN IMMEDIATE 单事务；条件 status='pending' AND (run_after IS NULL OR run_after <= now)；返回实际被 claim 的 job
+function claimJob() {
+  const conn = getDb();
+  let claimedId = null;
+  const tx = conn.transaction(() => {
+    const row = conn.prepare(`SELECT id FROM jobs WHERE status='pending' AND (run_after IS NULL OR run_after <= datetime('now')) ORDER BY datetime(created_at) LIMIT 1`).get();
+    if (!row) return;
+    // WHERE status='pending' 双重守卫：同事务串行化下也不会重复认领同一 job
+    const info = conn.prepare("UPDATE jobs SET status='running', locked_at=datetime('now'), started_at=datetime('now'), attempts=attempts+1 WHERE id=? AND status='pending'").run(row.id);
+    if (info.changes === 1) claimedId = row.id;
+  });
+  tx.immediate();
+  return claimedId ? mapJob(conn.prepare('SELECT * FROM jobs WHERE id=?').get(claimedId)) : null;
+}
+function completeJob(id) {
+  getDb().prepare("UPDATE jobs SET status='done', completed_at=datetime('now'), locked_at=NULL, last_error=NULL WHERE id=?").run(id);
+}
+// 失败：attempts/status/run_after/last_error 同事务更新；未耗尽则指数退避重排，耗尽则 failed
+function failJob(id, errorMessage, opts = {}) {
+  const conn = getDb();
+  const msg = String(errorMessage || 'unknown error').slice(0, 500);
+  const tx = conn.transaction(() => {
+    const row = conn.prepare('SELECT attempts, max_attempts FROM jobs WHERE id=?').get(id);
+    if (!row) return;
+    const exhausted = opts.exhausted || row.attempts >= (row.max_attempts || 3);
+    if (exhausted) {
+      conn.prepare("UPDATE jobs SET status='failed', last_error=?, locked_at=NULL, completed_at=datetime('now') WHERE id=?").run(msg, id);
+    } else {
+      conn.prepare("UPDATE jobs SET status='pending', last_error=?, locked_at=NULL, run_after=datetime('now', '+' || ? || ' seconds') WHERE id=?")
+        .run(msg, Math.max(1, row.attempts) * 60, id);
+    }
+  });
+  tx();
+}
+// 回收：超时 running job 重回 pending，清 locked_at 并记录恢复原因；启动时与周期执行
+function recoverStaleJobs(lockTimeoutMs = 10 * 60 * 1000) {
+  const seconds = Math.max(1, Math.floor(lockTimeoutMs / 1000));
+  const conn = getDb();
+  let recovered = 0;
+  const tx = conn.transaction(() => {
+    recovered = conn.prepare(`UPDATE jobs SET status='pending', locked_at=NULL,
+      last_error='recovered: stale running lock reclaimed after ' || ? || 's'
+      WHERE status='running' AND locked_at IS NOT NULL AND locked_at <= datetime('now', '-' || ? || ' seconds')`)
+      .run(seconds, seconds).changes;
+  });
+  tx();
+  return recovered;
+}
+function listJobs(status) {
+  const rows = status
+    ? getDb().prepare('SELECT * FROM jobs WHERE status=? ORDER BY datetime(created_at) DESC LIMIT 100').all(status)
+    : getDb().prepare('SELECT * FROM jobs ORDER BY datetime(created_at) DESC LIMIT 100').all();
+  return rows.map(mapJob);
+}
+// entity-extract 幂等重跑前置：清除该笔记旧实体关联（实体本身按确定性 id upsert）
+function deleteEntityLinksForNote(noteId) {
+  getDb().prepare('DELETE FROM entity_links WHERE note_id=?').run(noteId);
 }
 
 // [P3-T1] mcp_events（替代 vault_mcp_events.json）
@@ -694,46 +834,8 @@ function getCrossProjectEntities(minProjects = 2) {
   }));
 }
 
-// ── [P2-T5] 异步消化队列 ──
-function enqueueJob(job) {
-  getDb().prepare('INSERT INTO jobs (id,type,payload_json,status,created_at) VALUES (?,?,?,?,?)')
-    .run(job.id, job.type, stringifyJson(job.payload || {}), job.status || 'pending', job.createdAt || new Date().toISOString());
-}
-function dequeueJobs(limit = 10) {
-  const tx = getDb().transaction(() => {
-    const jobs = getDb().prepare(
-      "SELECT * FROM jobs WHERE status='pending' ORDER BY created_at LIMIT ?"
-    ).all(limit);
-    if (jobs.length) {
-      const ids = jobs.map(j => j.id);
-      const placeholders = ids.map(() => '?').join(',');
-      getDb().prepare(
-        `UPDATE jobs SET status='running', started_at=? WHERE id IN (${placeholders})`
-      ).run(new Date().toISOString(), ...ids);
-    }
-    return jobs.map(j => ({ ...j, payload: parseJson(j.payload_json, {}) }));
-  });
-  return tx();
-}
-function completeJob(id, error) {
-  if (error) {
-    getDb().prepare("UPDATE jobs SET status='failed', error=?, completed_at=? WHERE id=?")
-      .run(String(error).slice(0, 500), new Date().toISOString(), id);
-  } else {
-    getDb().prepare("UPDATE jobs SET status='done', completed_at=? WHERE id=?")
-      .run(new Date().toISOString(), id);
-  }
-}
-function retryJob(id) {
-  getDb().prepare("UPDATE jobs SET status='pending', retry_count=retry_count+1, error=NULL, started_at=NULL WHERE id=?").run(id);
-}
-function listJobs(status, limit = 50) {
-  const sql = status
-    ? "SELECT * FROM jobs WHERE status=? ORDER BY created_at DESC LIMIT ?"
-    : "SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?";
-  return getDb().prepare(sql).all(status || null, limit)
-    .map(j => ({ ...j, payload: parseJson(j.payload_json, {}) }));
-}
+// ── [P2-T5-fix] jobs 队列闭环实现见上方（enqueueJob/claimJob/completeJob/failJob/recoverStaleJobs/listJobs） ──
+// 旧桩（enqueueJob(job)/dequeueJobs/retryJob 等）已删除：无调用方，且语义不满足闭环要求。
 
 // ── [P3-T1] 会话交接文档 ─
 function saveHandoff(handoff) {
@@ -772,14 +874,15 @@ module.exports = {
   loadData, saveData, saveNote, deleteNote, getNote,
   saveLink, clearLinks, listLinks,
   listChunks, saveChunkEmbedding, saveChunkEmbeddingVec, searchVecKnn, deleteChunkEmbeddings, replaceChunks,
-  loadArchiveProposals, saveArchiveProposal, saveArchiveProposals, deleteArchiveProposal, acceptArchiveProposal,
+  loadArchiveProposals, getArchiveProposal, createArchiveProposal, saveArchiveProposal, saveArchiveProposals, deleteArchiveProposal, acceptArchiveProposal,
+  createArchiveProposalIfAbsent, clearPendingAutoProposals,
+  enqueueJob, claimJob, completeJob, failJob, recoverStaleJobs, listJobs, deleteEntityLinksForNote,
   loadMcpEvents, saveMcpEvents, recordMcpEvent,
   loadSyncState, saveSyncState, getSyncConfig, saveSyncConfig,
   loadSecrets, saveSecrets,
   hashToken, initTokens, findTokenByValue, listTokens, createToken, revokeToken,
   writeAudit, listAudit,
   saveEntity, listEntities, saveEntityLink, getEntityLinks, getNoteEntities, getCrossProjectEntities,
-  enqueueJob, dequeueJobs, completeJob, retryJob, listJobs,
   saveHandoff, getLatestHandoff, listHandoffs,
   markNoteSuperseded, getCurrentNotes
 };
