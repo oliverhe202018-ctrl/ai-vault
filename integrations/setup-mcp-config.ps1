@@ -1,8 +1,14 @@
 # AI Vault MCP 配置自动安装脚本
 # 为 Codex、Hermes、Trae CN、Trae SOLO CN 添加 AI Vault MCP 服务器配置
 
-$VAULT_TOKEN = "<REDACTED_AI_VAULT_TOKEN>"
-$VAULT_SERVER = "http://127.0.0.1:3000"
+param(
+    [Parameter(Mandatory = $true)]
+    [string]$VaultToken,
+    [string]$VaultServer = "http://127.0.0.1:3000"
+)
+
+$ConfiguredVaultToken = $VaultToken
+$VAULT_SERVER = $VaultServer
 $MCP_SCRIPT = "d:/project/ai-vault/mcp-server.js"
 
 Write-Host "=== AI Vault MCP 配置安装 ===" -ForegroundColor Cyan
@@ -25,7 +31,7 @@ startup_timeout_sec = 60
 
 [mcp_servers.ai_vault.env]
 AI_VAULT_SERVER = "$VAULT_SERVER"
-AI_VAULT_TOKEN = "$VAULT_TOKEN"
+AI_VAULT_TOKEN = "$ConfiguredVaultToken"
 "@
     
     # 检查是否已存在 ai_vault 配置
@@ -58,7 +64,7 @@ if (Test-Path $hermesConfig) {
       - $MCP_SCRIPT
     env:
       AI_VAULT_SERVER: $VAULT_SERVER
-      AI_VAULT_TOKEN: $VAULT_TOKEN
+      AI_VAULT_TOKEN: $ConfiguredVaultToken
 "@
     
     $content = Get-Content $hermesConfig -Raw
@@ -89,7 +95,7 @@ if (Test-Path $traeCnConfig) {
             "args" = @($MCP_SCRIPT)
             "env" = @{
                 "AI_VAULT_SERVER" = $VAULT_SERVER
-                "AI_VAULT_TOKEN" = $VAULT_TOKEN
+                "AI_VAULT_TOKEN" = $ConfiguredVaultToken
             }
         }
     }
@@ -128,7 +134,7 @@ if (Test-Path $traeSoloConfig) {
             "args" = @($MCP_SCRIPT)
             "env" = @{
                 "AI_VAULT_SERVER" = $VAULT_SERVER
-                "AI_VAULT_TOKEN" = $VAULT_TOKEN
+                "AI_VAULT_TOKEN" = $ConfiguredVaultToken
             }
         }
     }
@@ -162,5 +168,5 @@ Write-Host "3. 测试提示词示例:" -ForegroundColor Gray
 Write-Host "   - `"先检索 AI Vault，看看有没有关于 X 的决策`"" -ForegroundColor Gray
 Write-Host "   - `"这个方案确定后，调用 save_memory 归档`"" -ForegroundColor Gray
 Write-Host ""
-Write-Host "Token: $VAULT_TOKEN" -ForegroundColor Yellow
+Write-Host "Token: configured (value hidden)" -ForegroundColor Yellow
 Write-Host "服务地址: $VAULT_SERVER" -ForegroundColor Yellow

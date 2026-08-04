@@ -44,7 +44,7 @@ if (fs.existsSync(vbsPath)) {
   console.log('To disable: delete the VBS file from the Startup folder.');
   console.log('');
   console.log('Service URL: http://127.0.0.1:3000');
-  console.log('Token: <REDACTED_AI_VAULT_TOKEN>');
+  console.log('API token: managed separately through client environment configuration.');
 } else {
   console.error('[Error] Failed to create VBS file');
   process.exit(1);

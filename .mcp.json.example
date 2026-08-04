@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "ai-vault": {
+      "command": "node",
+      "args": [
+        "D:\\project\\ai-vault\\mcp-server.js"
+      ],
+      "cwd": "D:\\project\\ai-vault",
+      "env": {
+        "AI_VAULT_SERVER": "http://localhost:3000",
+        "AI_VAULT_TOKEN": "<YOUR_TOKEN_HERE>"
+      }
+    }
+  }
+}

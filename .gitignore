@@ -44,3 +44,6 @@ Thumbs.db
 
 # Test artifacts (regenerable evidence output)
 tests/test-evidence/
+
+# Local MCP credentials
+.mcp.json

@@ -11,9 +11,14 @@ const HOME = process.env.USERPROFILE || process.env.HOME || '';
 const mcpConfigDir = path.join(HOME, '.gemini', 'antigravity');
 const mcpConfigPath = path.join(mcpConfigDir, 'mcp_config.json');
 
-const VAULT_TOKEN = '<REDACTED_AI_VAULT_TOKEN>';
+const VAULT_TOKEN = process.env.AI_VAULT_TOKEN;
 const VAULT_SERVER = 'http://127.0.0.1:3000';
 const MCP_SCRIPT = 'd:/project/ai-vault/mcp-server.js';
+
+if (!VAULT_TOKEN) {
+  console.error('[Error] AI_VAULT_TOKEN must be provided through the environment.');
+  process.exit(1);
+}
 
 console.log('=== Antigravity MCP Setup ===\n');
 
@@ -53,5 +58,5 @@ if (config.mcpServers['ai-vault']) {
 console.log('\n=== Summary ===');
 console.log(`Config: ${mcpConfigPath}`);
 console.log(`Server: ${VAULT_SERVER}`);
-console.log(`Token: ${VAULT_TOKEN}`);
+console.log('Token: configured (value hidden)');
 console.log('\nRestart Antigravity to load the new MCP server.');

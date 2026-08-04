@@ -86,4 +86,4 @@ Write-Host "删除任务:  Unregister-ScheduledTask -TaskName '$taskName' -Confi
 Write-Host ""
 
 Write-Host "服务地址: http://127.0.0.1:3000" -ForegroundColor Yellow
-Write-Host "Token: <REDACTED_AI_VAULT_TOKEN>" -ForegroundColor Yellow
+Write-Host "API token: managed separately through client environment configuration." -ForegroundColor Yellow

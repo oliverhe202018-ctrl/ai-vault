@@ -31,7 +31,7 @@ AI_VAULT_SERVER = "http://127.0.0.1:3000"
 
 # Vault Token（write scope，用于检索 + 归档）
 # 替换为实际 token：启动 server.js 后查看控制台输出
-AI_VAULT_TOKEN = "<REDACTED_AI_VAULT_TOKEN>"
+AI_VAULT_TOKEN = "<YOUR_TOKEN_HERE>"
 
 # 可选：调试模式
 # AI_VAULT_DEBUG = "1"

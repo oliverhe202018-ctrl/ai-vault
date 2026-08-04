@@ -7,9 +7,14 @@
 const fs = require('fs');
 const path = require('path');
 
-const VAULT_TOKEN = '<REDACTED_AI_VAULT_TOKEN>';
+const VAULT_TOKEN = process.env.AI_VAULT_TOKEN;
 const VAULT_SERVER = 'http://127.0.0.1:3000';
 const MCP_SCRIPT = 'd:/project/ai-vault/mcp-server.js';
+
+if (!VAULT_TOKEN) {
+  console.error('[Error] AI_VAULT_TOKEN must be provided through the environment.');
+  process.exit(1);
+}
 
 const HOME = process.env.USERPROFILE || process.env.HOME || '';
 const APPDATA = process.env.APPDATA || path.join(HOME, 'AppData', 'Roaming');
@@ -156,5 +161,5 @@ console.log('3. 测试提示词示例:');
 console.log('   - "先检索 AI Vault，看看有没有关于 X 的决策"');
 console.log('   - "这个方案确定后，调用 save_memory 归档"');
 console.log('');
-console.log(`Token: ${VAULT_TOKEN}`);
+console.log('Token: configured (value hidden)');
 console.log(`服务地址: ${VAULT_SERVER}`);
