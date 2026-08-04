@@ -102,6 +102,7 @@ function migrateSchema(conn) {
       source TEXT,
       bytes INTEGER DEFAULT 0,
       hash TEXT,
+      pin INTEGER DEFAULT 0,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       valid_from TEXT,
@@ -109,17 +110,23 @@ function migrateSchema(conn) {
       supersedes_id TEXT,
       FOREIGN KEY (project_id) REFERENCES projects(id)
     );
+    `);
+    const notesSchemaCols = conn.prepare('PRAGMA table_info(notes)').all().map(c => c.name);
+    if (!notesSchemaCols.includes('pin')) conn.exec('ALTER TABLE notes ADD COLUMN pin INTEGER DEFAULT 0');
+    conn.exec(`
     CREATE INDEX IF NOT EXISTS idx_notes_project ON notes(project_id);
     CREATE INDEX IF NOT EXISTS idx_notes_updated ON notes(updated_at DESC);
     CREATE TABLE IF NOT EXISTS chunks (
       id TEXT PRIMARY KEY,
       note_id TEXT NOT NULL,
+      project_id TEXT NOT NULL,
       heading TEXT,
       text TEXT,
       hash TEXT,
       seq INTEGER DEFAULT 0,
       embedding BLOB,
-      FOREIGN KEY (note_id) REFERENCES notes(id) ON DELETE CASCADE
+      FOREIGN KEY (note_id) REFERENCES notes(id) ON DELETE CASCADE,
+      FOREIGN KEY (project_id) REFERENCES projects(id)
     );
     CREATE INDEX IF NOT EXISTS idx_chunks_note ON chunks(note_id);
     CREATE TABLE IF NOT EXISTS links (
@@ -367,6 +374,7 @@ function rowToNote(row) {
     source: row.source || '',
     bytes: row.bytes || 0,
     hash: row.hash || '',
+    pin: row.pin === 1,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     validFrom: row.valid_from || null,
@@ -394,9 +402,9 @@ function saveData(data) {
       });
     }
     if (data.notes) {
-      const upsertNote = conn.prepare(`INSERT INTO notes (id,project_id,title,kind,category,content,tags_json,source,bytes,hash,created_at,updated_at,valid_from,valid_until,supersedes_id)
-        VALUES (@id,@project_id,@title,@kind,@category,@content,@tags_json,@source,@bytes,@hash,@created_at,@updated_at,@valid_from,@valid_until,@supersedes_id)
-        ON CONFLICT(id) DO UPDATE SET project_id=@project_id,title=@title,kind=@kind,category=@category,content=@content,tags_json=@tags_json,source=@source,bytes=@bytes,hash=@hash,updated_at=@updated_at,valid_from=@valid_from,valid_until=@valid_until,supersedes_id=@supersedes_id`);
+      const upsertNote = conn.prepare(`INSERT INTO notes (id,project_id,title,kind,category,content,tags_json,source,bytes,hash,pin,created_at,updated_at,valid_from,valid_until,supersedes_id)
+        VALUES (@id,@project_id,@title,@kind,@category,@content,@tags_json,@source,@bytes,@hash,@pin,@created_at,@updated_at,@valid_from,@valid_until,@supersedes_id)
+        ON CONFLICT(id) DO UPDATE SET project_id=@project_id,title=@title,kind=@kind,category=@category,content=@content,tags_json=@tags_json,source=@source,bytes=@bytes,hash=@hash,pin=@pin,updated_at=@updated_at,valid_from=@valid_from,valid_until=@valid_until,supersedes_id=@supersedes_id`);
       const ids = new Set(data.notes.map(n => n.id));
       const placeholders = [...ids].map(() => '?').join(',');
       conn.prepare('DELETE FROM notes WHERE id NOT IN (' + placeholders + ')').run(...ids);
@@ -406,7 +414,7 @@ function saveData(data) {
           id: n.id, project_id: n.projectId || 'personal-vault', title: n.title || '无标题', kind: n.kind || '知识',
           category: n.category || '未分类', content: n.content || '', tags_json: stringifyJson(n.tags || []),
           source: n.source || '', bytes: n.bytes || Buffer.byteLength(String(n.content || ''), 'utf8'),
-          hash: n.hash || '', created_at: n.createdAt || new Date().toISOString(), updated_at: n.updatedAt || new Date().toISOString(),
+          hash: n.hash || '', pin: n.pin === true ? 1 : 0, created_at: n.createdAt || new Date().toISOString(), updated_at: n.updatedAt || new Date().toISOString(),
           valid_from: n.validFrom || null, valid_until: n.validUntil || null, supersedes_id: n.supersedesId || null
         });
       });
@@ -442,14 +450,14 @@ function saveData(data) {
 // [P3-T1][P2-T1] 单笔记增删（避免全量 saveData 的开销）
 function saveNote(note) {
   const conn = getDb();
-  conn.prepare(`INSERT INTO notes (id,project_id,title,kind,category,content,tags_json,source,bytes,hash,created_at,updated_at,valid_from,valid_until,supersedes_id)
-    VALUES (@id,@project_id,@title,@kind,@category,@content,@tags_json,@source,@bytes,@hash,@created_at,@updated_at,@valid_from,@valid_until,@supersedes_id)
-    ON CONFLICT(id) DO UPDATE SET project_id=@project_id,title=@title,kind=@kind,category=@category,content=@content,tags_json=@tags_json,source=@source,bytes=@bytes,hash=@hash,updated_at=@updated_at,valid_from=@valid_from,valid_until=@valid_until,supersedes_id=@supersedes_id`)
+  conn.prepare(`INSERT INTO notes (id,project_id,title,kind,category,content,tags_json,source,bytes,hash,pin,created_at,updated_at,valid_from,valid_until,supersedes_id)
+    VALUES (@id,@project_id,@title,@kind,@category,@content,@tags_json,@source,@bytes,@hash,@pin,@created_at,@updated_at,@valid_from,@valid_until,@supersedes_id)
+    ON CONFLICT(id) DO UPDATE SET project_id=@project_id,title=@title,kind=@kind,category=@category,content=@content,tags_json=@tags_json,source=@source,bytes=@bytes,hash=@hash,pin=@pin,updated_at=@updated_at,valid_from=@valid_from,valid_until=@valid_until,supersedes_id=@supersedes_id`)
     .run({
       id: note.id, project_id: note.projectId || 'personal-vault', title: note.title || '无标题', kind: note.kind || '知识',
       category: note.category || '未分类', content: note.content || '', tags_json: stringifyJson(note.tags || []),
       source: note.source || '', bytes: note.bytes || Buffer.byteLength(String(note.content || ''), 'utf8'),
-      hash: note.hash || '', created_at: note.createdAt || new Date().toISOString(), updated_at: note.updatedAt || new Date().toISOString(),
+      hash: note.hash || '', pin: note.pin === true ? 1 : 0, created_at: note.createdAt || new Date().toISOString(), updated_at: note.updatedAt || new Date().toISOString(),
       valid_from: note.validFrom || null, valid_until: note.validUntil || null, supersedes_id: note.supersedesId || null
     });
 }
@@ -548,12 +556,18 @@ function rowToArchiveProposal(r) {
     fingerprint: r.fingerprint || null
   };
 }
-function loadArchiveProposals() {
-  return getDb().prepare('SELECT * FROM archive_queue WHERE status=? ORDER BY datetime(created_at) DESC LIMIT 50').all('pending')
+function loadArchiveProposals(projectId) {
+  const sql = projectId
+    ? 'SELECT * FROM archive_queue WHERE status=? AND project_id=? ORDER BY datetime(created_at) DESC LIMIT 50'
+    : 'SELECT * FROM archive_queue WHERE status=? ORDER BY datetime(created_at) DESC LIMIT 50';
+  return getDb().prepare(sql).all(...(projectId ? ['pending', projectId] : ['pending']))
     .map(rowToArchiveProposal);
 }
 function getArchiveProposal(id) {
   return rowToArchiveProposal(getDb().prepare('SELECT * FROM archive_queue WHERE id=?').get(id));
+}
+function getArchiveProposalByFingerprint(fingerprint) {
+  return rowToArchiveProposal(getDb().prepare('SELECT * FROM archive_queue WHERE fingerprint=? ORDER BY datetime(created_at) DESC LIMIT 1').get(fingerprint));
 }
 function archiveProposalParams(proposal) {
   return {
@@ -1049,7 +1063,7 @@ module.exports = {
   loadData, saveData, saveNote, deleteNote, getNote,
   saveLink, clearLinks, deleteLinksForNotes, listLinks,
   listChunks, listChunksBatch, saveChunkEmbedding, saveChunkEmbeddingVec, listVectorSyncFailures, checkVectorConsistency, searchVecKnn, deleteChunkEmbeddings, replaceChunks,
-  loadArchiveProposals, getArchiveProposal, createArchiveProposal, saveArchiveProposal, saveArchiveProposals, deleteArchiveProposal, acceptArchiveProposal,
+  loadArchiveProposals, getArchiveProposal, getArchiveProposalByFingerprint, createArchiveProposal, saveArchiveProposal, saveArchiveProposals, deleteArchiveProposal, acceptArchiveProposal,
   createArchiveProposalIfAbsent, clearPendingAutoProposals,
   enqueueJob, claimJob, completeJob, failJob, recoverStaleJobs, listJobs, deleteEntityLinksForNote,
   loadMcpEvents, saveMcpEvents, recordMcpEvent,

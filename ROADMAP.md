@@ -85,6 +85,7 @@
 - [x] Discord Bot：discord-bot.js slash 命令 + guild 白名单 + 审计集成（语法校验通过，待 BOT_TOKEN 实测）
 - [x] Git-based 跨设备同步：scripts/vault-sync.js Markdown 导出 + .conflict.md 冲突处理（待双端实测）
 - [x] 外部 Agent 桥接：integrations/openwebui_ai_vault.py / hermes_bridge.js / hermes_skill.md / REST_API.md
+- [x] Onboarding 自动化检测（手动触发版）：检查项目规则块与 pin 核心背景，缺失时生成待确认 proposal；未来可接入 Windows 任务计划程序或 AI Vault 后台调度实现周期性扫描，当前仍需用户或 Agent 主动触发。
 
 ## 遗留事项
 

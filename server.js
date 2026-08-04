@@ -11,6 +11,7 @@ const embedder = require('./embedder');
 const vectorStore = require('./vector-store');
 // [P1-T2] Cross-encoder 精排层
 const reranker = require('./reranker');
+const onboarding = require('./onboarding');
 
 const PORT = process.env.PORT || 3000;
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -109,6 +110,29 @@ const saveMcpEvents = store.saveMcpEvents.bind(store);
 const recordMcpEvent = store.recordMcpEvent.bind(store);
 function recordRetrievalEvent(query, found, confidence, projectId) { recordMcpEvent({ tool: 'retrieve_evidence', query, found, confidence, projectId }); }
 function recordSaveMemoryEvent(noteId, title, projectId) { recordMcpEvent({ tool: 'save_memory', noteId, title, projectId }); }
+function compatCallerHint(req) {
+  return String(req.headers['x-vault-source'] || req.headers['user-agent'] || req.socket.remoteAddress || 'unknown')
+    .replace(/\s+/g, ' ')
+    .slice(0, 160);
+}
+function resolveCompatProjectId(data, requestedProjectId, endpoint, req) {
+  const requested = String(requestedProjectId || '').trim();
+  if (requested && data.projects.some(project => project.id === requested)) return requested;
+  const fallback = data.projects.some(project => project.id === 'personal-vault')
+    ? 'personal-vault'
+    : data.projects[0]?.id;
+  if (!fallback) throw new Error('No registered AI Vault project is available');
+  console.warn(
+    `[COMPAT-WARNING] project_id missing/invalid, endpoint=${endpoint}, ` +
+    `caller_hint=${compatCallerHint(req)}, defaulted_to=${fallback}, timestamp=${new Date().toISOString()}`
+  );
+  return fallback;
+}
+function requireRegisteredProjectId(data, requestedProjectId) {
+  const projectId = String(requestedProjectId || '').trim();
+  if (!projectId || !data.projects.some(project => project.id === projectId)) throw new Error('project_id is required and must reference a registered project');
+  return projectId;
+}
 const loadSecrets = store.loadSecrets.bind(store);
 const saveSecrets = store.saveSecrets.bind(store);
 
@@ -741,6 +765,21 @@ function matchingProjectId(data, projectHint) {
   return data.projects.find(project => [project.id, project.name, path.basename(project.sourceRoot || '')].some(value => String(value || '').toLowerCase() === normalized))?.id || 'personal-vault';
 }
 
+function onboardingProjectStatus(data, project) {
+  return onboarding.inspectProjectOnboarding({
+    project,
+    notes: data.notes,
+    projectsRoot: PROJECTS_ROOT,
+    vaultRoot: __dirname
+  });
+}
+
+function onboardingProposalFor(data, project, status) {
+  if (status.complete) return null;
+  const draft = onboarding.buildOnboardingProposal(project, data.notes, status);
+  return store.getArchiveProposalByFingerprint(draft.fingerprint);
+}
+
 function sessionTitle(relativePath, content) {
   const base = path.basename(relativePath, path.extname(relativePath));
   if (path.extname(relativePath).toLowerCase() === '.jsonl') {
@@ -1122,6 +1161,7 @@ function sanitizeNoteInput(item, index, data, fallbackProjectId, now) {
     category,
     projectId,
     tags: normalizeTags(item.tags).slice(0, 12),
+    pin: item.pin === true,
     content: String(item.content || '').slice(0, 120000),
     createdAt: item.createdAt || now,
     updatedAt: item.updatedAt || now
@@ -1544,6 +1584,45 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { success: true, notes: imported.notes.length });
     } catch (error) { return sendJson(res, 400, { error: error.message || 'Invalid JSON' }); }
   }
+  if (pathname === '/api/onboarding' && method === 'GET') {
+    const requestedId = query.project || '';
+    const projects = requestedId ? data.projects.filter(project => project.id === requestedId) : data.projects;
+    if (requestedId && !projects.length) return sendJson(res, 404, { error: 'Project not found' });
+    const statuses = projects.map(project => {
+      const status = onboardingProjectStatus(data, project);
+      return { ...status, proposal: onboardingProposalFor(data, project, status) };
+    });
+    return sendJson(res, 200, { projects: statuses });
+  }
+  if (pathname === '/api/onboarding/check' && method === 'POST') {
+    try {
+      const body = await parseJsonBody(req);
+      const projectId = String(body.projectId || '').trim();
+      const project = data.projects.find(item => item.id === projectId);
+      if (!projectId || !project) return sendJson(res, 400, { error: 'Registered project_id is required' });
+      const result = onboarding.runProjectOnboardingCheck({
+        project,
+        notes: data.notes,
+        projectsRoot: PROJECTS_ROOT,
+        vaultRoot: __dirname,
+        createProposalIfAbsent: proposal => store.createArchiveProposalIfAbsent(proposal)
+      });
+      if (result.duplicate) result.proposal = store.getArchiveProposalByFingerprint(result.proposal.fingerprint);
+      store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'onboarding_check', resourceId: projectId, ip: req.socket.remoteAddress, detail: result.status.complete ? 'complete' : result.status.missingItems.join('; ') });
+      return sendJson(res, 200, result);
+    } catch (error) { return sendJson(res, 400, { error: error.message || 'Onboarding check failed' }); }
+  }
+  if (pathname === '/api/onboarding/proposals/confirm' && method === 'POST') {
+    try {
+      const body = await parseJsonBody(req);
+      const proposal = store.getArchiveProposal(body.proposalId);
+      if (!proposal || proposal.source !== 'onboarding-check') return sendJson(res, 404, { error: 'Onboarding proposal not found' });
+      const changes = store.acceptArchiveProposal(proposal.id);
+      if (changes === 0) return sendJson(res, 409, { error: 'Onboarding proposal is not pending' });
+      store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'onboarding_confirm', resourceId: proposal.id, ip: req.socket.remoteAddress, detail: proposal.projectId });
+      return sendJson(res, 200, { success: true, confirmed: true, proposal: store.getArchiveProposal(proposal.id) });
+    } catch (error) { return sendJson(res, 400, { error: error.message || 'Onboarding confirmation failed' }); }
+  }
   if (pathname === '/api/projects' && method === 'GET') return sendJson(res, 200, { projects: data.projects });
   if (pathname === '/api/projects' && method === 'POST') {
     try {
@@ -1605,8 +1684,8 @@ const server = http.createServer(async (req, res) => {
     try {
       const body = await parseJsonBody(req);
       const now = new Date().toISOString();
-      const projectId = data.projects.some(project => project.id === body.projectId) ? body.projectId : data.projects[0].id;
-      const note = { id: `note-${Date.now()}`, title: String(body.title || '未命名笔记'), kind: String(body.kind || '知识'), category: String(body.category || '未分类'), projectId, tags: normalizeTags(body.tags), content: String(body.content || ''), createdAt: now, updatedAt: now };
+      const projectId = resolveCompatProjectId(data, body.projectId, '/api/notes', req);
+      const note = { id: `note-${Date.now()}`, title: String(body.title || '未命名笔记'), kind: String(body.kind || '知识'), category: String(body.category || '未分类'), projectId, tags: normalizeTags(body.tags), pin: body.pin === true, content: String(body.content || ''), createdAt: now, updatedAt: now };
       data.notes.unshift(note);
       if (!data.categories.includes(note.category)) data.categories.push(note.category);
       saveData(data);
@@ -1626,7 +1705,7 @@ const server = http.createServer(async (req, res) => {
       const current = data.notes[index];
       const projectId = body.projectId === undefined ? (current.projectId || 'personal-vault') : body.projectId;
       if (!data.projects.some(project => project.id === projectId)) return sendJson(res, 400, { error: 'Project not found' });
-      const note = { ...current, title: body.title === undefined ? current.title : String(body.title || '未命名笔记'), kind: body.kind === undefined ? (current.kind || '知识') : String(body.kind || '知识'), category: body.category === undefined ? current.category : String(body.category || '未分类'), projectId, tags: body.tags === undefined ? current.tags : normalizeTags(body.tags), content: body.content === undefined ? current.content : String(body.content), updatedAt: new Date().toISOString() };
+      const note = { ...current, title: body.title === undefined ? current.title : String(body.title || '未命名笔记'), kind: body.kind === undefined ? (current.kind || '知识') : String(body.kind || '知识'), category: body.category === undefined ? current.category : String(body.category || '未分类'), projectId, tags: body.tags === undefined ? current.tags : normalizeTags(body.tags), pin: body.pin === undefined ? current.pin === true : body.pin === true, content: body.content === undefined ? current.content : String(body.content), updatedAt: new Date().toISOString() };
       data.notes[index] = note;
       if (!data.categories.includes(note.category)) data.categories.push(note.category);
       saveData(data);
