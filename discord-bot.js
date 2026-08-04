@@ -58,7 +58,10 @@ async function apiRequest(method, path, { query, body } = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15000);
   try {
-    const headers = { 'X-Vault-Token': VAULT_TOKEN };
+    const headers = {
+      'X-Vault-Token': VAULT_TOKEN,
+      'X-Vault-Source': 'discord-bot/1.3.0'
+    };
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     const response = await fetch(url.toString(), {
       method,
@@ -84,7 +87,7 @@ const commands = [
     .setName('vault-search')
     .setDescription('在 AI Vault 中混合检索（关键词 + 向量 RRF）')
     .addStringOption(opt => opt.setName('query').setDescription('查询词').setRequired(true))
-    .addStringOption(opt => opt.setName('project').setDescription('项目 ID（可选）').setRequired(false))
+    .addStringOption(opt => opt.setName('project').setDescription('项目 ID').setRequired(true))
     .addStringOption(opt => opt.setName('mode').setDescription('检索模式').setRequired(false)
       .addChoices({ name: '混合', value: 'hybrid' }, { name: '关键词', value: 'keyword' }, { name: '向量', value: 'vector' }))
     .toJSON(),
@@ -98,11 +101,13 @@ const commands = [
         { name: '知识', value: '知识' }))
     .addStringOption(opt => opt.setName('title').setDescription('标题').setRequired(true))
     .addStringOption(opt => opt.setName('content').setDescription('内容（Markdown）').setRequired(true))
+    .addStringOption(opt => opt.setName('project').setDescription('项目 ID').setRequired(true))
     .addStringOption(opt => opt.setName('tags').setDescription('标签，逗号分隔（可选）').setRequired(false))
     .toJSON(),
   new SlashCommandBuilder()
     .setName('vault-queue')
     .setDescription('列出当前归档建议队列，可确认/丢弃')
+    .addStringOption(opt => opt.setName('project').setDescription('项目 ID').setRequired(true))
     .toJSON()
 ];
 
@@ -121,7 +126,7 @@ async function registerCommands() {
 // [P3-T3] 命令处理
 async function handleVaultSearch(interaction) {
   const query = interaction.options.getString('query');
-  const project = interaction.options.getString('project') || undefined;
+  const project = interaction.options.getString('project', true);
   const mode = interaction.options.getString('mode') || 'hybrid';
   await interaction.deferReply();
   try {
@@ -153,12 +158,14 @@ async function handleVaultSave(interaction) {
   const kind = interaction.options.getString('kind');
   const title = interaction.options.getString('title');
   const content = interaction.options.getString('content');
+  const projectId = interaction.options.getString('project', true);
   const tagsStr = interaction.options.getString('tags') || '';
   await interaction.deferReply();
   try {
     // 先保存笔记
     const saveResult = await apiRequest('POST', '/api/notes', {
       body: {
+        projectId,
         title, kind,
         category: kind,
         tags: tagsStr.split(',').map(t => t.trim()).filter(Boolean),
@@ -182,9 +189,10 @@ async function handleVaultSave(interaction) {
 }
 
 async function handleVaultQueue(interaction) {
+  const projectId = interaction.options.getString('project', true);
   await interaction.deferReply();
   try {
-    const payload = await apiRequest('GET', '/api/archive/proposals');
+    const payload = await apiRequest('GET', '/api/archive/proposals', { query: { project: projectId } });
     const proposals = (payload && payload.proposals) || [];
     if (!proposals.length) {
       await interaction.editReply({ content: '📭 归档建议队列为空。', ephemeral: false });

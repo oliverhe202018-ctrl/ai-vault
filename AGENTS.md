@@ -5,6 +5,7 @@
 1. **检索优先**：回答项目相关问题前，**必须**先调用 `retrieve_evidence` 检索 AI Vault
 2. **证据引用**：只引用 Vault 返回的证据，不要编造不存在的内容
 3. **置信度阈值**：当 `found=false` 或 `confidence < 0.35` 时，明确说"Vault 中没有相关资料"
+4. **显式项目参数**：调用 `search_vault`、`retrieve_evidence`、`get_context_pack`、`save_memory`、`propose_archive` 时，必须显式传入 `project_id="<当前项目ID>"`；统一使用 snake_case 参数名
 
 ## 数据库写入完整性规则
 
@@ -44,10 +45,10 @@
 
 | 场景 | 工具 | 示例提示词 |
 |------|------|-----------|
-| 开始任务 | `retrieve_evidence` | "先查一下之前关于 X 的决策" |
-| 任务结束 | `save_memory` | "把这个结论保存到 Vault" |
-| 不确定 | `propose_archive` | "提交一个归档草稿待确认" |
-| 检查待办 | `get_archive_queue` | "看看有什么待整理的笔记" |
+| 开始任务 | `retrieve_evidence` | `{"project_id":"<当前项目ID>","query":"之前关于 X 的决策"}` |
+| 任务结束 | `save_memory` | `{"project_id":"<当前项目ID>","title":"...","kind":"决策","content":"..."}` |
+| 不确定 | `propose_archive` | `{"project_id":"<当前项目ID>","title":"...","summary":"..."}` |
+| 检查待办 | `get_archive_queue` | `{"project_id":"<当前项目ID>"}` |
 
 ## WRAP-UP GATE（强制归档检查点）
 
@@ -78,3 +79,16 @@
 
 - 如果 `retrieve_evidence` 返回 `found=false`，不要编造答案，明确告知用户
 - 如果 `save_memory` 失败，提示用户检查 token 权限或网络连接
+
+## 隔离能力边界与未来方向
+
+当前 `project_id` 隔离只解决**单用户、多项目之间的正确性隔离**，用于防止不同项目的数据在写入、关键词检索、向量召回和归档队列中互相污染。
+
+当前架构**不提供企业级多用户安全隔离**。如果未来扩展为多用户系统，必须重新设计并评审以下能力：
+
+- 按用户身份验证的 JWT/token 签名与生命周期管理
+- 用户、组织、项目之间的 ACL/授权模型
+- 跨用户数据的加密隔离与密钥管理
+- 数据库行级安全策略（RLS）或等价的存储层租户强制策略
+
+在这些能力落地前，不得把现有 `project_id` 机制描述为多用户安全边界。

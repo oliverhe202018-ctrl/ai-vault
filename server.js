@@ -526,8 +526,9 @@ async function vectorRank(query, projectId, topK = 20) {
   let hits = [];
   // [P1-T1] 优先 sqlite-vec 持久化检索
   if (store.hasVecSupport()) {
-    const vecHits = store.searchVecKnn(queryVec, topK * 2);
-    const chunkToDoc = new Map(store.listChunks().map(c => [c.chunkId, c.docId]));
+    const vecHits = store.searchVecKnn(queryVec, topK * 2, projectId);
+    const projectChunks = store.listChunks(projectId);
+    const chunkToDoc = new Map(projectChunks.map(c => [c.chunkId, c.docId]));
     const docMap = new Map();
     vecHits.forEach(h => {
       const docId = chunkToDoc.get(h.chunkId);
@@ -539,7 +540,8 @@ async function vectorRank(query, projectId, topK = 20) {
   }
   // 降级到内存 vectorStore
   if (!hits.length) {
-    hits = vectorStore.searchKnn(queryVec, topK, docId => !projectId || true);
+    const allowedDocIds = new Set(store.listChunks(projectId).map(chunk => chunk.docId));
+    hits = vectorStore.searchKnn(queryVec, topK, docId => allowedDocIds.has(docId));
   }
   return { hits, available: true, queryVec };
 }
@@ -595,7 +597,7 @@ async function hybridRetrieve(data, query, projectId, limit = 3, mode = 'hybrid'
     trace.push('关键词召回');
   }
   if (mode === 'vector' || mode === 'hybrid') {
-    const vec = await vectorRank(query, null, 20);
+    const vec = await vectorRank(query, projectId, 20);
     vectorAvailable = vec.available;
     if (vec.available) {
       vecRanking = vec.hits
@@ -907,7 +909,7 @@ function archiveWorkspaceProject(data, folderName) {
   const projectId = existing?.id || `workspace-${contentHash(scan.rootPath)}`;
   const now = new Date().toISOString();
   const descriptionParts = [scan.packageInfo?.description, `本地项目：${scan.folderName}，已扫描 ${scan.fileCount} 个安全文本文件。`, scan.packageInfo?.scripts?.length ? `可用脚本：${scan.packageInfo.scripts.join(', ')}` : '', scan.runtimeHint ? `运行线索：${scan.runtimeHint}` : ''].filter(Boolean);
-  const project = { ...(existing || {}), id: projectId, name: scan.packageInfo?.name || scan.folderName, description: descriptionParts.join('\n'), color: existing?.color || '#69d8e2', sourceRoot: scan.rootPath, brainEnabled: true, continuousArchive: true, modelPreference: existing?.modelPreference || '默认', createdAt: existing?.createdAt || now, lastScannedAt: now, scan: { fileCount: scan.fileCount, extensions: scan.extensions, readme: scan.readme, packageInfo: scan.packageInfo, runtimeHint: scan.runtimeHint } };
+  const project = { ...(existing || {}), id: projectId, name: scan.packageInfo?.name || scan.folderName, description: descriptionParts.join('\n'), color: existing?.color || '#69d8e2', settings: { ...(existing?.settings || {}), projectRoot: scan.rootPath }, sourceRoot: scan.rootPath, brainEnabled: true, continuousArchive: true, modelPreference: existing?.modelPreference || '默认', createdAt: existing?.createdAt || now, lastScannedAt: now, scan: { fileCount: scan.fileCount, extensions: scan.extensions, readme: scan.readme, packageInfo: scan.packageInfo, runtimeHint: scan.runtimeHint } };
   if (existing) data.projects[data.projects.indexOf(existing)] = project; else data.projects.push(project);
   data.notes = data.notes.filter(note => !(note.projectId === projectId && normalizeTags(note.tags).includes('自动归档')));
   const summary = [
@@ -1419,11 +1421,15 @@ const server = http.createServer(async (req, res) => {
     } catch { return sendJson(res, 400, { error: 'Invalid JSON' }); }
   }
   // [P2-T5] 归档建议草稿管理（server 端路由；MCP 同名工具调用这些函数）
-  if (pathname === '/api/archive/proposals' && method === 'GET') return sendJson(res, 200, { proposals: loadArchiveProposals() });
+  if (pathname === '/api/archive/proposals' && method === 'GET') {
+    const projectId = resolveCompatProjectId(data, query.project, '/api/archive/proposals', req);
+    return sendJson(res, 200, { projectId, proposals: loadArchiveProposals(projectId) });
+  }
   if (pathname === '/api/archive/proposals' && method === 'POST') {
     try {
       const body = await parseJsonBody(req);
-      const proposal = { id: `prop-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`, ...body, createdAt: new Date().toISOString(), status: 'pending' };
+      const projectId = resolveCompatProjectId(data, body.projectId, '/api/archive/proposals', req);
+      const proposal = { id: `prop-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`, ...body, projectId, createdAt: new Date().toISOString(), status: 'pending' };
       const result = createArchiveProposal(proposal);
       return sendJson(res, 201, { success: true, inserted: result.changes === 1, changes: result.changes, lastInsertRowid: result.lastInsertRowid, proposal });
     } catch { return sendJson(res, 400, { error: 'Invalid JSON' }); }
@@ -1684,7 +1690,7 @@ const server = http.createServer(async (req, res) => {
       const importRoot = String(body.importRoot || '').slice(0, 240);
       const existing = importRoot && data.projects.find(project => project.importRoot === importRoot);
       if (existing) return sendJson(res, 200, { success: true, project: existing, reused: true });
-      const project = { id: `project-${Date.now()}`, name: String(body.name || '未命名项目'), description: String(body.description || ''), color: String(body.color || '#55b8ff'), importRoot, brainEnabled: true, continuousArchive: false, modelPreference: '默认', createdAt: new Date().toISOString() };
+      const project = { id: `project-${Date.now()}`, name: String(body.name || '未命名项目'), description: String(body.description || ''), color: String(body.color || '#55b8ff'), settings: { ...(body.settings && typeof body.settings === 'object' ? body.settings : {}), ...(importRoot ? { projectRoot: importRoot } : {}) }, importRoot, brainEnabled: true, continuousArchive: false, modelPreference: '默认', createdAt: new Date().toISOString() };
       data.projects.push(project); saveData(data);
       return sendJson(res, 201, { success: true, project });
     } catch { return sendJson(res, 400, { error: 'Invalid JSON' }); }

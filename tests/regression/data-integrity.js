@@ -96,8 +96,8 @@ async function main() {
 
   const db = store.getDb();
   const wrongBlob = Buffer.from(new Float32Array(2048).buffer);
-  db.prepare('INSERT INTO chunks (id,note_id,heading,text,hash,seq,embedding) VALUES (?,?,?,?,?,?,?)')
-    .run('bad-chunk', 'integrity-note', 'bad', 'bad', 'bad-hash', 0, wrongBlob);
+  db.prepare('INSERT INTO chunks (id,note_id,project_id,heading,text,hash,seq,embedding) VALUES (?,?,?,?,?,?,?,?)')
+    .run('bad-chunk', 'integrity-note', 'integrity-project', 'bad', 'bad', 'bad-hash', 0, wrongBlob);
 
   const warnings = [];
   const originalWarn = console.warn;

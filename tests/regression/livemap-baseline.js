@@ -41,7 +41,7 @@ check('rel_type contradicts style exists', html.includes('data-rel-type="contrad
 check('rel_type part-of style exists', html.includes('data-rel-type="part-of"'));
 check('graph meta exposes visibleLinks', /meta:\s*\{[^}]*visibleLinks:\s*explicit\s*\+\s*semantic/.test(server));
 check('graph meta exposes hiddenLinks', /meta:\s*\{[^}]*hiddenLinks:\s*suggested/.test(server));
-check('Task 9 /api/notes excludes suggested by default', /buildGraph\(data\.notes,\s*\{\s*includeSuggested:\s*query\.includeSuggested\s*===\s*'1'\s*\}\)/.test(server));
+check('Task 9 /api/notes excludes suggested by default', /buildGraph\(notes,\s*\{\s*includeSuggested:\s*query\.includeSuggested\s*===\s*'1'\s*\}\)/.test(server));
 check('no D3 dependency', !Object.keys({ ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) }).some(name => /^d3(?:-|$)/.test(name)));
 
 async function checkApi() {
@@ -49,7 +49,7 @@ async function checkApi() {
   if (!baseUrl) return;
   const started = performance.now();
   const headers = process.env.AI_VAULT_TOKEN ? { 'x-vault-token': process.env.AI_VAULT_TOKEN } : {};
-  const response = await fetch(`${baseUrl.replace(/\/$/, '')}/api/notes`, { headers });
+  const response = await fetch(`${baseUrl.replace(/\/$/, '')}/api/notes?project=personal-vault`, { headers });
   const payload = await response.json();
   const elapsed = performance.now() - started;
   check('formal /api/notes responds successfully', response.ok && payload && payload.graph);

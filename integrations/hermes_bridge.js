@@ -31,7 +31,10 @@ function makeHttpClient({ server, token, timeoutMs }) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeout);
     try {
-      const headers = { 'X-Vault-Token': tk };
+      const headers = {
+        'X-Vault-Token': tk,
+        'X-Vault-Source': 'hermes-bridge/1.3.0'
+      };
       if (body !== undefined) headers['Content-Type'] = 'application/json';
       const response = await fetch(url.toString(), {
         method,
@@ -59,11 +62,17 @@ function makeHttpClient({ server, token, timeoutMs }) {
 
 // [P3-T5] 工具定义（与 mcp-server.js / Discord bot 接口一致）
 function buildTools(client) {
+  function requireProjectId(projectId, toolName) {
+    const value = String(projectId || '').trim();
+    if (!value) throw new Error(`${toolName} requires an explicit project_id`);
+    return value;
+  }
   return {
     // vault_search: 混合检索 Top-K + 段落摘要 + confidence
     vault_search: async ({ query, project_id, limit, mode }) => {
+      const projectId = requireProjectId(project_id, 'vault_search');
       const result = await client.request('GET', '/api/retrieve', {
-        query: { q: query, project: project_id, limit: limit || 3, mode: mode || 'hybrid' }
+        query: { q: query, project: projectId, limit: limit || 3, mode: mode || 'hybrid' }
       });
       return {
         found: Boolean(result && result.found),
@@ -77,9 +86,7 @@ function buildTools(client) {
 
     // vault_save: 写入笔记（写操作需要 write/admin scope token）
     vault_save: async ({ title, kind, content, category, tags, project_id }) => {
-      const projects = await client.request('GET', '/api/projects').catch(() => ({ projects: [] }));
-      const validProject = (projects.projects || []).some(p => p.id === project_id);
-      const projectId = validProject ? project_id : ((projects.projects || [])[0] && (projects.projects || [])[0].id) || 'personal-vault';
+      const projectId = requireProjectId(project_id, 'vault_save');
       const result = await client.request('POST', '/api/notes', {
         body: {
           projectId,
@@ -94,15 +101,19 @@ function buildTools(client) {
     },
 
     // vault_queue: 列出归档建议队列
-    vault_queue: async () => {
-      const result = await client.request('GET', '/api/archive/proposals').catch(() => ({ proposals: [] }));
+    vault_queue: async ({ project_id }) => {
+      const projectId = requireProjectId(project_id, 'vault_queue');
+      const result = await client.request('GET', '/api/archive/proposals', {
+        query: { project: projectId }
+      }).catch(() => ({ proposals: [] }));
       return { proposals: (result && result.proposals) || [] };
     },
 
     // vault_context: 组装上下文包（基于 retrieve 结果生成 markdown）
     vault_context: async ({ task, project_id, limit }) => {
+      const projectId = requireProjectId(project_id, 'vault_context');
       const retrieval = await client.request('GET', '/api/retrieve', {
-        query: { q: task, project: project_id, limit: limit || 3, mode: 'hybrid' }
+        query: { q: task, project: projectId, limit: limit || 3, mode: 'hybrid' }
       });
       const header = `# AI Vault Context\n任务：${task || '未指定'}\n\n规则：仅依据以下记录回答；资料不足时明确说明不知道。`;
       const body = ((retrieval && retrieval.excerpts) || []).map((e, i) => {
@@ -129,7 +140,7 @@ const skillMeta = {
       description: '混合检索（关键词 + 向量 RRF）Top-K 候选 + 段落摘要 + confidence',
       inputs: {
         query: { type: 'string', required: true },
-        project_id: { type: 'string' },
+        project_id: { type: 'string', required: true },
         limit: { type: 'number', default: 3, min: 1, max: 6 },
         mode: { type: 'string', enum: ['keyword', 'vector', 'hybrid'], default: 'hybrid' }
       }
@@ -143,20 +154,22 @@ const skillMeta = {
         content: { type: 'string', required: true },
         tags: { type: 'array', items: { type: 'string' } },
         category: { type: 'string' },
-        project_id: { type: 'string' }
+        project_id: { type: 'string', required: true }
       }
     },
     {
       name: 'vault_queue',
       description: '列出归档建议队列（pending 草稿）',
-      inputs: {}
+      inputs: {
+        project_id: { type: 'string', required: true }
+      }
     },
     {
       name: 'vault_context',
       description: '组装上下文包（基于 hybrid retrieve 的 markdown）',
       inputs: {
         task: { type: 'string', required: true },
-        project_id: { type: 'string' },
+        project_id: { type: 'string', required: true },
         limit: { type: 'number', default: 3, min: 1, max: 12 }
       }
     }

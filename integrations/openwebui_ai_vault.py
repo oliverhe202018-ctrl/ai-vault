@@ -10,7 +10,7 @@
   3. 在 Function 设置中配置以下变量（Open WebUI 会自动暴露为环境变量）：
        VAULT_URL      例：http://localhost:3000 或 https://vault.example.com
        VAULT_TOKEN    write/admin scope token（启动时控制台打印）
-       VAULT_PROJECT  （可选）默认项目 ID；留空时使用 personal-vault
+       VAULT_PROJECT  必填，当前会话使用的项目 ID
   4. 启用 Function；在对话中通过以下方式触发：
        - 任意问题前会自动调用 retrieve（若开启 auto_retrieve）
        - 直接说「记住：xxx」或「保存记忆：xxx」可触发 save
@@ -25,6 +25,7 @@
 import json
 import urllib.request
 import urllib.error
+import urllib.parse
 from typing import Dict, Any, List, Optional
 
 # Open WebUI Function 入口（Pipe / Tool 混合实现）
@@ -32,7 +33,7 @@ class Tools:
     class_valves_default = {
         "VAULT_URL": "http://localhost:3000",
         "VAULT_TOKEN": "",
-        "VAULT_PROJECT": "personal-vault",
+        "VAULT_PROJECT": "",
         "AUTO_RETRIEVE": True,
         "DEFAULT_LIMIT": 3,
         "RETRIEVE_MODE": "hybrid",
@@ -62,14 +63,23 @@ class Tools:
             return json.loads(resp.read().decode("utf-8"))
 
     def _refresh_headers(self):
-        self._headers = {"X-Vault-Token": self.valves.get("VAULT_TOKEN", "")}
+        self._headers = {
+            "X-Vault-Token": self.valves.get("VAULT_TOKEN", ""),
+            "X-Vault-Source": "openwebui-ai-vault/1.3.0",
+        }
+
+    def _project_id(self, project_id: str = "") -> str:
+        value = (project_id or self.valves.get("VAULT_PROJECT", "")).strip()
+        if not value:
+            raise ValueError("AI Vault requires an explicit project_id or VAULT_PROJECT setting")
+        return value
 
     # ===== Tool 1：检索 Vault =====
     def search_vault(self, query: str, project_id: str = "", mode: str = "") -> str:
         """
         检索 AI Vault 并返回证据片段。
         :param query: 查询词
-        :param project_id: 项目 ID（可选）
+        :param project_id: 项目 ID；未直接传入时必须配置 VAULT_PROJECT
         :param mode: 检索模式 keyword/vector/hybrid
         :return: 证据片段的 markdown 字符串
         """
@@ -78,7 +88,7 @@ class Tools:
             "/api/retrieve",
             {
                 "q": query,
-                "project": project_id or self.valves.get("VAULT_PROJECT", ""),
+                "project": self._project_id(project_id),
                 "limit": self.valves.get("DEFAULT_LIMIT", 3),
                 "mode": mode or self.valves.get("RETRIEVE_MODE", "hybrid"),
             },
@@ -111,11 +121,11 @@ class Tools:
         :param content: Markdown 内容
         :param category: 分类（可选）
         :param tags: 逗号分隔标签（可选）
-        :param project_id: 项目 ID（可选）
+        :param project_id: 项目 ID；未直接传入时必须配置 VAULT_PROJECT
         """
         self._refresh_headers()
         body = {
-            "projectId": project_id or self.valves.get("VAULT_PROJECT", "personal-vault"),
+            "projectId": self._project_id(project_id),
             "title": title,
             "kind": kind if kind in ["决策", "SOP", "项目背景", "研究", "知识"] else "知识",
             "category": category or kind,
@@ -163,7 +173,7 @@ try:
     class Valves(BaseModel):
         VAULT_URL: str = "http://localhost:3000"
         VAULT_TOKEN: str = ""
-        VAULT_PROJECT: str = "personal-vault"
+        VAULT_PROJECT: str = ""
         AUTO_RETRIEVE: bool = True
         DEFAULT_LIMIT: int = 3
         RETRIEVE_MODE: str = "hybrid"

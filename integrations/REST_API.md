@@ -32,6 +32,11 @@ X-Vault-Token: <token>
 
 ## 3. 核心端点
 
+> **project_id 隔离 Phase A（扩展期）**：所有项目相关调用方现在都应显式传入
+> `project`（query）或 `projectId`（JSON body）。兼容期内缺失或无效值仍会回退到
+> `personal-vault`，但服务端会记录 `[COMPAT-WARNING]`。Phase B 将在观察期结束后
+> 把这类请求改为明确错误；新集成不得依赖兼容回退。
+
 ### 3.1 检索
 
 #### `GET /api/retrieve`
@@ -41,7 +46,7 @@ X-Vault-Token: <token>
 | 参数 | 类型 | 默认 | 说明 |
 |---|---|---|---|
 | `q` | string | （必填） | 查询词 |
-| `project` | string | 全部 | 项目 ID |
+| `project` | string | Phase A 兼容回退 | 项目 ID；新调用必须显式传入 |
 | `limit` | int | 3 | 返回候选数（1-6） |
 | `mode` | string | `hybrid` | `keyword` / `vector` / `hybrid` |
 

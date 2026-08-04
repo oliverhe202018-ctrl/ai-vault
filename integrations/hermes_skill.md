@@ -17,7 +17,7 @@ tools:
     description: 混合检索（关键词 + 向量 RRF）Top-K 候选 + 段落摘要 + confidence
     inputs:
       query: { type: string, required: true }
-      project_id: { type: string }
+      project_id: { type: string, required: true }
       limit: { type: number, default: 3, min: 1, max: 6 }
       mode: { type: string, enum: [keyword, vector, hybrid], default: hybrid }
   - name: vault_save
@@ -26,11 +26,13 @@ tools:
       title: { type: string, required: true }
       kind: { type: string, enum: [决策, SOP, 项目背景, 研究, 知识], required: true }
       content: { type: string, required: true }
+      project_id: { type: string, required: true }
       tags: { type: array, items: { type: string } }
       category: { type: string }
   - name: vault_queue
     description: 列出归档建议队列
-    inputs: {}
+    inputs:
+      project_id: { type: string, required: true }
 ```
 
 ## 配置
@@ -44,11 +46,11 @@ tools:
 
 ## 调用流程
 
-1. **任务开始**：Hermes 在回答用户问题前，先调用 `vault_search` 取证据
+1. **任务开始**：Hermes 在回答用户问题前，先调用 `vault_search` 取证据，并显式传入当前 `project_id`
 2. **置信度判断**：
    - `confidence >= 0.35` 且 `found=true` → 优先引用 Vault 证据
    - `found=false` → 明确说明「Vault 中无相关记录」，不编造
-3. **任务收尾**：若有持久结论/SOP/决策，调用 `vault_save` 写回；写操作入审计
+3. **任务收尾**：若有持久结论/SOP/决策，调用 `vault_save` 并显式传入同一个 `project_id`；写操作入审计
 
 ## 接入示例
 

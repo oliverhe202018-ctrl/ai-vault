@@ -44,7 +44,7 @@ function cleanup() {
 }
 process.on('exit', cleanup);
 setTimeout(() => {
-  fetch('http://127.0.0.1:3599/api/notes?includeSuggested=1', { headers: { 'x-vault-token': token } })
+  fetch('http://127.0.0.1:3599/api/notes?project=personal-vault&includeSuggested=1', { headers: { 'x-vault-token': token } })
     .then(r => r.json())
     .then(r => {
       const meta = r.graph.meta;
