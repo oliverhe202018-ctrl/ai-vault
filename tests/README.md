@@ -10,6 +10,9 @@ All commands below are run from the repository root. Tests use temporary SQLite 
 - `node tests/regression/entity-extract-dedup.js` — entity-extract job deduplication across repeated edits.
 - `node tests/regression/gap-remediation.js` — archive trigger, job queue, handoff-related remediation; includes a 60-second idle-window check.
 - `node tests/regression/mcp-stdio.js` — MCP JSON-RPC initialize/list/create/get handoff flow.
+- `node tests/regression/mcp-bridge-errors.js` — MCP bridge JSON-RPC errors for 401, unreachable backend, non-2xx, and timeout; also verifies that successful empty results remain valid.
+- `node tests/regression/onboarding-check.js` — onboarding 两件套检测：缺失项目只生成待确认 proposal，完整项目不生成 proposal，并验证规则草稿、背景大纲与 pin 状态。
+- `node tests/regression/onboarding-api.js` — onboarding HTTP API 集成回归：项目状态、提案生成、完整项目无提案及确认不直接写入。
 - `node tests/regression/suggested-top5.js` — suggested-edge Top-5 union using an isolated fixture and `includeSuggested=1`.
 
 Additional regression:
