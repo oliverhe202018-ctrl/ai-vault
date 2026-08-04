@@ -1125,6 +1125,38 @@ function parseJsonBody(req) {
     });
   });
 }
+function parseRawBody(req, maxBytes = 8 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', chunk => {
+      total += chunk.length;
+      if (total > maxBytes) { reject(new Error('Request body is too large')); req.destroy(); return; }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+function parseMultipartImport(buffer, contentType) {
+  const match = String(contentType || '').match(/boundary=(?:"([^"]+)"|([^;]+))/i);
+  if (!match) throw new Error('multipart boundary is required');
+  const boundary = `--${match[1] || match[2]}`;
+  const raw = buffer.toString('latin1');
+  const fields = {};
+  for (const part of raw.split(boundary).slice(1, -1)) {
+    const section = part.replace(/^\r?\n|\r?\n--?\r?\n?$/g, '');
+    const split = section.indexOf('\r\n\r\n');
+    if (split < 0) continue;
+    const header = section.slice(0, split);
+    const value = section.slice(split + 4).replace(/\r\n$/, '');
+    const name = header.match(/name="([^"]+)"/i)?.[1];
+    if (!name) continue;
+    const filename = header.match(/filename="([^"]*)"/i)?.[1] || '';
+    fields[name] = filename ? { filename, content: Buffer.from(value, 'latin1') } : Buffer.from(value, 'latin1').toString('utf8');
+  }
+  return fields;
+}
 
 function serveStatic(req, res, pathname) {
   const requested = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
@@ -1655,12 +1687,41 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { success: true, project });
     } catch { return sendJson(res, 400, { error: 'Invalid JSON' }); }
   }
+  if (pathname === '/api/notes/import' && method === 'POST') {
+    try {
+      const contentType = String(req.headers['content-type'] || '');
+      let input;
+      if (contentType.toLowerCase().startsWith('multipart/form-data')) {
+        const fields = parseMultipartImport(await parseRawBody(req), contentType);
+        const file = fields.file && typeof fields.file === 'object' ? fields.file : null;
+        if (file) {
+          const filename = String(file.filename || '').trim();
+          const extension = path.extname(filename).toLowerCase();
+          if (!['.txt', '.md'].includes(extension)) return sendJson(res, 400, { error: 'Only .txt and .md files are supported' });
+          input = { projectId: fields.project_id || fields.projectId, title: fields.title || filename.replace(/\.[^.]+$/, ''), kind: fields.kind, content: file.content.toString('utf8') };
+        } else input = fields;
+      } else input = await parseJsonBody(req);
+      const projectId = requireRegisteredProjectId(data, input.project_id || input.projectId);
+      const content = String(input.content || '');
+      if (!content.trim()) return sendJson(res, 400, { error: 'content is required' });
+      const now = new Date().toISOString();
+      const note = sanitizeNoteInput({ title: input.title, kind: input.kind, category: input.category || '导入内容', projectId, tags: input.tags, content }, 0, data, projectId, now);
+      data.notes.unshift(note);
+      if (!data.categories.includes(note.category)) data.categories.push(note.category);
+      saveData(data);
+      recordSaveMemoryEvent(note.id, note.title, projectId);
+      store.clearPendingAutoProposals(projectId);
+      store.enqueueJob('entity-extract', { noteId: note.id }, { dedupeKey: note.id });
+      store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'note_import', resource_id: note.id, ip: req.socket.remoteAddress, detail: `project=${projectId}` });
+      return sendJson(res, 201, { success: true, note, mode: contentType.toLowerCase().startsWith('multipart/form-data') ? 'file' : 'text' });
+    } catch (error) { return sendJson(res, 400, { error: error.message || 'Import failed' }); }
+  }
   if (pathname === '/api/notes/batch' && method === 'POST') {
     try {
       const body = await parseJsonBody(req);
       if (!Array.isArray(body.notes) || !body.notes.length) return sendJson(res, 400, { error: '没有可导入的笔记' });
       if (body.notes.length > 150) return sendJson(res, 400, { error: '单次最多导入 150 条笔记' });
-      const projectId = data.projects.some(project => project.id === body.projectId) ? body.projectId : data.projects[0].id;
+      const projectId = resolveCompatProjectId(data, body.projectId, '/api/notes/batch', req);
       const now = new Date().toISOString();
       const imported = body.notes.map((item, index) => sanitizeNoteInput(item, index, data, projectId, now)); // [P1-T1] 复用字段白名单
       data.notes.unshift(...imported);
