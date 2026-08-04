@@ -1260,6 +1260,10 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  if (pathname === '/api/health' && method === 'GET') {
+    return sendJson(res, 200, { healthy: true, service: 'ai-vault' });
+  }
+
   if (pathname === '/api/health/vectors' && method === 'GET') {
     const chunkIds = String(query.chunkId || '').split(',').map(value => value.trim()).filter(Boolean);
     const result = store.checkVectorConsistency({
@@ -1784,6 +1788,12 @@ const server = http.createServer(async (req, res) => {
       store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'note_create', resource_id: note.id, ip: req.socket.remoteAddress }); // [P3-T2]
       return sendJson(res, 201, { success: true, note });
     } catch { return sendJson(res, 400, { error: 'Invalid JSON' }); }
+  }
+  if (pathname.startsWith('/api/notes/') && method === 'GET') {
+    const id = decodeURIComponent(pathname.slice('/api/notes/'.length));
+    const note = data.notes.find(item => item.id === id);
+    if (!note) return sendJson(res, 404, { error: 'Note not found' });
+    return sendJson(res, 200, { note });
   }
   if (pathname.startsWith('/api/notes/') && method === 'PUT') {
     try {

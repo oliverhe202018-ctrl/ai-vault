@@ -13,10 +13,21 @@ const readline = require('readline');
 
 const SERVER_BASE = (process.env.AI_VAULT_SERVER || 'http://localhost:3000').replace(/\/$/, '');
 const VAULT_TOKEN = process.env.AI_VAULT_TOKEN || '';
-const REQUEST_TIMEOUT_MS = 30000;
+const REQUEST_TIMEOUT_MS = Math.max(Number(process.env.AI_VAULT_REQUEST_TIMEOUT_MS) || 30000, 100);
+const HEALTHCHECK_IDLE_MS = Math.max(Number(process.env.AI_VAULT_HEALTHCHECK_IDLE_MS) || 300000, 0);
+let lastBackendSuccessAt = 0;
 
 if (!VAULT_TOKEN) {
   console.error('[AI Vault MCP] 警告：AI_VAULT_TOKEN 未设置，所有 API 调用将返回 401。请使用 write/admin scope token。');
+}
+
+class McpBridgeError extends Error {
+  constructor(message, { code = -32001, status, cause } = {}) {
+    super(message, { cause });
+    this.name = 'McpBridgeError';
+    this.code = code;
+    this.status = status;
+  }
 }
 
 // [P3-T1] 通用 HTTP 请求封装：自动注入 X-Vault-Token 头、超时控制、错误归一化
@@ -31,7 +42,10 @@ async function apiRequest(method, path, { query, body, token } = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   try {
-    const headers = { 'X-Vault-Token': token || VAULT_TOKEN };
+    const headers = {
+      'X-Vault-Token': token || VAULT_TOKEN,
+      'X-Vault-Source': 'ai-vault-mcp/1.4.0'
+    };
     if (body !== undefined) {
       headers['Content-Type'] = 'application/json';
     }
@@ -47,16 +61,52 @@ async function apiRequest(method, path, { query, body, token } = {}) {
       try { payload = JSON.parse(text); } catch { payload = { raw: text }; }
     }
     if (!response.ok) {
-      const msg = (payload && payload.error) || `HTTP ${response.status}`;
-      const err = new Error(msg);
-      err.status = response.status;
-      err.payload = payload;
-      throw err;
+      const reason = (payload && payload.error) || response.statusText || 'request failed';
+      throw new McpBridgeError(`AI Vault backend returned HTTP ${response.status}: ${reason}`, {
+        code: -32003,
+        status: response.status
+      });
     }
+    lastBackendSuccessAt = Date.now();
     return payload;
+  } catch (error) {
+    if (error instanceof McpBridgeError) throw error;
+    if (error && error.name === 'AbortError') {
+      throw new McpBridgeError(`AI Vault backend request timed out after ${REQUEST_TIMEOUT_MS}ms`, {
+        code: -32002,
+        cause: error
+      });
+    }
+    throw new McpBridgeError(`AI Vault backend unreachable: ${error && error.message ? error.message : String(error)}`, {
+      code: -32001,
+      cause: error
+    });
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function ensureBackendConnected() {
+  if (lastBackendSuccessAt && Date.now() - lastBackendSuccessAt < HEALTHCHECK_IDLE_MS) return;
+  try {
+    await apiRequest('GET', '/api/health');
+  } catch (error) {
+    if (error instanceof McpBridgeError && error.status) throw error;
+    throw new McpBridgeError(`MCP bridge disconnected from backend: ${error.message}`, {
+      code: error.code || -32001,
+      status: error.status,
+      cause: error
+    });
+  }
+}
+
+function requirePayloadObject(payload, operation) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new McpBridgeError(`AI Vault backend returned an invalid empty response for ${operation}`, {
+      code: -32004
+    });
+  }
+  return payload;
 }
 
 function tags(value) {
@@ -65,12 +115,12 @@ function tags(value) {
 
 // [P3-T1] search_vault：调用 /api/notes?search= 关键词过滤
 async function searchNotes(query, projectId, limit) {
-  const payload = await apiRequest('GET', '/api/notes', {
+  const payload = requirePayloadObject(await apiRequest('GET', '/api/notes', {
     query: { search: query, project: projectId }
-  });
+  }), 'search_vault');
   const notes = (payload && Array.isArray(payload.notes)) ? payload.notes : [];
   const trimmed = notes.slice(0, Math.min(Math.max(Number(limit) || 6, 1), 12));
-  return { found: trimmed.length > 0, notes: trimmed.map(note => ({
+  return { found: trimmed.length > 0, projectId: payload && payload.projectId, notes: trimmed.map(note => ({
     id: note.id, title: note.title, kind: note.kind || '知识', category: note.category,
     tags: tags(note.tags), score: 1, content: note.content
   })) };
@@ -78,14 +128,11 @@ async function searchNotes(query, projectId, limit) {
 
 // [P3-T1] retrieve_evidence / get_context_pack：调用 /api/retrieve?mode=hybrid
 async function retrieveEvidence(query, projectId, limit, mode) {
-  const payload = await apiRequest('GET', '/api/retrieve', {
+  const payload = requirePayloadObject(await apiRequest('GET', '/api/retrieve', {
     query: { q: query, project: projectId, limit, mode: mode || 'hybrid' }
-  });
+  }), 'retrieve_evidence');
   // server.js /api/retrieve 已返回 found/confidence/candidates/excerpts/proof/trace 等字段
-  return payload || {
-    query, candidates: [], excerpts: [], proof: { mode }, confidence: 0, found: false,
-    mode: mode || 'hybrid', message: 'Vault 中没有足够相关的记录，请补充笔记或更换查询词'
-  };
+  return payload;
 }
 
 // [P3-compact] 命中窗口截取：以命中词为中心截取，而非硬截断开头
@@ -158,9 +205,8 @@ function tokenizeQuery(query) {
 
 // [P3-compact] read_evidence：按 ID 精读单条证据的完整内容
 async function readEvidence(id, chunkHeading, maxChars) {
-  const payload = await apiRequest('GET', '/api/notes', { query: {} });
-  const notes = (payload && Array.isArray(payload.notes)) ? payload.notes : [];
-  const note = notes.find(n => n.id === id);
+  const payload = await apiRequest('GET', `/api/notes/${encodeURIComponent(id)}`);
+  const note = payload && payload.note;
   if (!note) return { found: false, message: `未找到 ID 为 "${id}" 的笔记` };
   const limit = Math.min(Number(maxChars) || 4000, 6000);
   const content = String(note.content || '');
@@ -177,6 +223,7 @@ async function readEvidence(id, chunkHeading, maxChars) {
   return {
     found: true,
     id: note.id,
+    projectId: note.projectId,
     title: note.title,
     kind: note.kind || '知识',
     category: note.category,
@@ -190,9 +237,10 @@ async function readEvidence(id, chunkHeading, maxChars) {
 // [P3-T1] contextPack：基于 /api/retrieve 组装 markdown（与原 mcp-server 结构兼容）
 async function contextPack(task, projectId, limit) {
   const retrieval = await retrieveEvidence(task, projectId, limit, 'hybrid');
-  const project = await apiRequest('GET', '/api/projects').catch(() => null);
+  const effectiveProjectId = retrieval.projectId || projectId;
+  const project = requirePayloadObject(await apiRequest('GET', '/api/projects'), 'get_context_pack');
   const projectObj = (project && Array.isArray(project.projects))
-    ? project.projects.find(p => p.id === projectId) || null
+    ? project.projects.find(p => p.id === effectiveProjectId) || null
     : null;
   const header = `# AI Vault Context\n项目：${projectObj ? projectObj.name : '全部项目'}\n任务：${task || '未指定'}\n\n规则：仅依据以下记录回答；资料不足时明确说明不知道。做出新的决定、SOP 或项目结论后，调用 save_memory 归档。`;
   const body = (retrieval.excerpts || []).map((excerpt, i) => {
@@ -239,7 +287,7 @@ async function proposeArchive(args) {
       category: String(args.category || '会话归档'),
       summary: String(args.summary || args.content || '').slice(0, 8000),
       suggestedTags: Array.isArray(args.suggestedTags) ? args.suggestedTags.slice(0, 12) : ['自动归档'],
-      projectId: args.projectId || 'personal-vault',
+      projectId: args.project_id,
       source: 'agent-propose'
     }
   });
@@ -248,12 +296,9 @@ async function proposeArchive(args) {
 
 // [P3-T1] save_memory：POST /api/notes（写操作需要 write/admin scope token）
 async function saveMemory(args) {
-  const projectsPayload = await apiRequest('GET', '/api/projects').catch(() => ({ projects: [] }));
-  const projects = (projectsPayload && projectsPayload.projects) || [];
-  const projectId = projects.some(p => p.id === args.project_id) ? args.project_id : (projects[0] && projects[0].id) || 'personal-vault';
   const payload = await apiRequest('POST', '/api/notes', {
     body: {
-      projectId,
+      projectId: args.project_id,
       title: String(args.title || '未命名笔记').slice(0, 160),
       kind: args.kind || '知识',
       category: String(args.category || args.kind || '未分类'),
@@ -319,7 +364,7 @@ async function callTool(name, args) {
       const markdown = payload.found
         ? `# ${payload.title}\n\n- ID: ${payload.id}\n- 类型: ${payload.kind}\n- 分类: ${payload.category}\n- 标签: ${(payload.tags || []).join(', ') || '无'}\n- 段落: ${payload.chunkHeading || '全文'}\n- 截断: ${payload.truncated ? '是' : '否'}\n\n---\n\n${payload.content}`
         : payload.message || '未找到指定证据';
-      return toolResult(markdown, payload);
+      return toolResult(payload.found ? markdown.replace(`- ID: ${payload.id}`, `- ID: ${payload.id}\n- project_id: ${payload.projectId}`) : markdown, payload);
     }
     if (name === 'get_context_pack') {
       const payload = await contextPack(args.task, args.project_id, args.limit);
@@ -332,7 +377,7 @@ async function callTool(name, args) {
     if (name === 'get_archive_queue') {
       const [suggestions, proposalsPayload] = await Promise.all([
         archiveQueue(args.project_id),
-        apiRequest('GET', '/api/archive/proposals').catch(() => ({ proposals: [] }))
+        apiRequest('GET', '/api/archive/proposals', { query: { project: args.project_id } })
       ]);
       const payload = { suggestions, proposals: (proposalsPayload && proposalsPayload.proposals) || [] };
       return toolResult(JSON.stringify(payload, null, 2), payload);
@@ -357,8 +402,9 @@ async function callTool(name, args) {
     }
     return toolError(`Unknown tool: ${name}`);
   } catch (error) {
-    const status = error.status ? ` (HTTP ${error.status})` : '';
-    return toolError(`${error.message}${status}`);
+    throw error instanceof McpBridgeError
+      ? error
+      : new McpBridgeError(`AI Vault MCP tool failed: ${error.message}`, { code: -32000, cause: error });
   }
 }
 
@@ -373,8 +419,19 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line
     if (request.method === 'initialize') return reply(request.id, { protocolVersion: request.params?.protocolVersion || '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'ai-vault', version: '1.4.0' }, instructions: 'Before answering a project-specific question, call retrieve_evidence (mode defaults to hybrid: keyword+vector via RRF). It returns compact evidence list (id, title, score, excerpt) under 6KB. If a result is relevant, call read_evidence with the id to get full content. Cite only retrieved evidence, and report proof metrics. When found=false or confidence < 0.35, state explicitly that the Vault lacks sufficient evidence instead of fabricating. At session wrap-up (durable decision/SOP/finding emerged but unsaved), call propose_archive; user confirmation happens in the AI Vault UI. After confirmed save, call save_memory. WRAP-UP GATE: before ending any substantial work, you MUST run this checkpoint — check get_archive_queue, and if a durable decision/SOP/finding emerged but is unsaved, call propose_archive (user confirms in the AI Vault UI); never skip this gate.' });
     if (request.method === 'tools/list') return reply(request.id, { tools });
     if (request.method === 'tools/call') {
-      const promise = callTool(request.params?.name, request.params?.arguments || {});
-      promise.then(result => reply(request.id, result));
+      const promise = ensureBackendConnected()
+        .then(() => callTool(request.params?.name, request.params?.arguments || {}));
+      promise.then(
+        result => reply(request.id, result),
+        error => reply(request.id, null, {
+          code: Number.isInteger(error.code) ? error.code : -32000,
+          message: error.message || 'AI Vault MCP request failed',
+          data: {
+            status: error.status || null,
+            backend: SERVER_BASE
+          }
+        })
+      );
       return;
     }
     if (request.id !== undefined) return reply(request.id, null, { code: -32601, message: `Method not found: ${request.method}` });
