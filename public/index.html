@@ -312,4 +312,15 @@ loadP3Status();
   document.getElementById('openContentImport').onclick=()=>{refreshProjects();dialog.showModal()};document.querySelectorAll('[data-close="contentImportDialog"]').forEach(button=>button.onclick=()=>dialog.close());
   form.onsubmit=async event=>{event.preventDefault();const projectId=project.value.trim(),selected=file.files[0];if(!projectId)return toast('请选择项目');try{let response;if(selected){const formData=new FormData();formData.append('project_id',projectId);formData.append('title',title.value.trim());formData.append('kind',document.getElementById('contentImportKind').value);formData.append('file',selected);response=await fetch('/api/notes/import',{method:'POST',body:formData})}else{if(!text.value.trim())return toast('请粘贴内容或选择文件');response=await fetch('/api/notes/import',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({project_id:projectId,title:title.value.trim(),kind:document.getElementById('contentImportKind').value,content:text.value})})}const result=await response.json();if(!response.ok)throw new Error(result.error||`导入失败（${response.status}）`);dialog.close();form.reset();toast('内容已导入');await loadSelectedProject(projectId)}catch(error){toast(error.message||'导入失败')}};
 })();
+</script>
+<script>
+// [Task1] 顶部低价值候选待复核角标，复用归档建议弹窗。
+(function(){
+  const actions=document.querySelector('.actions');
+  if(!actions||document.getElementById('lowValueReviewBadge'))return;
+  actions.insertAdjacentHTML('afterbegin','<button class="btn" id="lowValueReviewBadge" style="display:none">待复核 <span></span></button>');
+  const badge=document.getElementById('lowValueReviewBadge');
+  async function refreshLowValueBadge(){try{const response=await vaultJson('/api/archive/proposals?project='+encodeURIComponent(state.project?.id||''));const count=(response.proposals||[]).filter(item=>item.source==='auto-low-value-scan'&&item.status==='pending').length;badge.style.display=count?'':'none';badge.querySelector('span').textContent=count?`(${count})`:'';badge.onclick=()=>document.getElementById('openArchiveInbox')?.click()}catch{badge.style.display='none'}}
+  setTimeout(refreshLowValueBadge,1200);
+})();
 </script></body></html>

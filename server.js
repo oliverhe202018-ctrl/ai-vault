@@ -12,6 +12,7 @@ const vectorStore = require('./vector-store');
 // [P1-T2] Cross-encoder 精排层
 const reranker = require('./reranker');
 const onboarding = require('./onboarding');
+const lowValueScan = require('./low-value-scan');
 
 const PORT = process.env.PORT || 3000;
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -675,7 +676,7 @@ async function hybridRetrieve(data, query, projectId, limit = 3, mode = 'hybrid'
     // [P2-T2] chunk 提取：优先 token 精确匹配；无匹配时若向量召回命中该文档则返回首 chunk（已确认候选）
     const matchedChunks = document.chunks.filter(chunk => terms.some(term => chunk.tokens.includes(term)));
     const chunks = (matchedChunks.length ? matchedChunks.slice(0, 3) : (document.vectorScore > 0.5 ? document.chunks.slice(0, 1) : []))
-      .map(chunk => ({ heading: chunk.heading, text: chunk.text, bytes: chunk.bytes }));
+      .map(chunk => ({ id: chunk.id, heading: chunk.heading, text: chunk.text, bytes: chunk.bytes }));
     return { id: document.id, title: document.title, kind: document.kind, source: document.source, score: document.score, scores: document.scores, chunks, bytesRead: chunks.reduce((sum, chunk) => sum + chunk.bytes, 0) };
   }) : [];
 
@@ -707,7 +708,7 @@ function retrieveKeywordOnly(data, query, projectId, limit = 3) {
   const terms = kw.terms;
   const excerpts = found ? candidateDocuments.map(document => {
     const matchedChunks = document.chunks.filter(chunk => terms.some(term => chunk.tokens.includes(term)));
-    const chunks = matchedChunks.slice(0, 3).map(chunk => ({ heading: chunk.heading, text: chunk.text, bytes: chunk.bytes }));
+    const chunks = matchedChunks.slice(0, 3).map(chunk => ({ id: chunk.id, heading: chunk.heading, text: chunk.text, bytes: chunk.bytes }));
     return { id: document.id, title: document.title, kind: document.kind, source: document.source, score: document.score, chunks, bytesRead: chunks.reduce((sum, chunk) => sum + chunk.bytes, 0) };
   }) : [];
   const totalBytes = kw.documents.reduce((sum, document) => sum + document.bytes, 0);
@@ -1246,7 +1247,7 @@ const server = http.createServer(async (req, res) => {
     rateLimitMap.set(rlKey, hits);
     // [P3-T2] scope 拦截：write/admin 才能写，admin 才能删/管理 token
     const isWrite = method === 'POST' || method === 'PUT' || method === 'DELETE';
-    const isAdminOnly = pathname.startsWith('/api/tokens') || pathname.startsWith('/api/audit') || pathname.startsWith('/api/health/vectors') || pathname === '/api/sync/git' || pathname.startsWith('/api/archive/proposals') && method === 'DELETE';
+    const isAdminOnly = pathname.startsWith('/api/tokens') || pathname.startsWith('/api/audit') || pathname.startsWith('/api/health/vectors') || pathname === '/api/sync/git' || pathname === '/api/maintenance/low-value-scan' || pathname.startsWith('/api/archive/proposals') && method === 'DELETE';
     if (isWrite && !['write', 'admin'].includes(authInfo.scope)) {
       store.writeAudit({ tokenId: authInfo.id, tokenName: authInfo.name, action: 'forbidden_write', ip: req.socket.remoteAddress, detail: pathname });
       return sendJson(res, 403, { error: 'Forbidden: write scope required' });
@@ -1272,15 +1273,18 @@ const server = http.createServer(async (req, res) => {
   const loadDataMs = Date.now() - tLoad0;
   if (pathname === '/api/notes' && method === 'GET') {
     const t0 = Date.now();
+    const projectId = resolveCompatProjectId(data, query.project, '/api/notes', req);
     const search = String(query.search || '').toLowerCase();
     const category = String(query.category || '');
-    const notes = data.notes.filter(note => !category || note.category === category)
+    const notes = data.notes.filter(note => note.projectId === projectId)
+      .filter(note => !category || note.category === category)
       .filter(note => !search || [note.title, note.content, note.category, ...normalizeTags(note.tags)].join(' ').toLowerCase().includes(search));
+    if (search && notes.length) store.recordRetrievalHits({ noteIds: notes.slice(0, 12).map(note => note.id) });
     const tFilter = Date.now();
     // [T9] suggested 边默认不下发（前端默认隐藏且未加载），?includeSuggested=1 时按需返回
-    const graph = buildGraph(data.notes, { includeSuggested: query.includeSuggested === '1' });
+    const graph = buildGraph(notes, { includeSuggested: query.includeSuggested === '1' });
     const tGraph = Date.now();
-    sendJson(res, 200, { notes, categories: data.categories, projects: data.projects, graph });
+    sendJson(res, 200, { projectId, notes, categories: data.categories, projects: data.projects, graph });
     console.log(`[perf] /api/notes loadData=${loadDataMs}ms filter=${tFilter - t0}ms buildGraph=${tGraph - tFilter}ms send=${Date.now() - tGraph}ms total=${Date.now() - tLoad0}ms notes=${notes.length} links=${graph.links.length} meta=${JSON.stringify(graph.meta)}`);
     return;
   }
@@ -1322,10 +1326,15 @@ const server = http.createServer(async (req, res) => {
   }
   // [P2-T2] /api/retrieve 升级为 hybrid 检索（mode 参数：keyword|vector|hybrid，默认 hybrid）
   if (pathname === '/api/retrieve' && method === 'GET') {
+    const projectId = resolveCompatProjectId(data, query.project, '/api/retrieve', req);
     const mode = ['keyword', 'vector', 'hybrid'].includes(query.mode) ? query.mode : 'hybrid';
-    const retrieval = await hybridRetrieve(data, query.q, query.project, query.limit, mode);
-    recordRetrievalEvent(query.q, retrieval.found, retrieval.confidence, query.project); // [P2-T5]
-    return sendJson(res, 200, { found: retrieval.found, confidence: retrieval.confidence, ...(retrieval.message ? { message: retrieval.message } : {}), ...retrieval });
+    const retrieval = await hybridRetrieve(data, query.q, projectId, query.limit, mode);
+    recordRetrievalEvent(query.q, retrieval.found, retrieval.confidence, projectId); // [P2-T5]
+    if (retrieval.found) store.recordRetrievalHits({
+      noteIds: (retrieval.candidates || []).slice(0, 6).map(candidate => candidate.id),
+      chunkIds: (retrieval.excerpts || []).flatMap(excerpt => (excerpt.chunks || []).map(chunk => chunk.id)).filter(Boolean)
+    });
+    return sendJson(res, 200, { projectId, found: retrieval.found, confidence: retrieval.confidence, ...(retrieval.message ? { message: retrieval.message } : {}), ...retrieval });
   }
   if (pathname === '/api/proofs' && method === 'GET') return sendJson(res, 200, { runs: (data.proofRuns || []).filter(run => !query.project || run.projectId === query.project).slice(0, 30) });
   // [P2-T3] /api/benchmark 三模式 + suite 评测
@@ -1625,6 +1634,19 @@ const server = http.createServer(async (req, res) => {
       return { ...status, proposal: onboardingProposalFor(data, project, status) };
     });
     return sendJson(res, 200, { projects: statuses });
+  }
+  if (pathname === '/api/maintenance/low-value-scan' && method === 'POST') {
+    try {
+      const body = await parseJsonBody(req);
+      const result = lowValueScan.runLowValueScan({
+        days: body.days,
+        maxHitCount: body.maxHitCount,
+        reviewFile: body.reviewFile,
+        now: body.now
+      });
+      store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'low_value_scan', ip: req.socket.remoteAddress, detail: `candidates=${result.candidates.length}` });
+      return sendJson(res, 200, result);
+    } catch (error) { return sendJson(res, 400, { error: error.message || 'Low-value scan failed' }); }
   }
   if (pathname === '/api/onboarding/check' && method === 'POST') {
     try {

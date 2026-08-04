@@ -103,6 +103,8 @@ function migrateSchema(conn) {
       bytes INTEGER DEFAULT 0,
       hash TEXT,
       pin INTEGER DEFAULT 0,
+      hit_count INTEGER DEFAULT 0,
+      last_hit_at TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       valid_from TEXT,
@@ -113,6 +115,8 @@ function migrateSchema(conn) {
     `);
     const notesSchemaCols = conn.prepare('PRAGMA table_info(notes)').all().map(c => c.name);
     if (!notesSchemaCols.includes('pin')) conn.exec('ALTER TABLE notes ADD COLUMN pin INTEGER DEFAULT 0');
+    if (!notesSchemaCols.includes('hit_count')) conn.exec('ALTER TABLE notes ADD COLUMN hit_count INTEGER DEFAULT 0');
+    if (!notesSchemaCols.includes('last_hit_at')) conn.exec('ALTER TABLE notes ADD COLUMN last_hit_at TEXT');
     conn.exec(`
     CREATE INDEX IF NOT EXISTS idx_notes_project ON notes(project_id);
     CREATE INDEX IF NOT EXISTS idx_notes_updated ON notes(updated_at DESC);
@@ -125,6 +129,8 @@ function migrateSchema(conn) {
       hash TEXT,
       seq INTEGER DEFAULT 0,
       embedding BLOB,
+      hit_count INTEGER DEFAULT 0,
+      last_hit_at TEXT,
       FOREIGN KEY (note_id) REFERENCES notes(id) ON DELETE CASCADE,
       FOREIGN KEY (project_id) REFERENCES projects(id)
     );
@@ -305,6 +311,60 @@ function migrateSchema(conn) {
   conn.exec('CREATE INDEX IF NOT EXISTS idx_links_source ON links(source_id)');
   conn.exec('CREATE INDEX IF NOT EXISTS idx_links_target ON links(target_id)');
   conn.exec('CREATE INDEX IF NOT EXISTS idx_links_rel ON links(rel_type)');
+  const chunkSchemaCols = conn.prepare('PRAGMA table_info(chunks)').all().map(c => c.name);
+  if (!chunkSchemaCols.includes('hit_count')) conn.exec('ALTER TABLE chunks ADD COLUMN hit_count INTEGER DEFAULT 0');
+  if (!chunkSchemaCols.includes('last_hit_at')) conn.exec('ALTER TABLE chunks ADD COLUMN last_hit_at TEXT');
+  // [project-isolation Phase A] chunks 增量扩展：加冗余 project_id、事务回填、强校验、索引与一致性触发器。
+  const chunkCols = conn.prepare('PRAGMA table_info(chunks)').all().map(c => c.name);
+  if (!chunkCols.includes('project_id')) conn.exec('ALTER TABLE chunks ADD COLUMN project_id TEXT');
+  const backfillChunksProject = conn.transaction(() => {
+    conn.prepare(`
+      UPDATE chunks
+      SET project_id = (SELECT notes.project_id FROM notes WHERE notes.id = chunks.note_id)
+      WHERE project_id IS NULL OR TRIM(project_id) = ''
+    `).run();
+    const invalid = conn.prepare(`
+      SELECT COUNT(*) AS n
+      FROM chunks c
+      LEFT JOIN notes n ON n.id = c.note_id
+      WHERE n.id IS NULL
+         OR c.project_id IS NULL
+         OR TRIM(c.project_id) = ''
+         OR c.project_id <> n.project_id
+    `).get().n;
+    if (invalid !== 0) {
+      throw new Error(`[AI Vault] chunks.project_id migration verification failed: ${invalid} invalid rows`);
+    }
+  });
+  backfillChunksProject.immediate();
+  conn.exec('CREATE INDEX IF NOT EXISTS idx_chunks_project ON chunks(project_id)');
+  conn.exec(`
+    CREATE TRIGGER IF NOT EXISTS trg_chunks_project_insert
+    BEFORE INSERT ON chunks
+    FOR EACH ROW
+    WHEN NEW.project_id IS NULL
+      OR TRIM(NEW.project_id) = ''
+      OR NEW.project_id <> (SELECT project_id FROM notes WHERE id = NEW.note_id)
+    BEGIN
+      SELECT RAISE(ABORT, 'chunks.project_id must match notes.project_id');
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_chunks_project_update
+    BEFORE UPDATE OF note_id, project_id ON chunks
+    FOR EACH ROW
+    WHEN NEW.project_id IS NULL
+      OR TRIM(NEW.project_id) = ''
+      OR NEW.project_id <> (SELECT project_id FROM notes WHERE id = NEW.note_id)
+    BEGIN
+      SELECT RAISE(ABORT, 'chunks.project_id must match notes.project_id');
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_notes_project_sync_chunks
+    AFTER UPDATE OF project_id ON notes
+    FOR EACH ROW
+    WHEN NEW.project_id <> OLD.project_id
+    BEGIN
+      UPDATE chunks SET project_id = NEW.project_id WHERE note_id = NEW.id;
+    END;
+  `);
   // [P1-T1] 创建 vec0 虚拟表（若 sqlite-vec 可用）
   if (sqliteVec) {
     try {
@@ -375,6 +435,8 @@ function rowToNote(row) {
     bytes: row.bytes || 0,
     hash: row.hash || '',
     pin: row.pin === 1,
+    hitCount: Number(row.hit_count || 0),
+    lastHitAt: row.last_hit_at || null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     validFrom: row.valid_from || null,
@@ -402,9 +464,9 @@ function saveData(data) {
       });
     }
     if (data.notes) {
-      const upsertNote = conn.prepare(`INSERT INTO notes (id,project_id,title,kind,category,content,tags_json,source,bytes,hash,pin,created_at,updated_at,valid_from,valid_until,supersedes_id)
-        VALUES (@id,@project_id,@title,@kind,@category,@content,@tags_json,@source,@bytes,@hash,@pin,@created_at,@updated_at,@valid_from,@valid_until,@supersedes_id)
-        ON CONFLICT(id) DO UPDATE SET project_id=@project_id,title=@title,kind=@kind,category=@category,content=@content,tags_json=@tags_json,source=@source,bytes=@bytes,hash=@hash,pin=@pin,updated_at=@updated_at,valid_from=@valid_from,valid_until=@valid_until,supersedes_id=@supersedes_id`);
+      const upsertNote = conn.prepare(`INSERT INTO notes (id,project_id,title,kind,category,content,tags_json,source,bytes,hash,pin,hit_count,last_hit_at,created_at,updated_at,valid_from,valid_until,supersedes_id)
+        VALUES (@id,@project_id,@title,@kind,@category,@content,@tags_json,@source,@bytes,@hash,@pin,@hit_count,@last_hit_at,@created_at,@updated_at,@valid_from,@valid_until,@supersedes_id)
+        ON CONFLICT(id) DO UPDATE SET project_id=@project_id,title=@title,kind=@kind,category=@category,content=@content,tags_json=@tags_json,source=@source,bytes=@bytes,hash=@hash,pin=@pin,hit_count=@hit_count,last_hit_at=@last_hit_at,updated_at=@updated_at,valid_from=@valid_from,valid_until=@valid_until,supersedes_id=@supersedes_id`);
       const ids = new Set(data.notes.map(n => n.id));
       const placeholders = [...ids].map(() => '?').join(',');
       conn.prepare('DELETE FROM notes WHERE id NOT IN (' + placeholders + ')').run(...ids);
@@ -414,7 +476,7 @@ function saveData(data) {
           id: n.id, project_id: n.projectId || 'personal-vault', title: n.title || '无标题', kind: n.kind || '知识',
           category: n.category || '未分类', content: n.content || '', tags_json: stringifyJson(n.tags || []),
           source: n.source || '', bytes: n.bytes || Buffer.byteLength(String(n.content || ''), 'utf8'),
-          hash: n.hash || '', pin: n.pin === true ? 1 : 0, created_at: n.createdAt || new Date().toISOString(), updated_at: n.updatedAt || new Date().toISOString(),
+          hash: n.hash || '', pin: n.pin === true ? 1 : 0, hit_count: Number(n.hitCount || 0), last_hit_at: n.lastHitAt || null, created_at: n.createdAt || new Date().toISOString(), updated_at: n.updatedAt || new Date().toISOString(),
           valid_from: n.validFrom || null, valid_until: n.validUntil || null, supersedes_id: n.supersedesId || null
         });
       });
@@ -450,14 +512,14 @@ function saveData(data) {
 // [P3-T1][P2-T1] 单笔记增删（避免全量 saveData 的开销）
 function saveNote(note) {
   const conn = getDb();
-  conn.prepare(`INSERT INTO notes (id,project_id,title,kind,category,content,tags_json,source,bytes,hash,pin,created_at,updated_at,valid_from,valid_until,supersedes_id)
-    VALUES (@id,@project_id,@title,@kind,@category,@content,@tags_json,@source,@bytes,@hash,@pin,@created_at,@updated_at,@valid_from,@valid_until,@supersedes_id)
-    ON CONFLICT(id) DO UPDATE SET project_id=@project_id,title=@title,kind=@kind,category=@category,content=@content,tags_json=@tags_json,source=@source,bytes=@bytes,hash=@hash,pin=@pin,updated_at=@updated_at,valid_from=@valid_from,valid_until=@valid_until,supersedes_id=@supersedes_id`)
+  conn.prepare(`INSERT INTO notes (id,project_id,title,kind,category,content,tags_json,source,bytes,hash,pin,hit_count,last_hit_at,created_at,updated_at,valid_from,valid_until,supersedes_id)
+    VALUES (@id,@project_id,@title,@kind,@category,@content,@tags_json,@source,@bytes,@hash,@pin,@hit_count,@last_hit_at,@created_at,@updated_at,@valid_from,@valid_until,@supersedes_id)
+    ON CONFLICT(id) DO UPDATE SET project_id=@project_id,title=@title,kind=@kind,category=@category,content=@content,tags_json=@tags_json,source=@source,bytes=@bytes,hash=@hash,pin=@pin,hit_count=@hit_count,last_hit_at=@last_hit_at,updated_at=@updated_at,valid_from=@valid_from,valid_until=@valid_until,supersedes_id=@supersedes_id`)
     .run({
       id: note.id, project_id: note.projectId || 'personal-vault', title: note.title || '无标题', kind: note.kind || '知识',
       category: note.category || '未分类', content: note.content || '', tags_json: stringifyJson(note.tags || []),
       source: note.source || '', bytes: note.bytes || Buffer.byteLength(String(note.content || ''), 'utf8'),
-      hash: note.hash || '', pin: note.pin === true ? 1 : 0, created_at: note.createdAt || new Date().toISOString(), updated_at: note.updatedAt || new Date().toISOString(),
+      hash: note.hash || '', pin: note.pin === true ? 1 : 0, hit_count: Number(note.hitCount || 0), last_hit_at: note.lastHitAt || null, created_at: note.createdAt || new Date().toISOString(), updated_at: note.updatedAt || new Date().toISOString(),
       valid_from: note.validFrom || null, valid_until: note.validUntil || null, supersedes_id: note.supersedesId || null
     });
 }
@@ -467,6 +529,19 @@ function deleteNote(id) {
 function getNote(id) {
   const row = getDb().prepare('SELECT * FROM notes WHERE id=?').get(id);
   return row ? rowToNote(row) : null;
+}
+function recordRetrievalHits({ noteIds = [], chunkIds = [] } = {}) {
+  const now = new Date().toISOString();
+  const notes = [...new Set(noteIds.map(String).filter(Boolean))];
+  const chunks = [...new Set(chunkIds.map(String).filter(Boolean))];
+  const tx = getDb().transaction(() => {
+    const noteUpdate = getDb().prepare('UPDATE notes SET hit_count=COALESCE(hit_count,0)+1,last_hit_at=? WHERE id=?');
+    const chunkUpdate = getDb().prepare('UPDATE chunks SET hit_count=COALESCE(hit_count,0)+1,last_hit_at=? WHERE id=?');
+    notes.forEach(id => noteUpdate.run(now, id));
+    chunks.forEach(id => chunkUpdate.run(now, id));
+  });
+  tx();
+  return { notes: notes.length, chunks: chunks.length, lastHitAt: now };
 }
 
 // [P3-T1][P2-T2] links（替代 note.autoLinks 内嵌）
@@ -504,15 +579,18 @@ function rowToChunk(r) {
     }
   }
   return {
-    chunkId: r.id, docId: r.note_id, heading: r.heading, text: r.text, hash: r.hash, seq: r.seq,
+    chunkId: r.id, docId: r.note_id, projectId: r.project_id, heading: r.heading, text: r.text, hash: r.hash, seq: r.seq,
     vec
   };
 }
-function listChunks() {
-  return getDb().prepare('SELECT id, note_id, heading, text, hash, seq, embedding FROM chunks').all().map(rowToChunk);
+function listChunks(projectId) {
+  const sql = projectId
+    ? 'SELECT id, note_id, project_id, heading, text, hash, seq, embedding FROM chunks WHERE project_id=?'
+    : 'SELECT id, note_id, project_id, heading, text, hash, seq, embedding FROM chunks';
+  return getDb().prepare(sql).all(...(projectId ? [projectId] : [])).map(rowToChunk);
 }
 function listChunksBatch(limit = 250, offset = 0) {
-  return getDb().prepare('SELECT id, note_id, heading, text, hash, seq, embedding FROM chunks ORDER BY rowid LIMIT ? OFFSET ?')
+  return getDb().prepare('SELECT id, note_id, project_id, heading, text, hash, seq, embedding FROM chunks ORDER BY rowid LIMIT ? OFFSET ?')
     .all(Math.max(1, limit), Math.max(0, offset)).map(rowToChunk);
 }
 function saveChunkEmbedding(chunkId, vec) {
@@ -525,6 +603,8 @@ function saveChunkEmbedding(chunkId, vec) {
 function replaceChunks(noteId, chunks) {
   const conn = getDb();
   const tx = conn.transaction(() => {
+    const note = conn.prepare('SELECT project_id FROM notes WHERE id=?').get(noteId);
+    if (!note || !note.project_id) throw new Error(`Cannot persist chunks without a valid note project_id: ${noteId}`);
     const existing = conn.prepare('SELECT id, heading, text, hash, seq FROM chunks WHERE note_id=? ORDER BY seq').all(noteId);
     const unchanged = existing.length === chunks.length && chunks.every((chunk, index) => {
       const old = existing[index];
@@ -536,10 +616,10 @@ function replaceChunks(noteId, chunks) {
     const preserved = new Map(conn.prepare('SELECT id, hash, embedding FROM chunks WHERE note_id=? AND embedding IS NOT NULL').all(noteId)
       .map(r => [r.id, r]));
     conn.prepare('DELETE FROM chunks WHERE note_id=?').run(noteId);
-    const ins = conn.prepare('INSERT INTO chunks (id,note_id,heading,text,hash,seq,embedding) VALUES (?,?,?,?,?,?,?)');
+    const ins = conn.prepare('INSERT INTO chunks (id,note_id,project_id,heading,text,hash,seq,embedding) VALUES (?,?,?,?,?,?,?,?)');
     chunks.forEach((c, i) => {
       const old = preserved.get(c.id);
-      ins.run(c.id, noteId, c.heading, c.text, c.hash, i, old && old.hash === c.hash ? old.embedding : null);
+      ins.run(c.id, noteId, note.project_id, c.heading, c.text, c.hash, i, old && old.hash === c.hash ? old.embedding : null);
     });
   });
   tx();
@@ -942,8 +1022,11 @@ function checkVectorConsistency(options = {}) {
   };
 }
 
-function searchVecKnn(queryVec, topK = 50) {
+function searchVecKnn(queryVec, topK = 50, projectId) {
   if (!sqliteVec) return [];
+  if (!projectId) {
+    throw new Error('searchVecKnn requires projectId for project-scoped vector retrieval');
+  }
   if (!queryVec || queryVec.length !== EMBEDDING_DIMENSION) {
     console.warn(`[AI Vault] rejected invalid sqlite-vec query: expected ${EMBEDDING_DIMENSION} dimensions, received ${queryVec?.length ?? 0}`);
     return [];
@@ -952,9 +1035,13 @@ function searchVecKnn(queryVec, topK = 50) {
     const float32 = new Float32Array(queryVec);
     const buf = Buffer.from(float32.buffer);
     const rows = getDb().prepare(
-      `SELECT chunk_id, distance FROM chunk_embeddings
-       ORDER BY vec_distance_L2(embedding, ?) LIMIT ?`
-    ).all(buf, topK);
+      `SELECT v.chunk_id, vec_distance_L2(v.embedding, ?) AS distance
+       FROM chunk_embeddings v
+       JOIN chunks c ON c.id = v.chunk_id
+       WHERE c.project_id = ?
+       ORDER BY distance
+       LIMIT ?`
+    ).all(buf, projectId, topK);
     return rows.map(r => ({ chunkId: r.chunk_id, distance: r.distance, similarity: 1 - r.distance }));
   } catch (e) { console.warn('[AI Vault] vec search failed:', e.message); return []; }
 }
@@ -1060,7 +1147,7 @@ function getCurrentNotes(projectId) {
 
 module.exports = {
   DB_FILE, SECRETS_FILE, getDb, migrateSchema, hasVecSupport,
-  loadData, saveData, saveNote, deleteNote, getNote,
+  loadData, saveData, saveNote, deleteNote, getNote, recordRetrievalHits,
   saveLink, clearLinks, deleteLinksForNotes, listLinks,
   listChunks, listChunksBatch, saveChunkEmbedding, saveChunkEmbeddingVec, listVectorSyncFailures, checkVectorConsistency, searchVecKnn, deleteChunkEmbeddings, replaceChunks,
   loadArchiveProposals, getArchiveProposal, getArchiveProposalByFingerprint, createArchiveProposal, saveArchiveProposal, saveArchiveProposals, deleteArchiveProposal, acceptArchiveProposal,
