@@ -823,7 +823,7 @@ async function runSessionSync(data, options = {}) {
     const title = sessionTitle(relativePath, content);
     const summary = await refineSessionSummary(data, source, title, content);
     const now = new Date().toISOString();
-    const note = { id: `session-${Date.now()}-${created.length}`, title: `会话 · ${source} · ${title}`, kind: '研究', category: '会话归档', projectId, tags: ['会话同步', '自动归档', `来源:${source}`], content: `# 会话：${title}\n\n> 来源：session-inbox/${relativePath}\n\n> 同步时间：${now}\n\n${summary ? `## AI 提炼\n${summary}\n\n` : ''}## 原始会话\n${content}`, createdAt: now, updatedAt: now };
+    const note = { id: `session-${Date.now()}-${created.length}`, title: `会话 · ${source} · ${title}`, kind: '研究', category: '会话归档', projectId, tags: ['会话同步', '自动归档', `来源:${source}`], content: `# 会话：${title}\n\n> 来源：session-inbox/${relativePath}\n\n> 同步时间：${now}\n\n${summary ? `## AI 提炼\n${summary}\n\n` : ''}## 原始会话\n${content}`, source: `session-sync:${source}`, kindTier: 'literature', createdAt: now, updatedAt: now };
     data.notes.unshift(note);
     if (!data.categories.includes(note.category)) data.categories.push(note.category);
     created.push({ id: note.id, title: note.title, source, projectId });
@@ -866,6 +866,21 @@ function readWorkspaceText(file) {
   try { return fs.readFileSync(file.fullPath, 'utf8').replace(/\0/g, '').slice(0, 30000); } catch { return ''; }
 }
 
+function workspaceProjectFingerprint(files) {
+  const hash = crypto.createHash('sha256');
+  files.slice().sort((left, right) => left.relativePath.localeCompare(right.relativePath)).forEach(file => {
+    hash.update(file.relativePath, 'utf8');
+    hash.update('\0');
+    try { hash.update(fs.readFileSync(file.fullPath)); } catch { hash.update('<unreadable>', 'utf8'); }
+    hash.update('\0');
+  });
+  return hash.digest('hex');
+}
+
+function workspaceProjectRoot(project) {
+  return project?.settings?.projectRoot || project?.sourceRoot || '';
+}
+
 function workspaceFilePriority(file) {
   const name = path.basename(file.relativePath).toLowerCase();
   if (/^readme/.test(name)) return 0;
@@ -893,7 +908,7 @@ function projectScan(folderName) {
   const extensionMap = files.reduce((map, file) => map.set(file.extension || 'text', (map.get(file.extension || 'text') || 0) + 1), new Map());
   const extensions = [...extensionMap.entries()].sort((left, right) => right[1] - left[1]).slice(0, 8).map(([extension, count]) => ({ extension, count }));
   const candidates = files.slice().sort((left, right) => workspaceFilePriority(left) - workspaceFilePriority(right) || left.relativePath.localeCompare(right.relativePath)).slice(0, ARCHIVE_MAX_NOTES);
-  return { folderName, rootPath, scannedAt: new Date().toISOString(), fileCount: files.length, extensions, readme: readme ? readme.relativePath : '', packageInfo, runtimeHint: requirementsFile ? requirementsFile.relativePath : '', candidates: candidates.map(({ relativePath, extension, bytes, modifiedAt }) => ({ relativePath, extension, bytes, modifiedAt })) };
+  return { folderName, rootPath, scannedAt: new Date().toISOString(), fingerprint: workspaceProjectFingerprint(files), fileCount: files.length, extensions, readme: readme ? readme.relativePath : '', packageInfo, runtimeHint: requirementsFile ? requirementsFile.relativePath : '', candidates: candidates.map(({ relativePath, extension, bytes, modifiedAt }) => ({ relativePath, extension, bytes, modifiedAt })) };
 }
 
 function listWorkspaceProjects() {
@@ -905,11 +920,12 @@ function listWorkspaceProjects() {
 function archiveWorkspaceProject(data, folderName) {
   const scan = projectScan(folderName);
   if (!scan) throw new Error('Project folder is unavailable');
-  const existing = data.projects.find(project => project.sourceRoot === scan.rootPath);
-  const projectId = existing?.id || `workspace-${contentHash(scan.rootPath)}`;
+  const expectedProjectId = `workspace-${contentHash(scan.rootPath)}`;
+  const existing = data.projects.find(project => workspaceProjectRoot(project) === scan.rootPath || project.id === expectedProjectId);
+  const projectId = existing?.id || expectedProjectId;
   const now = new Date().toISOString();
   const descriptionParts = [scan.packageInfo?.description, `本地项目：${scan.folderName}，已扫描 ${scan.fileCount} 个安全文本文件。`, scan.packageInfo?.scripts?.length ? `可用脚本：${scan.packageInfo.scripts.join(', ')}` : '', scan.runtimeHint ? `运行线索：${scan.runtimeHint}` : ''].filter(Boolean);
-  const project = { ...(existing || {}), id: projectId, name: scan.packageInfo?.name || scan.folderName, description: descriptionParts.join('\n'), color: existing?.color || '#69d8e2', settings: { ...(existing?.settings || {}), projectRoot: scan.rootPath }, sourceRoot: scan.rootPath, brainEnabled: true, continuousArchive: true, modelPreference: existing?.modelPreference || '默认', createdAt: existing?.createdAt || now, lastScannedAt: now, scan: { fileCount: scan.fileCount, extensions: scan.extensions, readme: scan.readme, packageInfo: scan.packageInfo, runtimeHint: scan.runtimeHint } };
+  const project = { ...(existing || {}), id: projectId, name: scan.packageInfo?.name || scan.folderName, description: descriptionParts.join('\n'), color: existing?.color || '#69d8e2', settings: { ...(existing?.settings || {}), projectRoot: scan.rootPath, workspaceArchiveFingerprint: scan.fingerprint, workspaceArchivedAt: now }, sourceRoot: scan.rootPath, brainEnabled: true, continuousArchive: true, modelPreference: existing?.modelPreference || '默认', createdAt: existing?.createdAt || now, lastScannedAt: now, scan: { fileCount: scan.fileCount, extensions: scan.extensions, readme: scan.readme, packageInfo: scan.packageInfo, runtimeHint: scan.runtimeHint } };
   if (existing) data.projects[data.projects.indexOf(existing)] = project; else data.projects.push(project);
   data.notes = data.notes.filter(note => !(note.projectId === projectId && normalizeTags(note.tags).includes('自动归档')));
   const summary = [
@@ -1455,7 +1471,9 @@ const server = http.createServer(async (req, res) => {
       if (changes === 0) return sendJson(res, 409, { success: false, error: 'Proposal is not pending' });
       const now = new Date().toISOString();
       const projectId = data.projects.some(p => p.id === (proposal.projectId || body.projectId)) ? (proposal.projectId || body.projectId) : (data.projects[0]?.id || 'personal-vault');
-      const note = { id: `note-${Date.now()}`, title: String(proposal.title || '未命名归档').slice(0, 160), kind: ['决策', 'SOP', '项目背景', '研究', '知识'].includes(proposal.kind) ? proposal.kind : '知识', category: String(proposal.category || '会话归档'), projectId, tags: Array.isArray(proposal.suggestedTags) ? proposal.suggestedTags.slice(0, 12) : ['自动归档'], content: String(proposal.summary || proposal.content || '').slice(0, 120000), createdAt: now, updatedAt: now };
+      const acceptKind = ['决策', 'SOP', '项目背景', '研究', '知识'].includes(proposal.kind) ? proposal.kind : '知识';
+      const acceptPinAllowed = ['决策', 'SOP', '项目背景'].includes(acceptKind);
+      const note = { id: `note-${Date.now()}`, title: String(proposal.title || '未命名归档').slice(0, 160), kind: acceptKind, category: String(proposal.category || '会话归档'), projectId, tags: Array.isArray(proposal.suggestedTags) ? proposal.suggestedTags.slice(0, 12) : ['自动归档'], content: String(proposal.summary || proposal.content || '').slice(0, 120000), source: proposal.source || 'archive-accept', kindTier: acceptPinAllowed ? 'permanent' : 'literature', createdAt: now, updatedAt: now };
       data.notes.unshift(note);
       if (!data.categories.includes(note.category)) data.categories.push(note.category);
       recordSaveMemoryEvent(note.id, note.title, projectId); // [P2-T5] 抵消归档触发条件
@@ -1603,8 +1621,12 @@ const server = http.createServer(async (req, res) => {
     } catch (error) { return sendJson(res, 400, { error: error.message }); }
   }
   if (pathname === '/api/workspace-projects' && method === 'GET') {
-    const archivedRoots = new Set(data.projects.map(project => project.sourceRoot).filter(Boolean));
-    return sendJson(res, 200, { root: PROJECTS_ROOT, projects: listWorkspaceProjects().map(scan => ({ ...scan, archived: archivedRoots.has(scan.rootPath) })) });
+    const archivedProjects = new Map(data.projects.map(project => [workspaceProjectRoot(project), project]).filter(([root]) => root));
+    return sendJson(res, 200, { root: PROJECTS_ROOT, projects: listWorkspaceProjects().map(scan => {
+      const project = archivedProjects.get(scan.rootPath);
+      const archived = Boolean(project && project.settings?.workspaceArchiveFingerprint === scan.fingerprint);
+      return { ...scan, archived, archiveState: archived ? 'archived' : project ? 'changed' : 'pending' };
+    }) });
   }
   if (pathname === '/api/workspace-projects/archive' && method === 'POST') {
     try {
@@ -1778,7 +1800,12 @@ const server = http.createServer(async (req, res) => {
       const body = await parseJsonBody(req);
       const now = new Date().toISOString();
       const projectId = resolveCompatProjectId(data, body.projectId, '/api/notes', req);
-      const note = { id: `note-${Date.now()}`, title: String(body.title || '未命名笔记'), kind: String(body.kind || '知识'), category: String(body.category || '未分类'), projectId, tags: normalizeTags(body.tags), pin: body.pin === true, content: String(body.content || ''), createdAt: now, updatedAt: now };
+      const rawKind = String(body.kind || '知识');
+      const validKind = ['决策', 'SOP', '项目背景', '研究', '知识'].includes(rawKind) ? rawKind : '知识';
+      // [P0] pin 权限收窄：仅 permanent-eligible kind 允许 pin=true
+      const requestedPin = body.pin === true;
+      const pinAllowed = ['决策', 'SOP', '项目背景'].includes(validKind);
+      const note = { id: `note-${Date.now()}`, title: String(body.title || '未命名笔记'), kind: validKind, category: String(body.category || '未分类'), projectId, tags: normalizeTags(body.tags), pin: requestedPin && pinAllowed, content: String(body.content || ''), source: body.source || 'api-notes', kindTier: body.kind_tier || (pinAllowed ? 'permanent' : 'literature'), createdAt: now, updatedAt: now };
       data.notes.unshift(note);
       if (!data.categories.includes(note.category)) data.categories.push(note.category);
       saveData(data);
@@ -1804,7 +1831,13 @@ const server = http.createServer(async (req, res) => {
       const current = data.notes[index];
       const projectId = body.projectId === undefined ? (current.projectId || 'personal-vault') : body.projectId;
       if (!data.projects.some(project => project.id === projectId)) return sendJson(res, 400, { error: 'Project not found' });
-      const note = { ...current, title: body.title === undefined ? current.title : String(body.title || '未命名笔记'), kind: body.kind === undefined ? (current.kind || '知识') : String(body.kind || '知识'), category: body.category === undefined ? current.category : String(body.category || '未分类'), projectId, tags: body.tags === undefined ? current.tags : normalizeTags(body.tags), pin: body.pin === undefined ? current.pin === true : body.pin === true, content: body.content === undefined ? current.content : String(body.content), updatedAt: new Date().toISOString() };
+      const rawKindUpdate = body.kind === undefined ? (current.kind || '知识') : String(body.kind || '知识');
+      const validKindUpdate = ['决策', 'SOP', '项目背景', '研究', '知识'].includes(rawKindUpdate) ? rawKindUpdate : '知识';
+      // [P0] pin 权限收窄：更新时也校验，非 permanent-eligible kind 不允许 pin=true
+      const pinAllowedUpdate = ['决策', 'SOP', '项目背景'].includes(validKindUpdate);
+      const effectivePin = body.pin === undefined ? (current.pin === true && pinAllowedUpdate) : (body.pin === true && pinAllowedUpdate);
+      const effectiveKindTier = body.kind_tier || (body.kind !== undefined ? (pinAllowedUpdate ? 'permanent' : 'literature') : (current.kindTier || 'literature'));
+      const note = { ...current, title: body.title === undefined ? current.title : String(body.title || '未命名笔记'), kind: validKindUpdate, category: body.category === undefined ? current.category : String(body.category || '未分类'), projectId, tags: body.tags === undefined ? current.tags : normalizeTags(body.tags), pin: effectivePin, content: body.content === undefined ? current.content : String(body.content), source: body.source === undefined ? (current.source || '') : String(body.source), kindTier: effectiveKindTier, updatedAt: new Date().toISOString() };
       data.notes[index] = note;
       if (!data.categories.includes(note.category)) data.categories.push(note.category);
       saveData(data);

@@ -8,6 +8,7 @@ coverage/
 vault.db
 vault.db-shm
 vault.db-wal
+vault.db.backup-*
 vault_data.json
 vault_data.json.migrated
 vault_index.json

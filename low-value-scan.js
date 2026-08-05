@@ -19,9 +19,9 @@ function scanLowValueCandidates(options = {}) {
   const reviewFile = options.reviewFile || path.join(__dirname, 'reports', 'personal-vault-review.csv');
   const retained = readRetainedIds(reviewFile);
   const rows = store.getDb().prepare(`
-    SELECT id, project_id, title, kind, content, created_at, COALESCE(hit_count,0) AS hit_count, pin
+    SELECT id, project_id, title, kind, content, created_at, COALESCE(hit_count,0) AS hit_count, pin, COALESCE(kind_tier,'literature') AS kind_tier
     FROM notes
-    WHERE datetime(created_at) < datetime(?) AND COALESCE(hit_count,0) <= ? AND COALESCE(pin,0)=0
+    WHERE datetime(created_at) < datetime(?) AND COALESCE(hit_count,0) <= ? AND COALESCE(pin,0)=0 AND COALESCE(kind_tier,'literature') != 'permanent'
     ORDER BY datetime(created_at) ASC
   `).all(cutoff, maxHitCount);
   const candidates = rows.filter(row => !(row.project_id === 'personal-vault' && retained.has(row.id))).map(row => ({

@@ -300,10 +300,12 @@ async function saveMemory(args) {
     body: {
       projectId: args.project_id,
       title: String(args.title || '未命名笔记').slice(0, 160),
-      kind: args.kind || '知识',
+      kind: ['决策', 'SOP', '项目背景', '研究', '知识'].includes(args.kind) ? args.kind : '知识',
       category: String(args.category || args.kind || '未分类'),
       tags: tags(args.tags).slice(0, 12),
-      content: String(args.content || '').slice(0, 120000)
+      content: String(args.content || '').slice(0, 120000),
+      source: args.source || 'save-memory-manual',
+      kind_tier: args.kind_tier || (['决策', 'SOP', '项目背景'].includes(args.kind) ? 'permanent' : 'literature')
     }
   });
   return (payload && payload.note) || null;
@@ -322,7 +324,7 @@ const tools = [
   tool('get_archive_queue', 'List notes that need structured metadata, tags, or explicit links. Use this proactively before ending meaningful work.', { type: 'object', properties: { project_id: { type: 'string' } } }),
   // [P2-T5] Hook 式归档触发：Agent 在任务收尾时主动调用，归档草稿进入收件箱待用户确认
   tool('propose_archive', 'Propose a draft archive note at session wrap-up. The draft enters the archive queue for user confirmation. Call this when a durable decision/SOP/finding emerged but is not yet saved.', { type: 'object', properties: { title: { type: 'string' }, kind: { type: 'string', enum: ['决策', 'SOP', '项目背景', '研究', '知识'] }, category: { type: 'string' }, summary: { type: 'string' }, suggestedTags: { type: 'array', items: { type: 'string' } }, project_id: { type: 'string' } }, required: ['title', 'summary'] }),
-  tool('save_memory', 'Save a durable decision, SOP, project context, research finding, or knowledge note to AI Vault after the user confirms it is worth retaining.', { type: 'object', properties: { project_id: { type: 'string' }, title: { type: 'string' }, kind: { type: 'string', enum: ['决策', 'SOP', '项目背景', '研究', '知识'] }, category: { type: 'string' }, tags: { type: 'array', items: { type: 'string' } }, content: { type: 'string' } }, required: ['title', 'kind', 'content'] }),
+  tool('save_memory', 'Save a durable decision, SOP, project context, research finding, or knowledge note to AI Vault after the user confirms it is worth retaining.', { type: 'object', properties: { project_id: { type: 'string' }, title: { type: 'string' }, kind: { type: 'string', enum: ['决策', 'SOP', '项目背景', '研究', '知识'] }, kind_tier: { type: 'string', enum: ['fleeting', 'literature', 'permanent'], description: '笔记层级。默认：决策/SOP/项目背景→permanent，研究/知识→literature' }, category: { type: 'string' }, tags: { type: 'array', items: { type: 'string' } }, content: { type: 'string' } }, required: ['title', 'kind', 'content'] }),
   // [P3-T1-fix] handoff 工具：会话交接文档的创建与读取（走 server.js HTTP API）
   tool('create_handoff', 'Create a session handoff document for a project so another agent/session can resume work. Content should summarize goal, current state, key decisions, and next steps.', { type: 'object', properties: { project_id: { type: 'string' }, content: { type: 'string' } }, required: ['content'] }),
   tool('get_handoff', 'Get the latest session handoff document for a project, with recent history.', { type: 'object', properties: { project_id: { type: 'string' } } })

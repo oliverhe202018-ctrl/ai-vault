@@ -117,6 +117,11 @@ function migrateSchema(conn) {
     if (!notesSchemaCols.includes('pin')) conn.exec('ALTER TABLE notes ADD COLUMN pin INTEGER DEFAULT 0');
     if (!notesSchemaCols.includes('hit_count')) conn.exec('ALTER TABLE notes ADD COLUMN hit_count INTEGER DEFAULT 0');
     if (!notesSchemaCols.includes('last_hit_at')) conn.exec('ALTER TABLE notes ADD COLUMN last_hit_at TEXT');
+    // [P0] kind_tier: fleeting/literature/permanent 三层分类，与 kind 正交
+    if (!notesSchemaCols.includes('kind_tier')) conn.exec("ALTER TABLE notes ADD COLUMN kind_tier TEXT DEFAULT 'literature'");
+    // [P0] merged_to: 归并动作的目标 note_id，用于追溯
+    if (!notesSchemaCols.includes('merged_to')) conn.exec('ALTER TABLE notes ADD COLUMN merged_to TEXT');
+    conn.exec("CREATE INDEX IF NOT EXISTS idx_notes_kind_tier ON notes(kind_tier)");
     conn.exec(`
     CREATE INDEX IF NOT EXISTS idx_notes_project ON notes(project_id);
     CREATE INDEX IF NOT EXISTS idx_notes_updated ON notes(updated_at DESC);
@@ -441,7 +446,9 @@ function rowToNote(row) {
     updatedAt: row.updated_at,
     validFrom: row.valid_from || null,
     validUntil: row.valid_until || null,
-    supersedesId: row.supersedes_id || null
+    supersedesId: row.supersedes_id || null,
+    kindTier: row.kind_tier || 'literature',
+    mergedTo: row.merged_to || null
   };
 }
 
@@ -464,9 +471,9 @@ function saveData(data) {
       });
     }
     if (data.notes) {
-      const upsertNote = conn.prepare(`INSERT INTO notes (id,project_id,title,kind,category,content,tags_json,source,bytes,hash,pin,hit_count,last_hit_at,created_at,updated_at,valid_from,valid_until,supersedes_id)
-        VALUES (@id,@project_id,@title,@kind,@category,@content,@tags_json,@source,@bytes,@hash,@pin,@hit_count,@last_hit_at,@created_at,@updated_at,@valid_from,@valid_until,@supersedes_id)
-        ON CONFLICT(id) DO UPDATE SET project_id=@project_id,title=@title,kind=@kind,category=@category,content=@content,tags_json=@tags_json,source=@source,bytes=@bytes,hash=@hash,pin=@pin,hit_count=@hit_count,last_hit_at=@last_hit_at,updated_at=@updated_at,valid_from=@valid_from,valid_until=@valid_until,supersedes_id=@supersedes_id`);
+      const upsertNote = conn.prepare(`INSERT INTO notes (id,project_id,title,kind,category,content,tags_json,source,bytes,hash,pin,hit_count,last_hit_at,created_at,updated_at,valid_from,valid_until,supersedes_id,kind_tier,merged_to)
+        VALUES (@id,@project_id,@title,@kind,@category,@content,@tags_json,@source,@bytes,@hash,@pin,@hit_count,@last_hit_at,@created_at,@updated_at,@valid_from,@valid_until,@supersedes_id,@kind_tier,@merged_to)
+        ON CONFLICT(id) DO UPDATE SET project_id=@project_id,title=@title,kind=@kind,category=@category,content=@content,tags_json=@tags_json,source=@source,bytes=@bytes,hash=@hash,pin=@pin,hit_count=@hit_count,last_hit_at=@last_hit_at,updated_at=@updated_at,valid_from=@valid_from,valid_until=@valid_until,supersedes_id=@supersedes_id,kind_tier=@kind_tier,merged_to=@merged_to`);
       const ids = new Set(data.notes.map(n => n.id));
       const placeholders = [...ids].map(() => '?').join(',');
       conn.prepare('DELETE FROM notes WHERE id NOT IN (' + placeholders + ')').run(...ids);
@@ -477,7 +484,8 @@ function saveData(data) {
           category: n.category || '未分类', content: n.content || '', tags_json: stringifyJson(n.tags || []),
           source: n.source || '', bytes: n.bytes || Buffer.byteLength(String(n.content || ''), 'utf8'),
           hash: n.hash || '', pin: n.pin === true ? 1 : 0, hit_count: Number(n.hitCount || 0), last_hit_at: n.lastHitAt || null, created_at: n.createdAt || new Date().toISOString(), updated_at: n.updatedAt || new Date().toISOString(),
-          valid_from: n.validFrom || null, valid_until: n.validUntil || null, supersedes_id: n.supersedesId || null
+          valid_from: n.validFrom || null, valid_until: n.validUntil || null, supersedes_id: n.supersedesId || null,
+          kind_tier: n.kindTier || 'literature', merged_to: n.mergedTo || null
         });
       });
     }
@@ -512,15 +520,16 @@ function saveData(data) {
 // [P3-T1][P2-T1] 单笔记增删（避免全量 saveData 的开销）
 function saveNote(note) {
   const conn = getDb();
-  conn.prepare(`INSERT INTO notes (id,project_id,title,kind,category,content,tags_json,source,bytes,hash,pin,hit_count,last_hit_at,created_at,updated_at,valid_from,valid_until,supersedes_id)
-    VALUES (@id,@project_id,@title,@kind,@category,@content,@tags_json,@source,@bytes,@hash,@pin,@hit_count,@last_hit_at,@created_at,@updated_at,@valid_from,@valid_until,@supersedes_id)
-    ON CONFLICT(id) DO UPDATE SET project_id=@project_id,title=@title,kind=@kind,category=@category,content=@content,tags_json=@tags_json,source=@source,bytes=@bytes,hash=@hash,pin=@pin,hit_count=@hit_count,last_hit_at=@last_hit_at,updated_at=@updated_at,valid_from=@valid_from,valid_until=@valid_until,supersedes_id=@supersedes_id`)
+  conn.prepare(`INSERT INTO notes (id,project_id,title,kind,category,content,tags_json,source,bytes,hash,pin,hit_count,last_hit_at,created_at,updated_at,valid_from,valid_until,supersedes_id,kind_tier,merged_to)
+    VALUES (@id,@project_id,@title,@kind,@category,@content,@tags_json,@source,@bytes,@hash,@pin,@hit_count,@last_hit_at,@created_at,@updated_at,@valid_from,@valid_until,@supersedes_id,@kind_tier,@merged_to)
+    ON CONFLICT(id) DO UPDATE SET project_id=@project_id,title=@title,kind=@kind,category=@category,content=@content,tags_json=@tags_json,source=@source,bytes=@bytes,hash=@hash,pin=@pin,hit_count=@hit_count,last_hit_at=@last_hit_at,updated_at=@updated_at,valid_from=@valid_from,valid_until=@valid_until,supersedes_id=@supersedes_id,kind_tier=@kind_tier,merged_to=@merged_to`)
     .run({
       id: note.id, project_id: note.projectId || 'personal-vault', title: note.title || '无标题', kind: note.kind || '知识',
       category: note.category || '未分类', content: note.content || '', tags_json: stringifyJson(note.tags || []),
       source: note.source || '', bytes: note.bytes || Buffer.byteLength(String(note.content || ''), 'utf8'),
       hash: note.hash || '', pin: note.pin === true ? 1 : 0, hit_count: Number(note.hitCount || 0), last_hit_at: note.lastHitAt || null, created_at: note.createdAt || new Date().toISOString(), updated_at: note.updatedAt || new Date().toISOString(),
-      valid_from: note.validFrom || null, valid_until: note.validUntil || null, supersedes_id: note.supersedesId || null
+      valid_from: note.validFrom || null, valid_until: note.validUntil || null, supersedes_id: note.supersedesId || null,
+      kind_tier: note.kindTier || 'literature', merged_to: note.mergedTo || null
     });
 }
 function deleteNote(id) {
