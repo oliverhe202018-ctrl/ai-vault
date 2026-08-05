@@ -1840,6 +1840,16 @@ const server = http.createServer(async (req, res) => {
       store.clearPendingAutoProposals(projectId);            // [P1-T4-fix] 清理本项目 pending 自动建议
       store.enqueueJob('entity-extract', { noteId: note.id }, { dedupeKey: note.id }); // [P2-T5-fix] 低风险队列闭环证明（幂等入队）
       store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'note_create', resource_id: note.id, ip: req.socket.remoteAddress }); // [P3-T2]
+      // [P2] permanent 笔记写入时检查相似度
+      if (note.kindTier === 'permanent') {
+        try {
+          const similar = await store.findSimilarPermanent(note.content, projectId, note.id);
+          if (similar) {
+            note.warning = `发现高度相似的现有 permanent 笔记"${similar.existingTitle}"（相似度: ${similar.similarity}），建议使用 /api/notes/merge 更新现有笔记而不是新建`;
+            note.existing_note_id = similar.existingNoteId;
+          }
+        } catch (e) { console.warn('[AI Vault] P2 similarity check failed:', e.message); }
+      }
       return sendJson(res, 201, { success: true, note });
     } catch { return sendJson(res, 400, { error: 'Invalid JSON' }); }
   }

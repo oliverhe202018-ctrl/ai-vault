@@ -535,6 +535,46 @@ function saveNote(note) {
 function deleteNote(id) {
   getDb().prepare('DELETE FROM notes WHERE id=?').run(id);
 }
+// [P2] 向量相似度检索：写入 permanent 笔记时检查同一 project 下的高度相似现有笔记
+async function findSimilarPermanent(content, projectId, excludeNoteId, options = {}) {
+  const threshold = Number(options.threshold) || 0.85;
+  let embedder;
+  try { embedder = require('./embedder'); } catch { return null; }
+  const useMock = options.queryEmbedding && options.existingEmbeddings;
+  if (!useMock) {
+    const status = embedder.getStatus();
+    if (status.status !== 'ready') return null;
+  }
+  let queryVec = options.queryEmbedding;
+  if (!queryVec) {
+    const embedded = await embedder.embed([content]);
+    if (!embedded || !embedded[0]) return null;
+    queryVec = embedded[0];
+  }
+  const conn = getDb();
+  const permanentNotes = conn.prepare(`
+    SELECT id, title, content FROM notes
+    WHERE project_id = ? AND COALESCE(kind_tier, 'literature') = 'permanent'
+      AND COALESCE(merged_to, '') = '' AND id != ?
+  `).all(projectId, excludeNoteId);
+  if (!permanentNotes.length) return null;
+  let existingVecs = options.existingEmbeddings;
+  if (!existingVecs) {
+    const existingContents = permanentNotes.map(n => String(n.content || '').slice(0, 8000));
+    existingVecs = await embedder.embed(existingContents);
+  }
+  let bestMatch = null;
+  let bestSim = 0;
+  for (let i = 0; i < permanentNotes.length; i++) {
+    if (!existingVecs || !existingVecs[i]) continue;
+    const sim = embedder.cosineSimilarity(queryVec, existingVecs[i]);
+    if (sim > bestSim) { bestSim = sim; bestMatch = permanentNotes[i]; }
+  }
+  if (bestMatch && bestSim >= threshold) {
+    return { existingNoteId: bestMatch.id, existingTitle: bestMatch.title, similarity: Number(bestSim.toFixed(4)) };
+  }
+  return null;
+}
 function getNote(id) {
   const row = getDb().prepare('SELECT * FROM notes WHERE id=?').get(id);
   return row ? rowToNote(row) : null;
@@ -1210,7 +1250,7 @@ function getCurrentNotes(projectId) {
 
 module.exports = {
   DB_FILE, SECRETS_FILE, getDb, migrateSchema, hasVecSupport,
-  loadData, saveData, saveNote, deleteNote, getNote, mergeNote, recordRetrievalHits,
+  loadData, saveData, saveNote, deleteNote, getNote, mergeNote, findSimilarPermanent, recordRetrievalHits,
   saveLink, clearLinks, deleteLinksForNotes, listLinks,
   listChunks, listChunksBatch, saveChunkEmbedding, saveChunkEmbeddingVec, listVectorSyncFailures, checkVectorConsistency, searchVecKnn, deleteChunkEmbeddings, replaceChunks,
   loadArchiveProposals, getArchiveProposal, getArchiveProposalByFingerprint, createArchiveProposal, saveArchiveProposal, saveArchiveProposals, deleteArchiveProposal, acceptArchiveProposal,

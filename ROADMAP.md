@@ -2,6 +2,32 @@
 
 对标「理想 AI Vault」7 大核心机制的三阶段实施计划。**v3 版：三个阶段已全部交付（commit 85b21b0），剩余工作为部署联调与改进项。**
 
+## 后续可选任务：容器型项目 onboarding 豁免
+
+- 评估结论：personal-vault 是 AI Vault 的全局通用知识容器，不应纳入常规项目 onboarding 两件套。
+- 可选实现方案：在 onboarding 检测中增加 `ONBOARDING_EXEMPT_PROJECTS = new Set(["personal-vault"])`，或为项目增加 `projectType: "container"` / `onboardingExempt: true` 标记。
+- 豁免项目应返回 `skipped=true` / `reason="container-project-exempt"`，不生成规则文件缺失或核心背景缺失 proposal，避免待复核列表噪音。
+- 本轮仅记录评估，不实现代码。
+
+## Vault Curation Standard（入库标准与归档方法论）
+
+参考 Mem0 蒸馏优先、Zep 历史优先+时间图谱、Zettelkasten 三层笔记分类、RAG chunking 内容类型分层策略，为 AI Vault 设计并落地的笔记入库与归档体系。完整设计文档见 `docs/vault-curation-standard.md`。
+
+### 实施进度（2026-08-06）
+
+| 阶段 | 内容 | Commit | 状态 |
+|------|------|--------|------|
+| P0 | kind_tier 三层分类迁移（fleeting/literature/permanent）+ kind 枚举校验 + pin 权限收窄 + merged_to 字段 + city-lord 重复笔记处理 | `f53c684` | ✅ 已完成 |
+| P1 | 归并动作（mergeNote 函数 + /api/notes/merge 端点）+ 新鲜度扫描（freshness-scan.js + /api/maintenance/freshness-scan 端点） | `fa586d0` | ✅ 已完成 |
+| P2 | permanent 笔记入库前置校验：向量相似度检索（findSimilarPermanent, cosine ≥ 0.85）+ warning 字段 + existing_note_id | 待提交 | ✅ 已完成 |
+| P3 | chunking 优化：内容类型分层分块策略 + 全量 re-embed | — | ⏸ 待启动 |
+
+### P3 前置条件与时机建议
+
+- **改造成本**：chunking 重构需要全量 re-embed 所有 notes（当前 1086 条），耗时取决于 embedder 模型加载状态和批量处理能力，预计需要专门维护窗口。
+- **建议时机**：在笔记总量增长明显放缓、或有专门维护窗口时再做；当前 512 维 bge-small-zh 模型在 1086 条笔记上线性检索性能仍可接受，无紧急优化需求。
+- **风险**：re-embed 期间向量索引需要重建，需确保 `vector_sync_failures` 表覆盖失败重试；建议在低峰时段执行并提前备份 vault.db。
+
 ## 2026-08-04 — 集成收口：任务闭环、Live Map 折叠与数据完整性
 
 ### Added
