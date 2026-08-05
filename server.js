@@ -1792,7 +1792,7 @@ const server = http.createServer(async (req, res) => {
           const filename = String(file.filename || '').trim();
           const extension = path.extname(filename).toLowerCase();
           if (!['.txt', '.md'].includes(extension)) return sendJson(res, 400, { error: 'Only .txt and .md files are supported' });
-          input = { projectId: fields.project_id || fields.projectId, title: fields.title || filename.replace(/\.[^.]+$/, ''), kind: fields.kind, content: file.content.toString('utf8') };
+          input = { projectId: fields.project_id || fields.projectId, title: fields.title || filename.replace(/\.[^.]+$/, ''), kind: fields.kind, tags: fields.tags, content: file.content.toString('utf8') };
         } else input = fields;
       } else input = await parseJsonBody(req);
       const projectId = requireRegisteredProjectId(data, input.project_id || input.projectId);
