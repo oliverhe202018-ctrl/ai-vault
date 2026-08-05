@@ -19,13 +19,15 @@
 |------|------|--------|------|
 | P0 | kind_tier 三层分类迁移（fleeting/literature/permanent）+ kind 枚举校验 + pin 权限收窄 + merged_to 字段 + city-lord 重复笔记处理 | `f53c684` | ✅ 已完成 |
 | P1 | 归并动作（mergeNote 函数 + /api/notes/merge 端点）+ 新鲜度扫描（freshness-scan.js + /api/maintenance/freshness-scan 端点） | `fa586d0` | ✅ 已完成 |
-| P2 | permanent 笔记入库前置校验：向量相似度检索（findSimilarPermanent, cosine ≥ 0.85）+ warning 字段 + existing_note_id | 待提交 | ✅ 已完成 |
-| P3 | chunking 优化：内容类型分层分块策略 + 全量 re-embed | — | ⏸ 待启动 |
+| P2 | permanent 笔记入库前置校验：向量相似度检索（findSimilarPermanent, cosine ≥ 0.85）+ warning 字段 + existing_note_id | `ec7d1f8` | ✅ 已完成 |
+| P3-lite | chunk overlap 增量改进：15% 重叠（cap 200 字符）+ 首块 hash 跳过逻辑（存量笔记 embedding 保留，新笔记自然应用新规则） | `da23c59` | ✅ 已完成 |
+| P3-full | 完整 chunking 重构：内容类型分层切分 + 全量 re-embed | — | ⏸ 待评估 |
 
-### P3 前置条件与时机建议
+### P3-full 前置条件与时机建议
 
-- **改造成本**：chunking 重构需要全量 re-embed 所有 notes（当前 1086 条），耗时取决于 embedder 模型加载状态和批量处理能力，预计需要专门维护窗口。
-- **建议时机**：在笔记总量增长明显放缓、或有专门维护窗口时再做；当前 512 维 bge-small-zh 模型在 1086 条笔记上线性检索性能仍可接受，无紧急优化需求。
+- **P3-lite 已完成**：采用增量式 overlap 改进（15% 重叠、不改变 chunk 大小、旧笔记 embedding 保留、新笔记自然应用新规则），避免了全量 re-embed 的高成本操作。
+- **P3-full 改造成本**：若未来需要更彻底的 chunking 重构（按内容类型分层切分等），需全量 re-embed 所有 notes，耗时取决于 embedder 模型加载状态和批量处理能力，预计需要专门维护窗口。
+- **建议时机**：如果笔记规模显著增长或检索质量出现明显下降，可再评估是否需要启动 P3-full；当前 P3-lite 的 overlap 改进已覆盖主要的检索连续性问题。
 - **风险**：re-embed 期间向量索引需要重建，需确保 `vector_sync_failures` 表覆盖失败重试；建议在低峰时段执行并提前备份 vault.db。
 
 ## 2026-08-04 — 集成收口：任务闭环、Live Map 折叠与数据完整性
