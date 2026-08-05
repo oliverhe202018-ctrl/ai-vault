@@ -130,6 +130,7 @@
 - [x] 🐛 /api/audit 响应的 total 字段为空：store.js 新增 countAudit()，server.js 响应加 total 字段（2026-08-03）
 - [x] 🧹 url.parse() DEP0169 警告：server.js 改用 new URL(req.url, 'http://localhost')（2026-08-03）
 - [x] 🧹 删除遗留的一次性脚本 migrate_to_d_project.bat；migrate_to_sqlite.js 保留但从 package.json scripts 移除快捷命令（2026-08-03）
+- [ ] 🧪 test-kind-tier-migration.js 对活库笔记总数（1086/1020/17）做硬编码断言，数据变动后漂移误报"回归失败"；应改为相对关系断言（三个分层数量之和=总数、permanent 数量在合理区间等）（2026-08-06 记录）
 
 ### 维护与评估（2026-08-03）
 
