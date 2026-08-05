@@ -242,14 +242,27 @@ async function rebuildVectorsAndAutoLinks(data) {
   const index = ensureVaultIndex(data);
   const indexMs = Date.now() - perfStart;
   // [P3-T1] 持久化 chunks 到 SQLite（供 seedFromRows 启动时加载）
+  // [P3-lite] 跳过内容未变更的笔记，避免 overlap 改动触发全量 re-embed
   const replaceStart = Date.now();
+  const existingChunkHashes = store.getFirstChunkHashes();
+  let skippedChunkUpdates = 0;
   index.documents.forEach(doc => {
+    if (doc.chunks.length > 0) {
+      const firstChunk = doc.chunks[0];
+      const newHash = contentHash(`${doc.hash}:${firstChunk.heading}:${firstChunk.text.slice(0, 200)}`);
+      if (existingChunkHashes.get(doc.id) === newHash) { skippedChunkUpdates++; return; }
+    }
     store.replaceChunks(doc.id, doc.chunks.map(c => ({ id: c.id, heading: c.heading, text: c.text, hash: contentHash(`${doc.hash}:${c.heading}:${c.text.slice(0, 200)}`) })));
   });
   const replaceChunksMs = Date.now() - replaceStart;
-  // 1. 增量构建向量
+  // [P3-lite] 向量索引也跳过未变更笔记的 chunk（保持与 replaceChunks 一致）
   const chunksToIndex = [];
   index.documents.forEach(doc => {
+    if (doc.chunks.length > 0) {
+      const firstChunk = doc.chunks[0];
+      const newHash = contentHash(`${doc.hash}:${firstChunk.heading}:${firstChunk.text.slice(0, 200)}`);
+      if (existingChunkHashes.get(doc.id) === newHash) return; // skip unchanged
+    }
     doc.chunks.forEach(chunk => {
       chunksToIndex.push({ chunkId: chunk.id, docId: doc.id, hash: contentHash(`${doc.hash}:${chunk.heading}:${chunk.text.slice(0, 200)}`), text: `${chunk.heading}\n${chunk.text}` });
     });
@@ -294,7 +307,7 @@ async function rebuildVectorsAndAutoLinks(data) {
     }
   }
   const autoLinksMs = Date.now() - autoLinksStart;
-  console.log(`[perf] vector-rebuild index=${indexMs}ms replaceChunks=${replaceChunksMs}ms incremental=${incrementalMs}ms writeback=${writebackMs}ms autoLinks=${autoLinksMs}ms total=${Date.now() - perfStart}ms chunks=${chunksToIndex.length} added=${vectorResult.added} reused=${vectorResult.reused} changed=${Boolean(vectorResult.changed)}`);
+  console.log(`[perf] vector-rebuild index=${indexMs}ms replaceChunks=${replaceChunksMs}ms incremental=${incrementalMs}ms writeback=${writebackMs}ms autoLinks=${autoLinksMs}ms total=${Date.now() - perfStart}ms chunks=${chunksToIndex.length} added=${vectorResult.added} reused=${vectorResult.reused} changed=${Boolean(vectorResult.changed)} skipped=${skippedChunkUpdates}`);
   return vectorResult;
 }
 
@@ -391,13 +404,26 @@ function contentHash(value) {
   return crypto.createHash('sha1').update(String(value || ''), 'utf8').digest('hex').slice(0, 12);
 }
 
+// [P3-lite] chunk overlap: 15% of previous block text, capped at 200 chars
+const CHUNK_OVERLAP_RATIO = 0.15;
+const CHUNK_MAX_OVERLAP = 200;
+
 function chunkNote(note) {
   let heading = '正文';
   const chunks = [];
-  String(note.content || '').split(/\n\s*\n/).map(block => block.trim()).filter(Boolean).forEach((block, index) => {
+  const blocks = String(note.content || '').split(/\n\s*\n/).map(block => block.trim()).filter(Boolean);
+  blocks.forEach((block, index) => {
     const title = block.match(/^#{1,4}\s+(.+)$/m)?.[1];
     if (title) heading = title.trim();
-    const text = block.slice(0, 1800);
+    let text = block.slice(0, 1800);
+    // [P3-lite] Add overlap from previous block for context continuity (skip first chunk)
+    if (index > 0) {
+      const prevBlock = blocks[index - 1];
+      const overlapLen = Math.min(Math.floor(prevBlock.length * CHUNK_OVERLAP_RATIO), CHUNK_MAX_OVERLAP);
+      if (overlapLen > 0) {
+        text = prevBlock.slice(-overlapLen) + '\n' + text;
+      }
+    }
     chunks.push({ id: `${note.id}:${index}`, heading, text, bytes: byteSize(text), tokens: tokenize(`${heading} ${text}`) });
   });
   return chunks;

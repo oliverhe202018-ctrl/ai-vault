@@ -1248,11 +1248,19 @@ function getCurrentNotes(projectId) {
   return getDb().prepare(sql).all(projectId || null).map(rowToNote);
 }
 
+// [P3-lite] 批量获取每篇笔记第一个 chunk 的 hash，用于检测内容是否变更
+function getFirstChunkHashes() {
+  const rows = getDb().prepare('SELECT note_id, hash FROM chunks WHERE seq=0').all();
+  const map = new Map();
+  rows.forEach(r => map.set(r.note_id, r.hash));
+  return map;
+}
+
 module.exports = {
   DB_FILE, SECRETS_FILE, getDb, migrateSchema, hasVecSupport,
   loadData, saveData, saveNote, deleteNote, getNote, mergeNote, findSimilarPermanent, recordRetrievalHits,
   saveLink, clearLinks, deleteLinksForNotes, listLinks,
-  listChunks, listChunksBatch, saveChunkEmbedding, saveChunkEmbeddingVec, listVectorSyncFailures, checkVectorConsistency, searchVecKnn, deleteChunkEmbeddings, replaceChunks,
+  listChunks, listChunksBatch, saveChunkEmbedding, saveChunkEmbeddingVec, listVectorSyncFailures, checkVectorConsistency, searchVecKnn, deleteChunkEmbeddings, replaceChunks, getFirstChunkHashes,
   loadArchiveProposals, getArchiveProposal, getArchiveProposalByFingerprint, createArchiveProposal, saveArchiveProposal, saveArchiveProposals, deleteArchiveProposal, acceptArchiveProposal,
   createArchiveProposalIfAbsent, clearPendingAutoProposals,
   enqueueJob, claimJob, completeJob, failJob, recoverStaleJobs, listJobs, deleteEntityLinksForNote,
