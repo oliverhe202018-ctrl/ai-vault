@@ -13,6 +13,7 @@ const vectorStore = require('./vector-store');
 const reranker = require('./reranker');
 const onboarding = require('./onboarding');
 const lowValueScan = require('./low-value-scan');
+const freshnessScan = require('./freshness-scan');
 
 const PORT = process.env.PORT || 3000;
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -1265,7 +1266,7 @@ const server = http.createServer(async (req, res) => {
     rateLimitMap.set(rlKey, hits);
     // [P3-T2] scope 拦截：write/admin 才能写，admin 才能删/管理 token
     const isWrite = method === 'POST' || method === 'PUT' || method === 'DELETE';
-    const isAdminOnly = pathname.startsWith('/api/tokens') || pathname.startsWith('/api/audit') || pathname.startsWith('/api/health/vectors') || pathname === '/api/sync/git' || pathname === '/api/maintenance/low-value-scan' || pathname.startsWith('/api/archive/proposals') && method === 'DELETE';
+    const isAdminOnly = pathname.startsWith('/api/tokens') || pathname.startsWith('/api/audit') || pathname.startsWith('/api/health/vectors') || pathname === '/api/sync/git' || pathname === '/api/maintenance/low-value-scan' || pathname === '/api/maintenance/freshness-scan' || pathname.startsWith('/api/archive/proposals') && method === 'DELETE';
     if (isWrite && !['write', 'admin'].includes(authInfo.scope)) {
       store.writeAudit({ tokenId: authInfo.id, tokenName: authInfo.name, action: 'forbidden_write', ip: req.socket.remoteAddress, detail: pathname });
       return sendJson(res, 403, { error: 'Forbidden: write scope required' });
@@ -1680,6 +1681,19 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, result);
     } catch (error) { return sendJson(res, 400, { error: error.message || 'Low-value scan failed' }); }
   }
+  // [P1-B] 新鲜度扫描端点
+  if (pathname === '/api/maintenance/freshness-scan' && method === 'POST') {
+    try {
+      const body = await parseJsonBody(req);
+      const result = freshnessScan.runFreshnessScan({
+        permanentDays: body.permanentDays,
+        coreDays: body.coreDays,
+        now: body.now
+      });
+      store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'freshness_scan', ip: req.socket.remoteAddress, detail: `candidates=${result.candidateCount}` });
+      return sendJson(res, 200, result);
+    } catch (error) { return sendJson(res, 400, { error: error.message || 'Freshness scan failed' }); }
+  }
   if (pathname === '/api/onboarding/check' && method === 'POST') {
     try {
       const body = await parseJsonBody(req);
@@ -1794,6 +1808,19 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/entities' && method === 'GET') {
     const entities = store.listEntities(query.project);
     return sendJson(res, 200, { entities, count: entities.length });
+  }
+  // [P1-A] 归并动作：将 source 笔记内容摘要追加到 target permanent 笔记
+  if (pathname === '/api/notes/merge' && method === 'POST') {
+    try {
+      const body = await parseJsonBody(req);
+      const sourceId = String(body.sourceId || '').trim();
+      const targetId = String(body.targetId || '').trim();
+      if (!sourceId || !targetId) return sendJson(res, 400, { error: 'sourceId and targetId are required' });
+      if (sourceId === targetId) return sendJson(res, 400, { error: 'Cannot merge a note into itself' });
+      const result = store.mergeNote(sourceId, targetId);
+      store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'note_merge', resource_id: sourceId, details: JSON.stringify({ targetId, merged: result.merged }), ip: req.socket.remoteAddress });
+      return sendJson(res, 200, { success: true, ...result });
+    } catch (error) { return sendJson(res, 400, { error: error.message || 'Merge failed' }); }
   }
   if (pathname === '/api/notes' && method === 'POST') {
     try {

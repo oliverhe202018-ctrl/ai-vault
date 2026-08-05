@@ -539,6 +539,60 @@ function getNote(id) {
   const row = getDb().prepare('SELECT * FROM notes WHERE id=?').get(id);
   return row ? rowToNote(row) : null;
 }
+// [P1-A] 归并动作：将 source 笔记内容摘要追加到 target permanent 笔记，标记 merged_to，不删除原始内容
+function mergeNote(sourceId, targetId) {
+  const conn = getDb();
+  const tx = conn.transaction(() => {
+    const sourceRow = conn.prepare('SELECT * FROM notes WHERE id=?').get(sourceId);
+    const targetRow = conn.prepare('SELECT * FROM notes WHERE id=?').get(targetId);
+    if (!sourceRow) throw new Error(`Source note not found: ${sourceId}`);
+    if (!targetRow) throw new Error(`Target note not found: ${targetId}`);
+    const targetTier = targetRow.kind_tier || 'literature';
+    if (targetTier !== 'permanent') throw new Error(`Target note must be permanent tier, got: ${targetTier}`);
+    // 幂等检查：如果已经合并到同一目标，不重复追加
+    if (sourceRow.merged_to === targetId) {
+      return { merged: false, reason: 'already-merged', source: rowToNote(sourceRow), target: rowToNote(targetRow) };
+    }
+    // 幂等检查：如果已合并到其他目标，拒绝
+    if (sourceRow.merged_to && sourceRow.merged_to !== targetId) {
+      throw new Error(`Source note already merged to: ${sourceRow.merged_to}`);
+    }
+    const now = new Date().toISOString();
+    const dateStr = now.slice(0, 10);
+    const kindToSection = { '知识': '补充知识', '研究': '补充研究', '项目背景': '补充背景', '决策': '补充决策', 'SOP': '补充流程' };
+    const sectionName = kindToSection[sourceRow.kind] || '归并记录';
+    const sourceSummary = String(sourceRow.content || '').replace(/\s+/g, ' ').trim().slice(0, 280);
+    const appendBlock = `\n\n## ${sectionName}\n\n### [归并来源: ${sourceRow.title}]（${dateStr}）\n> 摘要：${sourceSummary}\n> 原始笔记ID: \`${sourceId}\`\n> 归并时间: ${now}\n`;
+    let targetContent = String(targetRow.content || '');
+    // 检查目标笔记是否已有该章节
+    const sectionRegex = new RegExp(`^## ${sectionName}\\s*$`, 'm');
+    if (sectionRegex.test(targetContent)) {
+      // 章节已存在，在章节末尾追加
+      const lines = targetContent.split('\n');
+      let sectionStart = -1;
+      let nextSectionStart = lines.length;
+      for (let i = 0; i < lines.length; i++) {
+        if (lines[i].trim() === `## ${sectionName}`) { sectionStart = i; continue; }
+        if (sectionStart >= 0 && /^## /.test(lines[i].trim())) { nextSectionStart = i; break; }
+      }
+      lines.splice(nextSectionStart, 0, ...appendBlock.trimStart().split('\n'));
+      targetContent = lines.join('\n');
+    } else {
+      targetContent += appendBlock;
+    }
+    // 更新目标笔记内容
+    const targetBytes = Buffer.byteLength(targetContent, 'utf8');
+    conn.prepare('UPDATE notes SET content=?, bytes=?, updated_at=? WHERE id=?').run(targetContent, targetBytes, now, targetId);
+    // 降级源笔记：设置 merged_to 和 source 标记
+    const mergedSource = `merged:${dateStr}`;
+    conn.prepare('UPDATE notes SET merged_to=?, source=? WHERE id=?').run(targetId, mergedSource, sourceId);
+    conn.prepare('INSERT INTO audit_log (timestamp,token_id,token_name,action,resource_id,ip,detail) VALUES (?,?,?,?,?,?,?)')
+      .run(now, null, 'system', 'note_merge', sourceId, '127.0.0.1', JSON.stringify({ targetId, mergedSource }));
+    return { merged: true, source: rowToNote({ ...sourceRow, merged_to: targetId, source: mergedSource }), target: rowToNote({ ...targetRow, content: targetContent, updated_at: now }) };
+  });
+  return tx();
+}
+
 function recordRetrievalHits({ noteIds = [], chunkIds = [] } = {}) {
   const now = new Date().toISOString();
   const notes = [...new Set(noteIds.map(String).filter(Boolean))];
@@ -1156,7 +1210,7 @@ function getCurrentNotes(projectId) {
 
 module.exports = {
   DB_FILE, SECRETS_FILE, getDb, migrateSchema, hasVecSupport,
-  loadData, saveData, saveNote, deleteNote, getNote, recordRetrievalHits,
+  loadData, saveData, saveNote, deleteNote, getNote, mergeNote, recordRetrievalHits,
   saveLink, clearLinks, deleteLinksForNotes, listLinks,
   listChunks, listChunksBatch, saveChunkEmbedding, saveChunkEmbeddingVec, listVectorSyncFailures, checkVectorConsistency, searchVecKnn, deleteChunkEmbeddings, replaceChunks,
   loadArchiveProposals, getArchiveProposal, getArchiveProposalByFingerprint, createArchiveProposal, saveArchiveProposal, saveArchiveProposals, deleteArchiveProposal, acceptArchiveProposal,
