@@ -32,6 +32,8 @@ scripts.forEach((source, index) => {
 const finalRenderer = html.slice(html.indexOf('const mapFinalStyle'), html.indexOf('</script><script>', html.indexOf('const mapFinalStyle')));
 check('final renderer has no scene-level animateTransform', !finalRenderer.includes('<animateTransform'));
 check('render entry is unified', html.includes('renderMap=window.__liveMapRender;finalRenderMap=window.__liveMapRender'));
+check('base navigation binds before project extension scripts', html.indexOf("document.querySelectorAll('.nav button').forEach") < html.indexOf('function applyProjectState('));
+check('base script does not access late project state helper', !scripts[1].includes('initialApplyProjectState=applyProjectState'));
 check('collapse API is present', html.includes('window.__liveMapCollapse='));
 check('collapsed mode uses aggregate nodes', html.includes('final-community-node') && html.includes('final-aggregate-edge'));
 check('suggested edges default to hidden', html.includes("let showSuggestedEdges=localStorage.getItem('livemap-show-suggested')==='1'"));

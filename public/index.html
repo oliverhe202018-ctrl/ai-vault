@@ -17,8 +17,6 @@ function toast(message){$('toast').textContent=message;$('toast').style.display=
 function isApiAuthFailure(value){return value&&typeof value==='object'&&(value.error==='Unauthorized'||value.error==='Forbidden'||value.status===401||value.status===403)}
 async function apiJson(endpoint,options){const response=await fetch(endpoint,options);let payload=null;try{payload=await response.json()}catch{}if(!response.ok||payload&&payload.error){const message=response.status===401||response.status===403?'API Token 缺失或错误，请在「设置 → API Token」中配置':payload&&payload.error||`请求失败（${response.status}）`;const error=new Error(message);error.status=response.status;throw error}return payload}
 load=async function(){try{const projectsPayload=await apiJson('/api/projects');if(!projectsPayload||!Array.isArray(projectsPayload.projects))throw new Error('项目列表响应无效');state.project=projectsPayload.projects[0];if(!state.project)throw new Error('No registered project');state.data=normalizeGraphMeta(await apiJson('/api/notes?project='+encodeURIComponent(state.project.id)));state.notes=state.data.notes;const [sources,inbox]=await Promise.all([apiJson('/api/sources?project='+encodeURIComponent(state.project.id)),apiJson('/api/inbox?project='+encodeURIComponent(state.project.id))]);state.sources=sources.sources;state.inbox=inbox.suggestions;$('projectName').value=state.project.name;$('projectDescription').value=state.project.description||'';$('settingsDescription').value=state.project.description||'';$('brainEnabled').checked=state.project.brainEnabled!==false;$('continuousArchive').checked=!!state.project.continuousArchive;$('modelPreference').value=state.project.modelPreference||'默认';render()}catch(error){const message=isApiAuthFailure(error)||error.status===401||error.status===403?'API Token 缺失或错误，请在「设置 → API Token」中配置':error.message||'服务未连接';$('projectPicker').innerHTML='<option>服务未连接</option>';toast(message)}};
-const initialApplyProjectState=applyProjectState;
-applyProjectState=function(data,projectId){if(!data||data.error||!Array.isArray(data.projects)){const message=data&&data.error||'项目数据响应无效';toast(message);throw new Error(message)}return initialApplyProjectState(data,projectId)};
 window.addEventListener('unhandledrejection',event=>{const error=event.reason||{};if(error.status===401||error.status===403){event.preventDefault();toast('API Token 缺失或错误，请在「设置 → API Token」中配置')}});
 !function(){const previousFetch=window.fetch.bind(window);window.fetch=function(input,init){const endpoint=typeof input==='string'?input:(input&&input.url)||'';return previousFetch(input,init).then(response=>{if(endpoint.startsWith('/api/')&&!response.ok){const error=new Error(response.status===401||response.status===403?'API Token 缺失或错误，请在「设置 → API Token」中配置':`请求失败（${response.status}）`);error.status=response.status;throw error}return response})}}();
 async function load(){const projectsPayload=await fetch('/api/projects').then(r=>r.json());state.project=projectsPayload.projects[0];if(!state.project)throw new Error('No registered project');const r=await fetch('/api/notes?project='+encodeURIComponent(state.project.id));state.data=normalizeGraphMeta(await r.json());state.notes=state.data.notes;const [sources,inbox]=await Promise.all([fetch('/api/sources?project='+encodeURIComponent(state.project.id)).then(r=>r.json()),fetch('/api/inbox?project='+encodeURIComponent(state.project.id)).then(r=>r.json())]);state.sources=sources.sources;state.inbox=inbox.suggestions;$('projectName').value=state.project.name;$('projectDescription').value=state.project.description||'';$('settingsDescription').value=state.project.description||'';$('brainEnabled').checked=state.project.brainEnabled!==false;$('continuousArchive').checked=!!state.project.continuousArchive;$('modelPreference').value=state.project.modelPreference||'默认';render()}
@@ -330,5 +328,22 @@ loadP3Status();
   const badge=document.getElementById('lowValueReviewBadge');
   async function refreshLowValueBadge(){try{const response=await vaultJson('/api/archive/proposals?project='+encodeURIComponent(state.project?.id||''));const count=(response.proposals||[]).filter(item=>item.source==='auto-low-value-scan'&&item.status==='pending').length;badge.style.display=count?'':'none';badge.querySelector('span').textContent=count?`(${count})`:'';badge.onclick=()=>document.getElementById('openArchiveInbox')?.click()}catch{badge.style.display='none'}}
   setTimeout(refreshLowValueBadge,1200);
+})();
+</script>
+<script>
+// [P1-T6] 查询 Vault 反馈：慢查询期间锁定按钮并显示进度，避免用户误以为没有响应。
+(function(){
+  const askButton=$('askRun'), askQueryHandler=askButton&&askButton.onclick;
+  if(!askButton||typeof askQueryHandler!=='function')return;
+  askButton.onclick=async function(){
+    if(!$('question').value.trim()||askButton.disabled)return;
+    const idleLabel=askButton.textContent;
+    askButton.disabled=true;
+    askButton.textContent='查询中…';
+    $('answer').innerHTML='<span class="muted">正在检索 Vault，请稍候…</span>';
+    try { await askQueryHandler(); }
+    catch(error) { $('answer').innerHTML=`<span class="muted">查询失败：${esc(error.message||'未知错误')}</span>`; }
+    finally { askButton.disabled=false; askButton.textContent=idleLabel; }
+  };
 })();
 </script></body></html>

@@ -31,6 +31,9 @@ vm.runInContext(`${html.slice(start, end)};this.apiJson=apiJson`, context);
   if (!/catch\(error\).*API Token/s.test(html.slice(end, html.indexOf('\nfunction render()', end)))) {
     throw new Error('load() does not catch and render authentication failures');
   }
+  if (!html.includes("askButton.textContent='查询中…'")) {
+    throw new Error('Vault query does not expose loading feedback');
+  }
   console.log('PASS frontend 401 responses are handled without unsafe payload access');
 })().catch(error => {
   console.error(error);
