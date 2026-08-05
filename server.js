@@ -353,6 +353,12 @@ async function callConfiguredModel(data, connectionId, messages, options = {}) {
   } finally { clearTimeout(timer); }
 }
 
+// [suggest-tags] 模型 JSON 输出清洗：去 ```json 围栏 + parse（analyze-import / suggest-tags 共用）
+function parseModelJson(content) {
+  const cleaned = String(content || '').replace(/^```json\s*|```$/g, '').trim();
+  try { return JSON.parse(cleaned); } catch { throw new Error('模型返回的不是有效 JSON，请调整该反代的 JSON 输出兼容性'); }
+}
+
 async function fetchConfiguredModelList(data, connectionId) {
   const settings = modelSettings(data);
   const id = connectionId || settings.activeConnectionId;
@@ -1576,11 +1582,25 @@ const server = http.createServer(async (req, res) => {
       const source = documents.map(document => `FILE: ${document.path}\n${document.content}`).join('\n\n---\n\n').slice(0, 50000);
       const prompt = `请为 AI Vault 归档资料生成严格 JSON，不得编造未出现的事实。格式：{"projectSummary":"","documents":[{"path":"","summary":"","kind":"项目背景|研究|知识","tags":[""]}],"suggestedLinks":[{"from":"","to":"","reason":""}]}. 只总结下列文件：\n\n${source}`;
       const result = await callConfiguredModel(data, body.connectionId, [{ role: 'system', content: '你是谨慎的本地知识归档助手。只根据提供的文件作答；无法判断时留空。' }, { role: 'user', content: prompt }], { json: true, maxTokens: 1800 });
-      const cleaned = result.content.replace(/^```json\s*|```$/g, '').trim();
-      let analysis;
-      try { analysis = JSON.parse(cleaned); } catch { throw new Error('模型返回的不是有效 JSON，请调整该反代的 JSON 输出兼容性'); }
+      const analysis = parseModelJson(result.content);
       return sendJson(res, 200, { success: true, connection: result.connection, analysis });
     } catch (error) { return sendJson(res, 400, { error: error.message || '资料分析失败' }); }
+  }
+  // [suggest-tags] 轻量标签建议：只接收 { connectionId, title, content }，仅返回 { tags }，复用 parseModelJson 清洗
+  if (pathname === '/api/model/suggest-tags' && method === 'POST') {
+    try {
+      const body = await parseJsonBody(req);
+      const title = String(body.title || '').trim().slice(0, 200);
+      const content = String(body.content || '').trim().slice(0, 4000);
+      if (!title && !content) return sendJson(res, 400, { error: '标题和内容不能同时为空' });
+      const prompt = `请为以下知识库内容生成 3-8 个标签。要求：简体中文；贴合内容主题；避免"笔记"这类过于宽泛的词；仅返回 JSON 数组（例如 ["标签1","标签2"]），不要输出任何其他内容。\n\n标题：${title || '（无）'}\n\n内容：\n${content || '（无）'}`;
+      const result = await callConfiguredModel(data, body.connectionId, [{ role: 'system', content: '你是谨慎的本地知识归档助手。只根据提供的内容生成标签，仅返回 JSON 数组。' }, { role: 'user', content: prompt }], { json: true, maxTokens: 300 });
+      const parsed = parseModelJson(result.content);
+      const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.tags) ? parsed.tags : [];
+      const tags = [...new Set(list.map(String).map(tag => tag.trim()).filter(Boolean))].slice(0, 8);
+      if (!tags.length) throw new Error('模型未返回可用标签');
+      return sendJson(res, 200, { success: true, tags });
+    } catch (error) { return sendJson(res, 400, { error: error.message || '标签生成失败' }); }
   }
   if (pathname === '/api/export' && method === 'GET') return sendJson(res, 200, { version: 2, exportedAt: new Date().toISOString(), ...data });
   if (pathname === '/api/sources' && method === 'GET') return sendJson(res, 200, { sources: buildSources(data.notes, query.project) });

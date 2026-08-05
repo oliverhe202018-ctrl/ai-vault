@@ -349,4 +349,18 @@ loadP3Status();
     finally { askButton.disabled=false; askButton.textContent=idleLabel; }
   };
 })();
+</script>
+<script>
+// [suggest-tags] 编辑/新建记忆弹窗：AI 生成标签（编辑器作用域独立实现，不复用导入弹窗闭包内的 checkModelConnection 逻辑）
+(()=>{
+const tagsInput=$('tags'),titleInput=$('noteTitle'),contentInput=$('content');if(!tagsInput||!titleInput||!contentInput)return;
+const tagsLabel=tagsInput.closest('label');if(!tagsLabel)return;
+tagsLabel.insertAdjacentHTML('afterend','<div class="field" style="display:flex;gap:8px;align-items:center"><button type="button" class="btn" id="suggestTagsBtn" disabled>AI 生成标签</button><span id="suggestTagsHint" class="muted"></span></div>');
+const btn=$('suggestTagsBtn'),hint=$('suggestTagsHint');let modelReady=false,checkFailed=false;
+function refreshSuggestTags(){const empty=!titleInput.value.trim()&&!contentInput.value.trim();btn.disabled=!modelReady||empty;hint.textContent=checkFailed?'模型配置检查失败':!modelReady?'请先在模型设置中配置AI连接':empty?'请先填写标题或内容':''}
+async function checkEditorModelConnection(){modelReady=false;checkFailed=false;btn.disabled=true;hint.textContent='检查中…';try{const r=await fetch('/api/model-config');const config=await r.json();modelReady=Boolean(config.activeConnectionId)}catch{checkFailed=true}refreshSuggestTags()}
+btn.onclick=async()=>{const title=titleInput.value.trim(),content=contentInput.value.trim();if(!title&&!content){toast('请先填写标题或内容');return}const orig=btn.textContent;btn.disabled=true;btn.textContent='生成中…';try{const r=await fetch('/api/model/suggest-tags',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({title,content})});const d=await r.json();if(!r.ok)throw new Error(d.error||`生成失败（${r.status}）`);const existing=tagsInput.value.trim();const merged=[...new Set([...(existing?existing.split(',').map(t=>t.trim()).filter(Boolean):[]),...(Array.isArray(d.tags)?d.tags:[])])].slice(0,12);tagsInput.value=merged.join(', ');toast('AI 标签已生成，可手动调整后保存')}catch(e){toast('AI 生成标签失败：'+(e.message||'未知错误'))}finally{btn.textContent=orig;refreshSuggestTags()}};
+titleInput.addEventListener('input',refreshSuggestTags);contentInput.addEventListener('input',refreshSuggestTags);
+const origOpenEditor=window.openEditor;window.openEditor=function(note){origOpenEditor(note);checkEditorModelConnection()};
+})();
 </script></body></html>
