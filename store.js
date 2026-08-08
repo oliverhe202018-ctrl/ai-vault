@@ -79,7 +79,27 @@ function getDb() {
 //   jobs: 异步消化队列
 //   handoffs: 会话交接文档
 function migrateSchema(conn = getDb()) {
-  conn.exec(`
+  // [P3-T2] 重试包装：SQLite 在并发启动时可能锁表，busy_timeout=5000ms 已设
+  // 但 ALTER TABLE 等写操作仍可能触发 SQLITE_BUSY，加 3 次指数退避重试
+  const maxAttempts = 3;
+  const baseDelayMs = 1000;
+  function execWithRetry(sql, label) {
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        conn.exec(sql);
+        return;
+      } catch (e) {
+        if (attempt === maxAttempts) throw e;
+        if (e.code !== 'SQLITE_BUSY') throw e;
+        const delay = baseDelayMs * attempt;
+        console.warn(`[AI Vault] migrateSchema: ${label} blocked (attempt ${attempt}/${maxAttempts}), retrying in ${delay}ms`);
+        // busy-wait sleep via sync I/O (no external dep)
+        const end = Date.now() + delay;
+        while (Date.now() < end) { /* spin */ }
+      }
+    }
+  }
+  execWithRetry(`
     CREATE TABLE IF NOT EXISTS projects (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
@@ -114,14 +134,14 @@ function migrateSchema(conn = getDb()) {
     );
     `);
     const notesSchemaCols = conn.prepare('PRAGMA table_info(notes)').all().map(c => c.name);
-    if (!notesSchemaCols.includes('pin')) conn.exec('ALTER TABLE notes ADD COLUMN pin INTEGER DEFAULT 0');
-    if (!notesSchemaCols.includes('hit_count')) conn.exec('ALTER TABLE notes ADD COLUMN hit_count INTEGER DEFAULT 0');
-    if (!notesSchemaCols.includes('last_hit_at')) conn.exec('ALTER TABLE notes ADD COLUMN last_hit_at TEXT');
+    if (!notesSchemaCols.includes('pin')) execWithRetry('ALTER TABLE notes ADD COLUMN pin INTEGER DEFAULT 0', 'notes.pin');
+    if (!notesSchemaCols.includes('hit_count')) execWithRetry('ALTER TABLE notes ADD COLUMN hit_count INTEGER DEFAULT 0', 'notes.hit_count');
+    if (!notesSchemaCols.includes('last_hit_at')) execWithRetry('ALTER TABLE notes ADD COLUMN last_hit_at TEXT', 'notes.last_hit_at');
     // [P0] kind_tier: fleeting/literature/permanent 三层分类，与 kind 正交
-    if (!notesSchemaCols.includes('kind_tier')) conn.exec("ALTER TABLE notes ADD COLUMN kind_tier TEXT DEFAULT 'literature'");
+    if (!notesSchemaCols.includes('kind_tier')) execWithRetry("ALTER TABLE notes ADD COLUMN kind_tier TEXT DEFAULT 'literature'", 'notes.kind_tier');
     // [P0] merged_to: 归并动作的目标 note_id，用于追溯
-    if (!notesSchemaCols.includes('merged_to')) conn.exec('ALTER TABLE notes ADD COLUMN merged_to TEXT');
-    conn.exec("CREATE INDEX IF NOT EXISTS idx_notes_kind_tier ON notes(kind_tier)");
+    if (!notesSchemaCols.includes('merged_to')) execWithRetry('ALTER TABLE notes ADD COLUMN merged_to TEXT', 'notes.merged_to');
+    execWithRetry("CREATE INDEX IF NOT EXISTS idx_notes_kind_tier ON notes(kind_tier)", 'idx_notes_kind_tier');
     conn.exec(`
     CREATE INDEX IF NOT EXISTS idx_notes_project ON notes(project_id);
     CREATE INDEX IF NOT EXISTS idx_notes_updated ON notes(updated_at DESC);
@@ -314,37 +334,37 @@ function migrateSchema(conn = getDb()) {
     CREATE INDEX IF NOT EXISTS idx_usage_events_success ON usage_events(success);
   `);
   const syncSettingsCols = conn.prepare('PRAGMA table_info(sync_settings)').all().map(c => c.name);
-  if (!syncSettingsCols.includes('telemetry_enabled')) conn.exec('ALTER TABLE sync_settings ADD COLUMN telemetry_enabled INTEGER DEFAULT 1');
+  if (!syncSettingsCols.includes('telemetry_enabled')) execWithRetry('ALTER TABLE sync_settings ADD COLUMN telemetry_enabled INTEGER DEFAULT 1', 'sync_settings.telemetry_enabled');
   // [P1-T4-fix] 纯增量迁移：archive_queue 增加 fingerprint 列 + 部分唯一索引（NULL 不参与约束，兼容旧行）
   const archiveQueueCols = conn.prepare('PRAGMA table_info(archive_queue)').all().map(c => c.name);
-  if (!archiveQueueCols.includes('fingerprint')) conn.exec('ALTER TABLE archive_queue ADD COLUMN fingerprint TEXT');
-  conn.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_archive_queue_fingerprint ON archive_queue(fingerprint) WHERE fingerprint IS NOT NULL');
+  if (!archiveQueueCols.includes('fingerprint')) execWithRetry('ALTER TABLE archive_queue ADD COLUMN fingerprint TEXT', 'archive_queue.fingerprint');
+  execWithRetry('CREATE UNIQUE INDEX IF NOT EXISTS idx_archive_queue_fingerprint ON archive_queue(fingerprint) WHERE fingerprint IS NOT NULL', 'idx_archive_queue_fingerprint');
   // [P2-T5-fix] 纯增量迁移：jobs 队列闭环字段（attempts/max_attempts/run_after/locked_at/last_error）
   const jobCols = conn.prepare('PRAGMA table_info(jobs)').all().map(c => c.name);
-  if (!jobCols.includes('attempts')) conn.exec('ALTER TABLE jobs ADD COLUMN attempts INTEGER DEFAULT 0');
-  if (!jobCols.includes('max_attempts')) conn.exec('ALTER TABLE jobs ADD COLUMN max_attempts INTEGER DEFAULT 3');
-  if (!jobCols.includes('run_after')) conn.exec('ALTER TABLE jobs ADD COLUMN run_after TEXT');
-  if (!jobCols.includes('locked_at')) conn.exec('ALTER TABLE jobs ADD COLUMN locked_at TEXT');
-  if (!jobCols.includes('last_error')) conn.exec('ALTER TABLE jobs ADD COLUMN last_error TEXT');
-  conn.exec('CREATE INDEX IF NOT EXISTS idx_jobs_poll ON jobs(status, run_after)');
+  if (!jobCols.includes('attempts')) execWithRetry('ALTER TABLE jobs ADD COLUMN attempts INTEGER DEFAULT 0', 'jobs.attempts');
+  if (!jobCols.includes('max_attempts')) execWithRetry('ALTER TABLE jobs ADD COLUMN max_attempts INTEGER DEFAULT 3', 'jobs.max_attempts');
+  if (!jobCols.includes('run_after')) execWithRetry('ALTER TABLE jobs ADD COLUMN run_after TEXT', 'jobs.run_after');
+  if (!jobCols.includes('locked_at')) execWithRetry('ALTER TABLE jobs ADD COLUMN locked_at TEXT', 'jobs.locked_at');
+  if (!jobCols.includes('last_error')) execWithRetry('ALTER TABLE jobs ADD COLUMN last_error TEXT', 'jobs.last_error');
+  execWithRetry('CREATE INDEX IF NOT EXISTS idx_jobs_poll ON jobs(status, run_after)', 'idx_jobs_poll');
   // [M1-fix] 纯增量迁移：notes 表时间感知字段（valid_from/valid_until/supersedes_id）
   const noteCols = conn.prepare('PRAGMA table_info(notes)').all().map(c => c.name);
-  if (!noteCols.includes('valid_from')) conn.exec('ALTER TABLE notes ADD COLUMN valid_from TEXT');
-  if (!noteCols.includes('valid_until')) conn.exec('ALTER TABLE notes ADD COLUMN valid_until TEXT');
-  if (!noteCols.includes('supersedes_id')) conn.exec('ALTER TABLE notes ADD COLUMN supersedes_id TEXT');
-  conn.exec('CREATE INDEX IF NOT EXISTS idx_notes_valid ON notes(valid_from, valid_until)');
+  if (!noteCols.includes('valid_from')) execWithRetry('ALTER TABLE notes ADD COLUMN valid_from TEXT', 'notes.valid_from');
+  if (!noteCols.includes('valid_until')) execWithRetry('ALTER TABLE notes ADD COLUMN valid_until TEXT', 'notes.valid_until');
+  if (!noteCols.includes('supersedes_id')) execWithRetry('ALTER TABLE notes ADD COLUMN supersedes_id TEXT', 'notes.supersedes_id');
+  execWithRetry('CREATE INDEX IF NOT EXISTS idx_notes_valid ON notes(valid_from, valid_until)', 'idx_notes_valid');
   // [M1-fix] 纯增量迁移：links 表 rel_type 列 + 索引（CREATE INDEX 须放 ALTER 后，避免对已有 DB 引用不存在的列）
   const linkCols = conn.prepare('PRAGMA table_info(links)').all().map(c => c.name);
-  if (!linkCols.includes('rel_type')) conn.exec('ALTER TABLE links ADD COLUMN rel_type TEXT DEFAULT \'similar\'');
-  conn.exec('CREATE INDEX IF NOT EXISTS idx_links_source ON links(source_id)');
-  conn.exec('CREATE INDEX IF NOT EXISTS idx_links_target ON links(target_id)');
-  conn.exec('CREATE INDEX IF NOT EXISTS idx_links_rel ON links(rel_type)');
+  if (!linkCols.includes('rel_type')) execWithRetry("ALTER TABLE links ADD COLUMN rel_type TEXT DEFAULT 'similar'", 'links.rel_type');
+  execWithRetry('CREATE INDEX IF NOT EXISTS idx_links_source ON links(source_id)', 'idx_links_source');
+  execWithRetry('CREATE INDEX IF NOT EXISTS idx_links_target ON links(target_id)', 'idx_links_target');
+  execWithRetry('CREATE INDEX IF NOT EXISTS idx_links_rel ON links(rel_type)', 'idx_links_rel');
   const chunkSchemaCols = conn.prepare('PRAGMA table_info(chunks)').all().map(c => c.name);
-  if (!chunkSchemaCols.includes('hit_count')) conn.exec('ALTER TABLE chunks ADD COLUMN hit_count INTEGER DEFAULT 0');
-  if (!chunkSchemaCols.includes('last_hit_at')) conn.exec('ALTER TABLE chunks ADD COLUMN last_hit_at TEXT');
+  if (!chunkSchemaCols.includes('hit_count')) execWithRetry('ALTER TABLE chunks ADD COLUMN hit_count INTEGER DEFAULT 0', 'chunks.hit_count');
+  if (!chunkSchemaCols.includes('last_hit_at')) execWithRetry('ALTER TABLE chunks ADD COLUMN last_hit_at TEXT', 'chunks.last_hit_at');
   // [project-isolation Phase A] chunks 增量扩展：加冗余 project_id、事务回填、强校验、索引与一致性触发器。
   const chunkCols = conn.prepare('PRAGMA table_info(chunks)').all().map(c => c.name);
-  if (!chunkCols.includes('project_id')) conn.exec('ALTER TABLE chunks ADD COLUMN project_id TEXT');
+  if (!chunkCols.includes('project_id')) execWithRetry('ALTER TABLE chunks ADD COLUMN project_id TEXT', 'chunks.project_id');
   const backfillChunksProject = conn.transaction(() => {
     conn.prepare(`
       UPDATE chunks
@@ -365,7 +385,7 @@ function migrateSchema(conn = getDb()) {
     }
   });
   backfillChunksProject.immediate();
-  conn.exec('CREATE INDEX IF NOT EXISTS idx_chunks_project ON chunks(project_id)');
+  execWithRetry('CREATE INDEX IF NOT EXISTS idx_chunks_project ON chunks(project_id)', 'idx_chunks_project');
   conn.exec(`
     CREATE TRIGGER IF NOT EXISTS trg_chunks_project_insert
     BEFORE INSERT ON chunks
