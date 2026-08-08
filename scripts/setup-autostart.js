@@ -47,7 +47,7 @@ Function IsServerHealthy()
     objXML.Send
     If objXML.Status = 200 Then
         response = objXML.ResponseText
-        If InStr(response, "healthy") > 0 Then
+        If InStr(response, "ok") > 0 Then
             IsServerHealthy = True
         Else
             IsServerHealthy = False
