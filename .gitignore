@@ -48,3 +48,6 @@ tests/test-evidence/
 
 # Local MCP credentials
 .mcp.json
+
+# Runtime artifacts
+server.pid
