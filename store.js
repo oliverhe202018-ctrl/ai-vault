@@ -384,9 +384,10 @@ function migrateSchema(conn = getDb()) {
       throw new Error(`[AI Vault] chunks.project_id migration verification failed: ${invalid} invalid rows`);
     }
   });
-  backfillChunksProject.immediate();
+  // [FIX] 使用 execWithRetry 包裹 backfillChunksProject，防止 SQLITE_BUSY 导致启动崩溃
+  execWithRetry(() => backfillChunksProject.immediate(), 'backfillChunksProject');
   execWithRetry('CREATE INDEX IF NOT EXISTS idx_chunks_project ON chunks(project_id)', 'idx_chunks_project');
-  conn.exec(`
+  execWithRetry(`
     CREATE TRIGGER IF NOT EXISTS trg_chunks_project_insert
     BEFORE INSERT ON chunks
     FOR EACH ROW
@@ -412,7 +413,7 @@ function migrateSchema(conn = getDb()) {
     BEGIN
       UPDATE chunks SET project_id = NEW.project_id WHERE note_id = NEW.id;
     END;
-  `);
+  `, 'trg_chunks_project');
   // [P1-T1] 创建 vec0 虚拟表（若 sqlite-vec 可用）
   if (sqliteVec) {
     try {
