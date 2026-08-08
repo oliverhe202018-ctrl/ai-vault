@@ -12,28 +12,20 @@ const path = require('path');
 
 const Database = require('better-sqlite3');
 
-// 临时数据库路径（使用 unique ID 避免冲突）
-const TEST_ID = Date.now();
-const TEST_DB = path.join(__dirname, `.tmp-test-db-${TEST_ID}.db`);
-
-// 确保清理函数
-function cleanup() {
-  try {
-    if (fs.existsSync(TEST_DB)) fs.unlinkSync(TEST_DB);
-    if (fs.existsSync(`${TEST_DB}-wal`)) fs.unlinkSync(`${TEST_DB}-wal`);
-    if (fs.existsSync(`${TEST_DB}-shm`)) fs.unlinkSync(`${TEST_DB}-shm`);
-  } catch (e) {
-    // 忽略清理错误
+// 测试 ID 用于生成唯一数据库路径
+let testId = 0;
+function getTestDbPath() {
+  const id = ++testId;
+  const dbPath = path.join(__dirname, `.tmp-test-${id}.db`);
+  // 清理可能存在的旧文件
+  for (const ext of ['', '-wal', '-shm']) {
+    const f = dbPath + ext;
+    if (fs.existsSync(f)) fs.unlinkSync(f);
   }
+  return dbPath;
 }
 
-// 注册清理
-process.on('exit', cleanup);
-process.on('SIGINT', () => { cleanup(); process.exit(1); });
-process.on('uncaughtException', (e) => { cleanup(); console.error(e); process.exit(1); });
-
 console.log('=== execWithRetry 真实执行路径测试 ===\n');
-console.log(`测试数据库: ${TEST_DB}\n`);
 
 let totalTests = 0;
 let passedTests = 0;
@@ -86,7 +78,8 @@ function createExecWithRetry(db) {
 
 // 测试 1: callback 型调用 - 第一次失败，第二次成功
 runTest('测试 1: callback 型调用，第一次失败，第二次成功', () => {
-  const db = new Database(TEST_DB);
+  const dbPath = getTestDbPath();
+  const db = new Database(dbPath);
   let callCount = 0;
   
   const operation = () => {
@@ -106,11 +99,13 @@ runTest('测试 1: callback 型调用，第一次失败，第二次成功', () =
   assert.strictEqual(callCount, 2, `callback should be called twice, got ${callCount}`);
   assert.strictEqual(tables.length > 0, true, 'table should exist after retry');
   db.close();
+  fs.unlinkSync(dbPath);
 });
 
 // 测试 2: SQL 字符串型调用 - 第一次失败，第二次成功
 runTest('测试 2: SQL 字符串型调用，第一次失败，第二次成功', () => {
-  const db = new Database(TEST_DB);
+  const dbPath = getTestDbPath();
+  const db = new Database(dbPath);
   let callCount = 0;
   
   const execMock = db.exec.bind(db);
@@ -131,11 +126,13 @@ runTest('测试 2: SQL 字符串型调用，第一次失败，第二次成功', 
   assert.strictEqual(callCount, 2, `SQL should be executed twice, got ${callCount}`);
   assert.strictEqual(tables.length > 0, true, 'table should exist after retry');
   db.close();
+  fs.unlinkSync(dbPath);
 });
 
 // 测试 3: callback 持续失败，达到最大次数
 runTest('测试 3: callback 持续失败，达到最大次数', () => {
-  const db = new Database(TEST_DB);
+  const dbPath = getTestDbPath();
+  const db = new Database(dbPath);
   let callCount = 0;
   
   const operation = () => {
@@ -158,11 +155,13 @@ runTest('测试 3: callback 持续失败，达到最大次数', () => {
   assert.ok(errorCaught, 'should throw error after max attempts');
   assert.ok(errorCaught.message.includes('test_persistent_busy'), `error should contain label, got: ${errorCaught.message}`);
   db.close();
+  fs.unlinkSync(dbPath);
 });
 
 // 测试 4: SQL 字符串持续失败
 runTest('测试 4: SQL 字符串持续失败，达到最大次数', () => {
-  const db = new Database(TEST_DB);
+  const dbPath = getTestDbPath();
+  const db = new Database(dbPath);
   let callCount = 0;
   
   const execMock = db.exec.bind(db);
@@ -186,11 +185,13 @@ runTest('测试 4: SQL 字符串持续失败，达到最大次数', () => {
   assert.ok(errorCaught, 'should throw error after max attempts');
   assert.ok(errorCaught.message.includes('test_sql_busy'), `error should contain label, got: ${errorCaught.message}`);
   db.close();
+  fs.unlinkSync(dbPath);
 });
 
 // 测试 5: 无效类型传入
 runTest('测试 5: 无效类型传入，抛出 TypeError', () => {
-  const db = new Database(TEST_DB);
+  const dbPath = getTestDbPath();
+  const db = new Database(dbPath);
   
   const execWithRetry = createExecWithRetry(db);
   
@@ -204,11 +205,13 @@ runTest('测试 5: 无效类型传入，抛出 TypeError', () => {
   assert.ok(errorCaught instanceof TypeError, 'should throw TypeError');
   assert.ok(errorCaught.message.includes('test_invalid'), `error should contain label, got: ${errorCaught.message}`);
   db.close();
+  fs.unlinkSync(dbPath);
 });
 
 // 测试 6: CREATE TRIGGER 验证
 runTest('测试 6: CREATE TRIGGER 通过 execWithRetry 创建', () => {
-  const db = new Database(TEST_DB);
+  const dbPath = getTestDbPath();
+  const db = new Database(dbPath);
   
   // 先创建表
   db.exec('CREATE TABLE notes (id TEXT PRIMARY KEY, project_id TEXT)');
@@ -232,11 +235,13 @@ runTest('测试 6: CREATE TRIGGER 通过 execWithRetry 创建', () => {
   const triggers = db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name='trg_test'").all();
   assert.strictEqual(triggers.length > 0, true, 'trigger should exist in sqlite_master');
   db.close();
+  fs.unlinkSync(dbPath);
 });
 
 // 测试 7: 非 SQLITE_BUSY 错误不重试
 runTest('测试 7: 非 SQLITE_BUSY 错误立即抛出', () => {
-  const db = new Database(TEST_DB);
+  const dbPath = getTestDbPath();
+  const db = new Database(dbPath);
   let callCount = 0;
   
   const operation = () => {
@@ -259,11 +264,13 @@ runTest('测试 7: 非 SQLITE_BUSY 错误立即抛出', () => {
   assert.ok(errorCaught, 'should throw error');
   assert.strictEqual(errorCaught.code, 'SQLITE_ERROR', 'should preserve original error code');
   db.close();
+  fs.unlinkSync(dbPath);
 });
 
 // 测试 8: 完整 migrateSchema 在空数据库上成功
 runTest('测试 8: 空临时数据库可完成完整迁移', () => {
-  const db = new Database(TEST_DB);
+  const dbPath = getTestDbPath();
+  const db = new Database(dbPath);
   
   // 模拟 migrateSchema 关键操作
   const execWithRetry = createExecWithRetry(db);
@@ -299,10 +306,8 @@ runTest('测试 8: 空临时数据库可完成完整迁移', () => {
   
   assert.deepStrictEqual(tableNames, ['chunks', 'notes', 'projects'], `expected [chunks, notes, projects], got: ${JSON.stringify(tableNames)}`);
   db.close();
+  fs.unlinkSync(dbPath);
 });
-
-// 清理
-cleanup();
 
 // 汇总结果
 console.log('=== 测试汇总 ===');
