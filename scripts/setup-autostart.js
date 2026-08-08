@@ -2,7 +2,7 @@
 /**
  * AI Vault 开机自启动配置脚本
  * 使用 Windows 启动文件夹（无需管理员权限）
- * 生成带幂等检查、PID 追踪、启动日志的 VBS 脚本
+ * 生成带健康检查、PID 追踪、启动日志的 VBS 脚本
  */
 
 const fs = require('fs');
@@ -27,7 +27,7 @@ console.log('=== AI Vault Auto-Start Setup ===\n');
 const standardNodePath = 'C:\\Program Files\\nodejs\\node.exe';
 const effectiveNodePath = fs.existsSync(standardNodePath) ? standardNodePath : nodePath;
 
-// 创建 VBS 启动脚本（带幂等检查、PID 追踪、日志）
+// 创建 VBS 启动脚本（带健康检查、PID 追踪、日志）
 const vbsPath = path.join(startupFolder, 'AI-Vault-Server.vbs');
 const vbsContent = `Set WshShell = CreateObject("WScript.Shell")
 Set fso = CreateObject("Scripting.FileSystemObject")
@@ -37,8 +37,28 @@ nodePath = "${effectiveNodePath.replace(/\\/g, '\\\\')}"
 serverPath = "${scriptPath.replace(/\\/g, '\\\\')}"
 logFile = "${logFile.replace(/\\/g, '\\\\')}"
 pidFile = "${pidFile.replace(/\\/g, '\\\\')}"
+workingDir = "${workingDir.replace(/\\/g, '\\\\')}"
 
-' Function to check if process is running
+' Health check function using MSXML
+Function IsServerHealthy()
+    On Error Resume Next
+    Set objXML = CreateObject("MSXML2.XMLHTTP")
+    objXML.Open "GET", "http://127.0.0.1:3000/api/ping", False
+    objXML.Send
+    If objXML.Status = 200 Then
+        response = objXML.ResponseText
+        If InStr(response, "healthy") > 0 Then
+            IsServerHealthy = True
+        Else
+            IsServerHealthy = False
+        End If
+    Else
+        IsServerHealthy = False
+    End If
+    On Error GoTo 0
+End Function
+
+' Check if process is running
 Function IsProcessRunning(pid)
     On Error Resume Next
     Set objWMIService = GetObject("winmgmts:\\\\.\\root\\cimv2")
@@ -51,21 +71,24 @@ Function IsProcessRunning(pid)
     On Error GoTo 0
 End Function
 
-' Check if already running via PID file
-running = False
-If fso.FileExists(pidFile) Then
-    Set f = fso.OpenTextFile(pidFile, 1)
-    pid = f.ReadLine
-    f.Close
-    If IsNumeric(pid) And CInt(pid) > 0 Then
-        If IsProcessRunning(pid) Then
-            running = True
-        End If
+' Check port 3000 via netstat
+Function IsPort3000Listening()
+    On Error Resume Next
+    Set objExec = WshShell.Exec("netstat -ano")
+    netstat = objExec.StdOut.ReadAll
+    If InStr(netstat, "127.0.0.1:3000") > 0 And InStr(netstat, "LISTENING") > 0 Then
+        IsPort3000Listening = True
+    ElseIf InStr(netstat, "[::1]:3000") > 0 And InStr(netstat, "LISTENING") > 0 Then
+        IsPort3000Listening = True
+    Else
+        IsPort3000Listening = False
     End If
-End If
+    On Error GoTo 0
+End Function
 
-' Check port 3000 via netstat (alternative detection)
-If Not running Then
+' Get PID from port 3000
+Function GetPort3000PID()
+    On Error Resume Next
     Set objExec = WshShell.Exec("netstat -ano")
     netstat = objExec.StdOut.ReadAll
     lines = Split(netstat, vbCrLf)
@@ -73,20 +96,14 @@ If Not running Then
         If (InStr(line, "127.0.0.1:3000") > 0 Or InStr(line, "[::1]:3000") > 0) And InStr(line, "LISTENING") > 0 Then
             parts = Split(Trim(line), " ")
             If UBound(parts) >= 5 And IsNumeric(parts(UBound(parts))) Then
-                pid = parts(UBound(parts))
-                If IsProcessRunning(pid) Then
-                    running = True
-                    Exit For
-                End If
+                GetPort3000PID = parts(UBound(parts))
+                Exit Function
             End If
         End If
     Next
-End If
-
-' If already running, exit gracefully
-If running Then
-    WScript.Quit(0)
-End If
+    GetPort3000PID = 0
+    On Error GoTo 0
+End Function
 
 ' Ensure log directory exists
 logDir = fso.GetParentFolderName(logFile)
@@ -94,50 +111,101 @@ If Not fso.FolderExists(logDir) Then
     fso.CreateFolder(logDir)
 End If
 
-' Set environment
+' Log function
+Sub LogMsg(msg)
+    Set logStream = fso.OpenTextFile(logFile, 8, True)
+    logStream.WriteLine "[" & Now() & "] " & msg
+    logStream.Close
+End Sub
+
+' Step 1: Check health immediately (no delay)
+If IsServerHealthy() Then
+    LogMsg "Health check passed - server already running"
+    WScript.Quit(0)
+End If
+
+' Step 2: Check PID file (secondary check)
+running = False
+If fso.FileExists(pidFile) Then
+    Set f = fso.OpenTextFile(pidFile, 1)
+    pid = f.ReadLine
+    f.Close
+    If IsNumeric(pid) And CInt(pid) > 0 Then
+        If IsProcessRunning(pid) Then
+            ' Verify it's actually server.js
+            Set objWMIService = GetObject("winmgmts:\\\\.\\root\\cimv2")
+            Set objProcess = objWMIService.ExecQuery("SELECT * FROM Win32_Process WHERE ProcessId=" & pid)
+            If objProcess.Count > 0 Then
+                cmdLine = objProcess(0).CommandLine
+                If InStr(cmdLine, "server.js") > 0 Then
+                    running = True
+                End If
+            End If
+        End If
+    End If
+End If
+
+If running Then
+    LogMsg "Server already running (PID check)"
+    WScript.Quit(0)
+End If
+
+' Step 3: Check port 3000
+portListening = IsPort3000Listening()
+portPID = GetPort3000PID()
+
+If portListening Then
+    ' Port is occupied - check if healthy
+    If IsServerHealthy() Then
+        LogMsg "Health check passed via port check - server already running (PID=" & portPID & ")"
+        WScript.Quit(0)
+    Else
+        ' Port conflict - don't kill, just log and exit
+        LogMsg "PORT-CONFLICT: Port 3000 occupied by PID " & portPID & " but health check failed"
+        WScript.Quit(1)
+    End If
+End If
+
+' Step 4: Port is free - start server.js immediately
+LogMsg "Starting server.js (PID check failed, port free)"
+
+' Set environment and working directory
 WshShell.Environment("Process")("PORT") = "3000"
 WshShell.Environment("Process")("NODE_ENV") = "production"
 
-' Launch server windowless
+' Launch server with explicit working directory
+WshShell.CurrentDirectory = workingDir
 WshShell.Run """" & nodePath & """ """ & serverPath & """", 0, False
 
-' Wait for server to start (up to 30 seconds)
+' Step 5: Poll health check (up to 30 seconds)
 started = False
 For i = 1 To 30
     WScript.Sleep 1000
-    Set objExec = WshShell.Exec("netstat -ano")
-    netstat = objExec.StdOut.ReadAll
-    If InStr(netstat, "127.0.0.1:3000") > 0 Or InStr(netstat, "[::1]:3000") > 0 Then
-        ' Get PID from netstat
-        lines = Split(netstat, vbCrLf)
-        For Each line In lines
-            If (InStr(line, "127.0.0.1:3000") > 0 Or InStr(line, "[::1]:3000") > 0) And InStr(line, "LISTENING") > 0 Then
-                parts = Split(Trim(line), " ")
-                If UBound(parts) >= 5 And IsNumeric(parts(UBound(parts))) Then
-                    newPid = parts(UBound(parts))
-                    ' Write PID file
-                    Set pidStream = fso.OpenTextFile(pidFile, 2, True)
-                    pidStream.Write newPid
-                    pidStream.Close
-                    
-                    ' Log success
-                    Set logStream = fso.OpenTextFile(logFile, 8, True)
-                    logStream.WriteLine "[" & Now() & "] Server started (PID=" & newPid & ")"
-                    logStream.Close
-                    
-                    started = True
-                    Exit For
-                End If
-            End If
-        Next
-        If started Then Exit For
+    If IsServerHealthy() Then
+        ' Get new PID from port
+        newPid = GetPort3000PID()
+        If newPid > 0 Then
+            ' Write PID file
+            Set pidStream = fso.OpenTextFile(pidFile, 2, True)
+            pidStream.Write newPid
+            pidStream.Close
+            
+            ' Log success with details
+            LogMsg "Server started (PID=" & newPid & ", cwd=" & workingDir & ", port=3000)"
+            started = True
+            Exit For
+        End If
     End If
 Next
 
 If Not started Then
-    Set errStream = fso.OpenTextFile(logFile, 8, True)
-    errStream.WriteLine "[" & Now() & "] FAILED: Server did not start within 30 seconds"
-    errStream.Close
+    ' Check if port is now listening (partial success)
+    If IsPort3000Listening() Then
+        newPid = GetPort3000PID()
+        LogMsg "WARNING: Port 3000 listening but health check failed (PID=" & newPid & ")"
+    Else
+        LogMsg "FAILED: Server did not become healthy within 30 seconds"
+    End If
 End If
 
 Set WshShell = Nothing
@@ -159,10 +227,12 @@ if (fs.existsSync(vbsPath)) {
   console.log(`PID file: ${pidFile}`);
   console.log('');
   console.log('Features:');
-  console.log('  - Idempotent: skips if server already running (PID + port check)');
-  console.log('  - PID tracking: writes server.pid on successful start');
-  console.log('  - Boot logging: logs to server-boot.log');
-  console.log('  - Timeout: waits up to 30s for server to bind port 3000');
+  console.log('  - Health check: uses /api/health (no auth)');
+  console.log('  - Immediate check: no delay before health check');
+  console.log('  - PID tracking: verifies server.js in PID file');
+  console.log('  - Port conflict: logs but does not kill');
+  console.log('  - Working dir: explicit D:\\project\\ai-vault');
+  console.log('  - Timeout: polls /api/health for 30s');
   console.log('');
   console.log('To disable: delete the VBS file from the Startup folder.');
   console.log('Service URL: http://127.0.0.1:3000');

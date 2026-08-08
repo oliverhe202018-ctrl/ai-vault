@@ -1386,6 +1386,12 @@ const server = http.createServer(async (req, res) => {
   if (method === 'OPTIONS') { res.statusCode = 204; return res.end(); }
   // [P3-T2] 多 token 认证 + scope 校验 + 审计 + 限流
   let authInfo = null;
+
+  // [DIAG] 无认证健康检查端点（供 VBS 等外部工具使用）- 必须在认证检查之前
+  if (pathname === '/api/ping' && method === 'GET') {
+    return sendJson(res, 200, { ok: true, service: 'ai-vault' });
+  }
+
   if (pathname.startsWith('/api/')) {
     const token = req.headers['x-vault-token'];
     authInfo = store.findTokenByValue(token);
@@ -1415,6 +1421,11 @@ const server = http.createServer(async (req, res) => {
       store.writeAudit({ tokenId: authInfo.id, tokenName: authInfo.name, action: 'forbidden_admin', ip: req.socket.remoteAddress, detail: pathname });
       return sendJson(res, 403, { error: 'Forbidden: admin scope required' });
     }
+  }
+
+  // [DIAG] 无认证健康检查端点（供 VBS 等外部工具使用）- 必须在认证检查之前
+  if (pathname === '/api/ping' && method === 'GET') {
+    return sendJson(res, 200, { ok: true, service: 'ai-vault' });
   }
 
   if (pathname === '/api/health' && method === 'GET') {
