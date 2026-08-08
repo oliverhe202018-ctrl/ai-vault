@@ -78,7 +78,7 @@ function getDb() {
 //   entity_links: 实体-笔记关联
 //   jobs: 异步消化队列
 //   handoffs: 会话交接文档
-function migrateSchema(conn) {
+function migrateSchema(conn = getDb()) {
   conn.exec(`
     CREATE TABLE IF NOT EXISTS projects (
       id TEXT PRIMARY KEY,
@@ -291,7 +291,30 @@ function migrateSchema(conn) {
       created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_handoffs_project ON handoffs(project_id);
+    -- [Phase 2] 使用统计与埋点表
+    CREATE TABLE IF NOT EXISTS usage_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      schema_version INTEGER NOT NULL DEFAULT 1,
+      event_type TEXT NOT NULL,
+      source TEXT,
+      project_id TEXT,
+      note_id TEXT,
+      connection_id TEXT,
+      model TEXT,
+      success INTEGER NOT NULL DEFAULT 1,
+      duration_ms INTEGER,
+      result_count INTEGER,
+      error_code TEXT,
+      metadata_json TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_usage_events_event_type ON usage_events(event_type);
+    CREATE INDEX IF NOT EXISTS idx_usage_events_created_at ON usage_events(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_usage_events_project_id ON usage_events(project_id);
+    CREATE INDEX IF NOT EXISTS idx_usage_events_success ON usage_events(success);
   `);
+  const syncSettingsCols = conn.prepare('PRAGMA table_info(sync_settings)').all().map(c => c.name);
+  if (!syncSettingsCols.includes('telemetry_enabled')) conn.exec('ALTER TABLE sync_settings ADD COLUMN telemetry_enabled INTEGER DEFAULT 1');
   // [P1-T4-fix] 纯增量迁移：archive_queue 增加 fingerprint 列 + 部分唯一索引（NULL 不参与约束，兼容旧行）
   const archiveQueueCols = conn.prepare('PRAGMA table_info(archive_queue)').all().map(c => c.name);
   if (!archiveQueueCols.includes('fingerprint')) conn.exec('ALTER TABLE archive_queue ADD COLUMN fingerprint TEXT');
@@ -565,15 +588,28 @@ async function findSimilarPermanent(content, projectId, excludeNoteId, options =
   }
   let bestMatch = null;
   let bestSim = 0;
+  const startTime = Date.now();
   for (let i = 0; i < permanentNotes.length; i++) {
     if (!existingVecs || !existingVecs[i]) continue;
     const sim = embedder.cosineSimilarity(queryVec, existingVecs[i]);
     if (sim > bestSim) { bestSim = sim; bestMatch = permanentNotes[i]; }
   }
-  if (bestMatch && bestSim >= threshold) {
-    return { existingNoteId: bestMatch.id, existingTitle: bestMatch.title, similarity: Number(bestSim.toFixed(4)) };
-  }
-  return null;
+  const result = (bestMatch && bestSim >= threshold) ? { existingNoteId: bestMatch.id, existingTitle: bestMatch.title, similarity: Number(bestSim.toFixed(4)) } : null;
+  recordUsageEvent({
+    eventType: 'similarity_check',
+    source: 'findSimilarPermanent',
+    projectId,
+    noteId: excludeNoteId,
+    success: 1,
+    durationMs: Date.now() - startTime,
+    resultCount: result ? 1 : 0,
+    metadata: {
+      found: Boolean(result),
+      warning: result ? result.similarity : null,
+      status: result ? 'warning' : 'pass'
+    }
+  });
+  return result;
 }
 function getNote(id) {
   const row = getDb().prepare('SELECT * FROM notes WHERE id=?').get(id);
@@ -1256,6 +1292,345 @@ function getFirstChunkHashes() {
   return map;
 }
 
+// ── [Phase 2] 使用统计与埋点记录与查询 ──
+function recordUsageEvent(event = {}) {
+  try {
+    const conn = getDb();
+    if (!conn) return null;
+
+    const settingRow = conn.prepare("SELECT telemetry_enabled FROM sync_settings WHERE id = 1").get();
+    if (settingRow && (settingRow.telemetry_enabled === 0 || settingRow.telemetry_enabled === false)) {
+      return null;
+    }
+
+    const eventType = String(event.eventType || event.event_type || '').trim();
+    if (!eventType) return null;
+
+    const source = event.source ? String(event.source).slice(0, 100) : null;
+    const projectId = (event.projectId || event.project_id) ? String(event.projectId || event.project_id).slice(0, 100) : null;
+    const noteId = (event.noteId || event.note_id) ? String(event.noteId || event.note_id).slice(0, 100) : null;
+    const connectionId = (event.connectionId || event.connection_id) ? String(event.connectionId || event.connection_id).slice(0, 100) : null;
+    const model = event.model ? String(event.model).slice(0, 100) : null;
+    const success = (event.success === 0 || event.success === false) ? 0 : 1;
+    const durationMs = typeof event.durationMs === 'number' ? Math.max(0, Math.round(event.durationMs)) : (typeof event.duration_ms === 'number' ? Math.max(0, Math.round(event.duration_ms)) : null);
+    const resultCount = typeof event.resultCount === 'number' ? Math.max(0, Math.round(event.resultCount)) : (typeof event.result_count === 'number' ? Math.max(0, Math.round(event.result_count)) : null);
+    const errorCode = (event.errorCode || event.error_code) ? String(event.errorCode || event.error_code).slice(0, 50) : null;
+
+    let metadataJson = null;
+    if (event.metadata && typeof event.metadata === 'object') {
+      const allowedKeys = [
+        'candidateCount', 'extractedChunkCount', 'bytesRead', 'found', 'mode',
+        'warning', 'reject', 'pass', 'addedTags', 'count', 'mergedCount',
+        'totalNotes', 'status', 'ruleMatched', 'stage'
+      ];
+      const sanitized = {};
+      for (const k of allowedKeys) {
+        if (event.metadata[k] !== undefined) {
+          if (typeof event.metadata[k] === 'number' || typeof event.metadata[k] === 'boolean' || typeof event.metadata[k] === 'string') {
+            sanitized[k] = event.metadata[k];
+          }
+        }
+      }
+      let jsonStr = JSON.stringify(sanitized);
+      if (jsonStr.length > 1024) jsonStr = jsonStr.slice(0, 1024);
+      metadataJson = jsonStr;
+    }
+
+    const schemaVersion = typeof event.schemaVersion === 'number' ? event.schemaVersion : (typeof event.schema_version === 'number' ? event.schema_version : 1);
+    const createdAt = event.createdAt || event.created_at || new Date().toISOString();
+
+    const stmt = conn.prepare(`
+      INSERT INTO usage_events (
+        schema_version, event_type, source, project_id, note_id,
+        connection_id, model, success, duration_ms, result_count,
+        error_code, metadata_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    const res = stmt.run(
+      schemaVersion, eventType, source, projectId, noteId,
+      connectionId, model, success, durationMs, resultCount,
+      errorCode, metadataJson, createdAt
+    );
+    return res.lastInsertRowid;
+  } catch (err) {
+    console.error('[UsageEvents] recordUsageEvent error:', err.message);
+    return null;
+  }
+}
+
+function getRecentUsageEvents(options = {}) {
+  const conn = getDb();
+  const limit = Math.max(1, Math.min(100, Number(options.limit) || 50));
+  const projectId = options.project ? String(options.project).trim() : null;
+
+  const whereParts = [];
+  const params = [];
+  if (projectId) {
+    whereParts.push('project_id = ?');
+    params.push(projectId);
+  }
+  const whereClause = whereParts.length ? 'WHERE ' + whereParts.join(' AND ') : '';
+
+  const rows = conn.prepare(`
+    SELECT id, schema_version, event_type, source, project_id, note_id, connection_id, model, success, duration_ms, result_count, error_code, metadata_json, created_at
+    FROM usage_events
+    ${whereClause}
+    ORDER BY created_at DESC
+    LIMIT ?
+  `).all(...params, limit);
+
+  return rows.map(r => ({
+    id: r.id,
+    schemaVersion: r.schema_version,
+    eventType: r.event_type,
+    source: r.source,
+    projectId: r.project_id,
+    noteId: r.note_id,
+    connectionId: r.connection_id,
+    model: r.model,
+    success: r.success === 1,
+    durationMs: r.duration_ms,
+    resultCount: r.result_count,
+    errorCode: r.error_code,
+    metadata: r.metadata_json ? JSON.parse(r.metadata_json) : null,
+    createdAt: r.created_at
+  }));
+}
+
+function getUsageSummary(options = {}) {
+  const conn = getDb();
+  const rangeKey = String(options.range || '7d');
+  const now = new Date();
+  let fromDate = new Date(now.getTime() - 7 * 86400000);
+  let toDate = now;
+
+  if (rangeKey === 'today') {
+    fromDate = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  } else if (rangeKey === '30d') {
+    fromDate = new Date(now.getTime() - 30 * 86400000);
+  } else if (rangeKey === '7d') {
+    fromDate = new Date(now.getTime() - 7 * 86400000);
+  } else if (options.from) {
+    fromDate = new Date(options.from);
+    if (options.to) toDate = new Date(options.to);
+  }
+
+  const fromIso = fromDate.toISOString();
+  const toIso = toDate.toISOString();
+  const projectId = options.project ? String(options.project).trim() : null;
+
+  const whereParts = ['created_at >= ? AND created_at <= ?'];
+  const params = [fromIso, toIso];
+
+  if (projectId) {
+    whereParts.push('project_id = ?');
+    params.push(projectId);
+  }
+
+  const whereClause = whereParts.join(' AND ');
+
+  const rows = conn.prepare(`
+    SELECT event_type, success, duration_ms, result_count, metadata_json
+    FROM usage_events
+    WHERE ${whereClause}
+  `).all(...params);
+
+  let modelCalls = 0;
+  let modelSuccesses = 0;
+  let modelFailures = 0;
+  let retrievals = 0;
+  let retrievalHits = 0;
+  let zeroResultRetrievals = 0;
+  let imports = 0;
+  let archives = 0;
+  let archiveFailures = 0;
+  let tagSuggestions = 0;
+  let similarityChecks = 0;
+  let merges = 0;
+
+  let modelDurationSum = 0;
+  let modelDurationCount = 0;
+  let retrievalDurationSum = 0;
+  let retrievalDurationCount = 0;
+  let archiveDurationSum = 0;
+  let archiveDurationCount = 0;
+
+  const typeMap = {};
+
+  for (const r of rows) {
+    const type = r.event_type;
+    const isSuccess = r.success === 1;
+    const dur = typeof r.duration_ms === 'number' ? r.duration_ms : null;
+
+    if (!typeMap[type]) {
+      typeMap[type] = { eventType: type, count: 0, successCount: 0, failureCount: 0, durationSum: 0, durationCount: 0 };
+    }
+    typeMap[type].count++;
+    if (isSuccess) typeMap[type].successCount++;
+    else typeMap[type].failureCount++;
+    if (dur !== null) {
+      typeMap[type].durationSum += dur;
+      typeMap[type].durationCount++;
+    }
+
+    if (type === 'model_call') {
+      modelCalls++;
+      if (isSuccess) modelSuccesses++;
+      else modelFailures++;
+      if (dur !== null) {
+        modelDurationSum += dur;
+        modelDurationCount++;
+      }
+    } else if (type === 'retrieval') {
+      retrievals++;
+      if (isSuccess) retrievalHits++;
+      
+      let candidateCount = r.result_count;
+      if (r.metadata_json) {
+        try {
+          const meta = JSON.parse(r.metadata_json);
+          if (typeof meta.candidateCount === 'number') candidateCount = meta.candidateCount;
+        } catch {}
+      }
+      if (candidateCount === 0) zeroResultRetrievals++;
+
+      if (dur !== null) {
+        retrievalDurationSum += dur;
+        retrievalDurationCount++;
+      }
+    } else if (type === 'note_import' || type === 'note_batch_import' || type === 'snapshot_import') {
+      if (isSuccess) imports++;
+    } else if (type === 'archive' || type === 'workspace_archive') {
+      if (isSuccess) archives++;
+      else archiveFailures++;
+      if (dur !== null) {
+        archiveDurationSum += dur;
+        archiveDurationCount++;
+      }
+    } else if (type === 'tag_suggest') {
+      tagSuggestions++;
+    } else if (type === 'similarity_check') {
+      similarityChecks++;
+    } else if (type === 'merge') {
+      merges++;
+    }
+  }
+
+  const modelSuccessRate = modelCalls > 0 ? Number((modelSuccesses / modelCalls).toFixed(4)) : null;
+  const retrievalHitRate = retrievals > 0 ? Number((retrievalHits / retrievals).toFixed(4)) : null;
+  const totalArchives = archives + archiveFailures;
+  const archiveSuccessRate = totalArchives > 0 ? Number((archives / totalArchives).toFixed(4)) : null;
+
+  const modelAvgMs = modelDurationCount > 0 ? Math.round(modelDurationSum / modelDurationCount) : null;
+  const retrievalAvgMs = retrievalDurationCount > 0 ? Math.round(retrievalDurationSum / retrievalDurationCount) : null;
+  const archiveAvgMs = archiveDurationCount > 0 ? Math.round(archiveDurationSum / archiveDurationCount) : null;
+
+  const byEventType = Object.values(typeMap).map(item => ({
+    eventType: item.eventType,
+    count: item.count,
+    successCount: item.successCount,
+    failureCount: item.failureCount,
+    avgDurationMs: item.durationCount > 0 ? Math.round(item.durationSum / item.durationCount) : null
+  }));
+
+  const recent = getRecentUsageEvents({ limit: options.recentLimit || 50, project: projectId });
+
+  return {
+    range: {
+      key: rangeKey,
+      from: fromIso,
+      to: toIso
+    },
+    totals: {
+      modelCalls,
+      modelSuccesses,
+      modelFailures,
+      retrievals,
+      retrievalHits,
+      zeroResultRetrievals,
+      imports,
+      archives,
+      archiveFailures,
+      tagSuggestions,
+      similarityChecks,
+      merges
+    },
+    rates: {
+      modelSuccessRate,
+      retrievalHitRate,
+      archiveSuccessRate
+    },
+    latency: {
+      modelAvgMs,
+      retrievalAvgMs,
+      archiveAvgMs
+    },
+    byEventType,
+    recent
+  };
+}
+
+function getUsageTimeseries(options = {}) {
+  const conn = getDb();
+  const rangeKey = String(options.range || '7d');
+  const groupBy = String(options.groupBy || 'day');
+  const now = new Date();
+  let days = 7;
+  if (rangeKey === 'today') days = 1;
+  else if (rangeKey === '30d') days = 30;
+
+  const fromDate = new Date(now.getTime() - days * 86400000);
+  const fromIso = fromDate.toISOString();
+  const toIso = now.toISOString();
+  const projectId = options.project ? String(options.project).trim() : null;
+
+  const whereParts = ['created_at >= ? AND created_at <= ?'];
+  const params = [fromIso, toIso];
+  if (projectId) {
+    whereParts.push('project_id = ?');
+    params.push(projectId);
+  }
+
+  const rows = conn.prepare(`
+    SELECT event_type, success, created_at
+    FROM usage_events
+    WHERE ${whereParts.join(' AND ')}
+    ORDER BY created_at ASC
+  `).all(...params);
+
+  const buckets = {};
+  for (const r of rows) {
+    const bucket = groupBy === 'hour' ? r.created_at.slice(0, 13) + ':00' : r.created_at.slice(0, 10);
+    if (!buckets[bucket]) {
+      buckets[bucket] = { bucket, total: 0, modelCalls: 0, retrievals: 0, archives: 0, imports: 0, successes: 0, failures: 0 };
+    }
+    const b = buckets[bucket];
+    b.total++;
+    if (r.success === 1) b.successes++;
+    else b.failures++;
+    if (r.event_type === 'model_call') b.modelCalls++;
+    else if (r.event_type === 'retrieval') b.retrievals++;
+    else if (r.event_type === 'archive' || r.event_type === 'workspace_archive') b.archives++;
+    else if (r.event_type === 'note_import' || r.event_type === 'note_batch_import' || r.event_type === 'snapshot_import') b.imports++;
+  }
+
+  return {
+    range: { key: rangeKey, from: fromIso, to: toIso },
+    groupBy,
+    points: Object.values(buckets)
+  };
+}
+
+function getUsageBreakdown(options = {}) {
+  const summary = getUsageSummary(options);
+  return {
+    range: summary.range,
+    groupBy: options.groupBy || 'eventType',
+    items: summary.byEventType
+  };
+}
+
 module.exports = {
   DB_FILE, SECRETS_FILE, getDb, migrateSchema, hasVecSupport,
   loadData, saveData, saveNote, deleteNote, getNote, mergeNote, findSimilarPermanent, recordRetrievalHits,
@@ -1271,5 +1646,6 @@ module.exports = {
   writeAudit, listAudit, countAudit,
   saveEntity, listEntities, saveEntityLink, getEntityLinks, getNoteEntities, getCrossProjectEntities,
   saveHandoff, getLatestHandoff, listHandoffs,
-  markNoteSuperseded, getCurrentNotes
+  markNoteSuperseded, getCurrentNotes,
+  recordUsageEvent, getUsageSummary, getUsageTimeseries, getUsageBreakdown, getRecentUsageEvents
 };

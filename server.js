@@ -332,25 +332,87 @@ function modelEndpoint(baseUrl) {
   return /\/chat\/completions$/i.test(normalized) ? normalized : `${normalized}/chat/completions`;
 }
 
+function classifyModelError(err) {
+  if (!err) return 'unknown_error';
+  const msg = String(err.message || '').toLowerCase();
+  if (msg.includes('未配置') || msg.includes('请先') || msg.includes('尚未保存 api key') || msg.includes('invalid') || msg.includes('required')) {
+    return 'validation';
+  }
+  if (err.name === 'AbortError' || msg.includes('timeout') || msg.includes('aborted') || msg.includes('超时')) {
+    return 'timeout';
+  }
+  if (msg.includes('模型请求失败') || msg.includes('模型没有返回可用内容') || msg.includes('json') || msg.includes('rate limit')) {
+    return 'model_error';
+  }
+  if (msg.includes('fetch failed') || msg.includes('econnrefused') || msg.includes('enotfound') || msg.includes('network') || msg.includes('500') || msg.includes('502') || msg.includes('503') || msg.includes('504')) {
+    return 'upstream_error';
+  }
+  if (msg.includes('sqlite') || msg.includes('db') || msg.includes('database')) {
+    return 'db_error';
+  }
+  return 'unknown_error';
+}
+
+function classifyGeneralError(err) {
+  if (!err) return 'unknown_error';
+  const msg = String(err.message || '').toLowerCase();
+  if (msg.includes('required') || msg.includes('invalid') || msg.includes('缺少') || msg.includes('必须') || msg.includes('格式') || msg.includes('类型') || msg.includes('最多')) {
+    return 'validation';
+  }
+  if (msg.includes('sqlite') || msg.includes('db') || msg.includes('database')) {
+    return 'db_error';
+  }
+  return 'unknown_error';
+}
+
 async function callConfiguredModel(data, connectionId, messages, options = {}) {
-  const settings = modelSettings(data);
-  const id = connectionId || settings.activeConnectionId;
-  const connection = settings.connections.find(item => item.id === id && item.enabled !== false);
-  if (!connection) throw new Error('未配置启用中的大模型连接');
-  if (!connection.model) throw new Error('请先从上游选择或手动填写模型名称');
-  const secrets = loadSecrets();
-  const apiKey = secrets.apiKeys?.[connection.id];
-  if (!apiKey) throw new Error('该模型连接尚未保存 API Key');
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 45000);
+  const startTime = Date.now();
+  const source = options.source || 'callConfiguredModel';
+  const projectId = options.projectId || options.project || null;
+  let connId = connectionId || null;
+  let modelName = null;
+  let callSuccess = false;
+  let callError = null;
+
   try {
-    const response = await fetch(modelEndpoint(connection.baseUrl), { method: 'POST', signal: controller.signal, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` }, body: JSON.stringify({ model: connection.model, messages, temperature: options.temperature ?? 0.2, max_tokens: options.maxTokens ?? 800, response_format: options.json ? { type: 'json_object' } : undefined }) });
-    const payload = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(payload.error?.message || `模型请求失败（${response.status}）`);
-    const content = payload.choices?.[0]?.message?.content;
-    if (!content) throw new Error('模型没有返回可用内容');
-    return { connection: publicModelConnection(connection, secrets), content: typeof content === 'string' ? content : JSON.stringify(content) };
-  } finally { clearTimeout(timer); }
+    const settings = modelSettings(data);
+    const id = connectionId || settings.activeConnectionId;
+    connId = id;
+    const connection = settings.connections.find(item => item.id === id && item.enabled !== false);
+    if (!connection) throw new Error('未配置启用中的大模型连接');
+    modelName = connection.model;
+    if (!connection.model) throw new Error('请先从上游选择或手动填写模型名称');
+    const secrets = loadSecrets();
+    const apiKey = secrets.apiKeys?.[connection.id];
+    if (!apiKey) throw new Error('该模型连接尚未保存 API Key');
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 45000);
+    try {
+      const response = await fetch(modelEndpoint(connection.baseUrl), { method: 'POST', signal: controller.signal, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` }, body: JSON.stringify({ model: connection.model, messages, temperature: options.temperature ?? 0.2, max_tokens: options.maxTokens ?? 800, response_format: options.json ? { type: 'json_object' } : undefined }) });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error?.message || `模型请求失败（${response.status}）`);
+      const content = payload.choices?.[0]?.message?.content;
+      if (!content) throw new Error('模型没有返回可用内容');
+      callSuccess = true;
+      return { connection: publicModelConnection(connection, secrets), content: typeof content === 'string' ? content : JSON.stringify(content) };
+    } finally { clearTimeout(timer); }
+  } catch (err) {
+    callError = err;
+    throw err;
+  } finally {
+    const durationMs = Date.now() - startTime;
+    const errorCode = callError ? classifyModelError(callError) : null;
+    store.recordUsageEvent({
+      eventType: 'model_call',
+      source,
+      projectId,
+      connectionId: connId,
+      model: modelName,
+      success: callSuccess ? 1 : 0,
+      durationMs,
+      errorCode
+    });
+  }
 }
 
 // [suggest-tags] 模型 JSON 输出清洗：去 ```json 围栏 + parse（analyze-import / suggest-tags 共用）
@@ -613,7 +675,8 @@ function multiSignalRerank(candidates, notes, scores) {
 
 // [P2-T2] hybridRetrieve：关键词召回 + 向量召回 + RRF 融合 + 多信号重排
 // mode: 'keyword' | 'vector' | 'hybrid'（默认 hybrid）
-async function hybridRetrieve(data, query, projectId, limit = 3, mode = 'hybrid') {
+async function hybridRetrieve(data, query, projectId, limit = 3, mode = 'hybrid', options = {}) {
+  const startTime = Date.now();
   const index = ensureVaultIndex(data);
   const documents = index.documents.filter(document => !projectId || document.projectId === projectId);
   const allowed = new Set(documents.map(document => document.id));
@@ -726,6 +789,22 @@ async function hybridRetrieve(data, query, projectId, limit = 3, mode = 'hybrid'
     excerpts, proof, trace, confidence, found, mode, vectorAvailable
   };
   if (!found) result.message = 'Vault 中没有足够相关的记录，请补充笔记或更换查询词';
+  store.recordUsageEvent({
+    eventType: 'retrieval',
+    source: options.source || '/api/retrieve',
+    projectId: projectId || null,
+    success: found ? 1 : 0,
+    durationMs: Date.now() - startTime,
+    resultCount: candidateDocuments.length,
+    errorCode: found ? null : (candidateDocuments.length === 0 ? 'no_candidates' : 'low_confidence'),
+    metadata: {
+      candidateCount: candidateDocuments.length,
+      extractedChunkCount: excerpts.reduce((sum, excerpt) => sum + excerpt.chunks.length, 0),
+      bytesRead,
+      found: Boolean(found),
+      mode: mode || 'hybrid'
+    }
+  });
   return result;
 }
 
@@ -834,7 +913,7 @@ async function refineSessionSummary(data, source, title, content) {
     const result = await callConfiguredModel(data, settings.activeConnectionId, [
       { role: 'system', content: '你是谨慎的长期记忆归档助手。只根据提供的会话内容提炼项目背景、已确认决策、可复用 SOP、待办和未解决问题；不要编造。使用简短 Markdown。' },
       { role: 'user', content: `来源：${source}\n标题：${title}\n\n会话内容：\n${content.slice(0, 18000)}` }
-    ], { maxTokens: 700, temperature: 0.1 });
+    ], { source: 'session_sync_refine', maxTokens: 700, temperature: 0.1 });
     return result.content.slice(0, 9000);
   } catch { return ''; }
 }
@@ -1313,6 +1392,40 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { healthy: true, service: 'ai-vault' });
   }
 
+  // ── [Phase 2] 使用统计 REST APIs ──
+  if (pathname === '/api/usage/summary' && method === 'GET') {
+    try {
+      const summary = store.getUsageSummary({ range: query.range, project: query.project, from: query.from, to: query.to });
+      return sendJson(res, 200, summary);
+    } catch (error) {
+      return sendJson(res, 500, { error: error.message || '获取使用统计失败' });
+    }
+  }
+  if (pathname === '/api/usage/timeseries' && method === 'GET') {
+    try {
+      const timeseries = store.getUsageTimeseries({ range: query.range, groupBy: query.groupBy, project: query.project });
+      return sendJson(res, 200, timeseries);
+    } catch (error) {
+      return sendJson(res, 500, { error: error.message || '获取时序统计失败' });
+    }
+  }
+  if (pathname === '/api/usage/breakdown' && method === 'GET') {
+    try {
+      const breakdown = store.getUsageBreakdown({ range: query.range, groupBy: query.groupBy, project: query.project });
+      return sendJson(res, 200, breakdown);
+    } catch (error) {
+      return sendJson(res, 500, { error: error.message || '获取事件细分失败' });
+    }
+  }
+  if (pathname === '/api/usage/recent' && method === 'GET') {
+    try {
+      const recent = store.getRecentUsageEvents({ limit: query.limit, project: query.project });
+      return sendJson(res, 200, { items: recent });
+    } catch (error) {
+      return sendJson(res, 500, { error: error.message || '获取最近事件失败' });
+    }
+  }
+
   if (pathname === '/api/health/vectors' && method === 'GET') {
     const chunkIds = String(query.chunkId || '').split(',').map(value => value.trim()).filter(Boolean);
     const result = store.checkVectorConsistency({
@@ -1383,7 +1496,7 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/retrieve' && method === 'GET') {
     const projectId = resolveCompatProjectId(data, query.project, '/api/retrieve', req);
     const mode = ['keyword', 'vector', 'hybrid'].includes(query.mode) ? query.mode : 'hybrid';
-    const retrieval = await hybridRetrieve(data, query.q, projectId, query.limit, mode);
+    const retrieval = await hybridRetrieve(data, query.q, projectId, query.limit, mode, { source: '/api/retrieve' });
     recordRetrievalEvent(query.q, retrieval.found, retrieval.confidence, projectId); // [P2-T5]
     if (retrieval.found) store.recordRetrievalHits({
       noteIds: (retrieval.candidates || []).slice(0, 6).map(candidate => candidate.id),
@@ -1397,7 +1510,7 @@ const server = http.createServer(async (req, res) => {
     try {
       const body = await parseJsonBody(req);
       const mode = ['keyword', 'vector', 'hybrid'].includes(body.mode) ? body.mode : 'hybrid';
-      const retrieval = await hybridRetrieve(data, body.q, body.projectId, body.limit || 3, mode);
+      const retrieval = await hybridRetrieve(data, body.q, body.projectId, body.limit || 3, mode, { source: '/api/benchmark' });
       const run = { id: `proof-${Date.now()}`, projectId: body.projectId || 'personal-vault', query: body.q || '', mode, createdAt: new Date().toISOString(), proof: retrieval.proof, candidates: retrieval.candidates.map(candidate => ({ id: candidate.id, title: candidate.title, score: candidate.score, scores: candidate.scores })) };
       data.proofRuns = [run, ...(data.proofRuns || [])].slice(0, 50);
       saveData(data); // [P3-T1] 走 SQLite 事务
@@ -1413,7 +1526,7 @@ const server = http.createServer(async (req, res) => {
       for (const item of evals.queries || []) {
         const perMode = {};
         for (const mode of ['keyword', 'vector', 'hybrid']) {
-          const r = await hybridRetrieve(data, item.query, item.projectId, 3, mode);
+          const r = await hybridRetrieve(data, item.query, item.projectId, 3, mode, { source: '/api/benchmark/suite' });
           perMode[mode] = { found: r.found, confidence: r.confidence, candidates: r.candidates.map(c => ({ id: c.id, title: c.title, score: c.score })), topHitId: r.candidates[0]?.id || null };
         }
         const expectedHit = item.expectedNoteId;
@@ -1428,7 +1541,7 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/ask' && method === 'GET') {
     const project = data.projects.find(item => item.id === query.project);
     const mode = ['keyword', 'vector', 'hybrid'].includes(query.mode) ? query.mode : 'hybrid';
-    const retrieval = await hybridRetrieve(data, query.q, query.project, query.limit || 3, mode);
+    const retrieval = await hybridRetrieve(data, query.q, query.project, query.limit || 3, mode, { source: '/api/ask' });
     recordRetrievalEvent(query.q, retrieval.found, retrieval.confidence, query.project); // [P2-T5]
     const confidence = retrieval.confidence;
     const found = retrieval.found;
@@ -1441,7 +1554,7 @@ const server = http.createServer(async (req, res) => {
           const result = await callConfiguredModel(data, settings.activeConnectionId, [
             { role: 'system', content: '只根据以下 Vault 证据片段回答，证据不足时明确说明。不要编造未记录的事实。' },
             { role: 'user', content: `问题：${query.q || ''}\n\n证据片段：\n${excerptsText}` }
-          ], { maxTokens: 800, temperature: 0.2 });
+          ], { source: '/api/ask', projectId: query.project, maxTokens: 800, temperature: 0.2 });
           answer = result.content;
         } catch (error) {
           answer = `检索到证据但模型调用失败：${error.message}。请优先查看引用笔记；当前结果不会补充未记录的事实。`;
@@ -1495,24 +1608,39 @@ const server = http.createServer(async (req, res) => {
   }
   // [P2-T5] 接受归档草稿：转为正式笔记
   if (pathname === '/api/archive/proposals/accept' && method === 'POST') {
+    const t0 = Date.now();
+    let proposalObj = null;
     try {
       const body = await parseJsonBody(req);
-      const proposal = getArchiveProposal(body.proposalId);
-      if (!proposal) return sendJson(res, 404, { error: 'Proposal not found' });
-      if (proposal.status !== 'pending') return sendJson(res, 409, { success: false, error: 'Proposal is not pending' });
-      const changes = acceptArchiveProposal(proposal.id);
-      if (changes === 0) return sendJson(res, 409, { success: false, error: 'Proposal is not pending' });
+      proposalObj = getArchiveProposal(body.proposalId);
+      if (!proposalObj) {
+        store.recordUsageEvent({ eventType: 'archive', source: '/api/archive/proposals/accept', success: 0, durationMs: Date.now() - t0, resultCount: 0, errorCode: 'validation' });
+        return sendJson(res, 404, { error: 'Proposal not found' });
+      }
+      if (proposalObj.status !== 'pending') {
+        store.recordUsageEvent({ eventType: 'archive', source: '/api/archive/proposals/accept', projectId: proposalObj.projectId, success: 0, durationMs: Date.now() - t0, resultCount: 0, errorCode: 'validation' });
+        return sendJson(res, 409, { success: false, error: 'Proposal is not pending' });
+      }
+      const changes = acceptArchiveProposal(proposalObj.id);
+      if (changes === 0) {
+        store.recordUsageEvent({ eventType: 'archive', source: '/api/archive/proposals/accept', projectId: proposalObj.projectId, success: 0, durationMs: Date.now() - t0, resultCount: 0, errorCode: 'validation' });
+        return sendJson(res, 409, { success: false, error: 'Proposal is not pending' });
+      }
       const now = new Date().toISOString();
-      const projectId = data.projects.some(p => p.id === (proposal.projectId || body.projectId)) ? (proposal.projectId || body.projectId) : (data.projects[0]?.id || 'personal-vault');
-      const acceptKind = ['决策', 'SOP', '项目背景', '研究', '知识'].includes(proposal.kind) ? proposal.kind : '知识';
+      const projectId = data.projects.some(p => p.id === (proposalObj.projectId || body.projectId)) ? (proposalObj.projectId || body.projectId) : (data.projects[0]?.id || 'personal-vault');
+      const acceptKind = ['决策', 'SOP', '项目背景', '研究', '知识'].includes(proposalObj.kind) ? proposalObj.kind : '知识';
       const acceptPinAllowed = ['决策', 'SOP', '项目背景'].includes(acceptKind);
-      const note = { id: `note-${Date.now()}`, title: String(proposal.title || '未命名归档').slice(0, 160), kind: acceptKind, category: String(proposal.category || '会话归档'), projectId, tags: Array.isArray(proposal.suggestedTags) ? proposal.suggestedTags.slice(0, 12) : ['自动归档'], content: String(proposal.summary || proposal.content || '').slice(0, 120000), source: proposal.source || 'archive-accept', kindTier: acceptPinAllowed ? 'permanent' : 'literature', createdAt: now, updatedAt: now };
+      const note = { id: `note-${Date.now()}`, title: String(proposalObj.title || '未命名归档').slice(0, 160), kind: acceptKind, category: String(proposalObj.category || '会话归档'), projectId, tags: Array.isArray(proposalObj.suggestedTags) ? proposalObj.suggestedTags.slice(0, 12) : ['自动归档'], content: String(proposalObj.summary || proposalObj.content || '').slice(0, 120000), source: proposalObj.source || 'archive-accept', kindTier: acceptPinAllowed ? 'permanent' : 'literature', createdAt: now, updatedAt: now };
       data.notes.unshift(note);
       if (!data.categories.includes(note.category)) data.categories.push(note.category);
-      recordSaveMemoryEvent(note.id, note.title, projectId); // [P2-T5] 抵消归档触发条件
+      recordSaveMemoryEvent(note.id, note.title, projectId);
       saveData(data);
+      store.recordUsageEvent({ eventType: 'archive', source: '/api/archive/proposals/accept', projectId, noteId: note.id, success: 1, durationMs: Date.now() - t0, resultCount: 1 });
       return sendJson(res, 201, { success: true, updated: true, changes, note });
-    } catch (error) { return sendJson(res, 400, { error: error.message || 'Invalid JSON' }); }
+    } catch (error) {
+      store.recordUsageEvent({ eventType: 'archive', source: '/api/archive/proposals/accept', projectId: proposalObj?.projectId, success: 0, durationMs: Date.now() - t0, resultCount: 0, errorCode: classifyGeneralError(error) });
+      return sendJson(res, 400, { error: error.message || 'Invalid JSON' });
+    }
   }
   // [P3-T1-fix] handoffs HTTP 端点：供 MCP create_handoff/get_handoff 工具调用
   if (pathname === '/api/handoffs' && method === 'GET') {
@@ -1564,7 +1692,7 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/model-config/test' && method === 'POST') {
     try {
       const body = await parseJsonBody(req);
-      const result = await callConfiguredModel(data, body.connectionId, [{ role: 'user', content: 'Reply with exactly: AI Vault connection OK' }], { maxTokens: 24, temperature: 0 });
+      const result = await callConfiguredModel(data, body.connectionId, [{ role: 'user', content: 'Reply with exactly: AI Vault connection OK' }], { source: '/api/model-config/test', maxTokens: 24, temperature: 0 });
       return sendJson(res, 200, { success: true, connection: result.connection, reply: result.content.slice(0, 240) });
     } catch (error) { return sendJson(res, 400, { error: error.message || '连接测试失败' }); }
   }
@@ -1581,26 +1709,35 @@ const server = http.createServer(async (req, res) => {
       if (!documents.length) return sendJson(res, 400, { error: '没有可分析的资料' });
       const source = documents.map(document => `FILE: ${document.path}\n${document.content}`).join('\n\n---\n\n').slice(0, 50000);
       const prompt = `请为 AI Vault 归档资料生成严格 JSON，不得编造未出现的事实。格式：{"projectSummary":"","documents":[{"path":"","summary":"","kind":"项目背景|研究|知识","tags":[""]}],"suggestedLinks":[{"from":"","to":"","reason":""}]}. 只总结下列文件：\n\n${source}`;
-      const result = await callConfiguredModel(data, body.connectionId, [{ role: 'system', content: '你是谨慎的本地知识归档助手。只根据提供的文件作答；无法判断时留空。' }, { role: 'user', content: prompt }], { json: true, maxTokens: 1800 });
+      const result = await callConfiguredModel(data, body.connectionId, [{ role: 'system', content: '你是谨慎的本地知识归档助手。只根据提供的文件作答；无法判断时留空。' }, { role: 'user', content: prompt }], { source: '/api/model/analyze-import', json: true, maxTokens: 1800 });
       const analysis = parseModelJson(result.content);
       return sendJson(res, 200, { success: true, connection: result.connection, analysis });
     } catch (error) { return sendJson(res, 400, { error: error.message || '资料分析失败' }); }
   }
   // [suggest-tags] 轻量标签建议：只接收 { connectionId, title, content }，仅返回 { tags }，复用 parseModelJson 清洗
   if (pathname === '/api/model/suggest-tags' && method === 'POST') {
+    const t0 = Date.now();
+    let body = {};
     try {
-      const body = await parseJsonBody(req);
+      body = await parseJsonBody(req);
       const title = String(body.title || '').trim().slice(0, 200);
       const content = String(body.content || '').trim().slice(0, 4000);
-      if (!title && !content) return sendJson(res, 400, { error: '标题和内容不能同时为空' });
+      if (!title && !content) {
+        store.recordUsageEvent({ eventType: 'tag_suggest', source: '/api/model/suggest-tags', projectId: body.projectId, success: 0, durationMs: Date.now() - t0, resultCount: 0, errorCode: 'validation' });
+        return sendJson(res, 400, { error: '标题和内容不能同时为空' });
+      }
       const prompt = `请为以下知识库内容生成 3-8 个标签。要求：简体中文；贴合内容主题；避免"笔记"这类过于宽泛的词；仅返回 JSON 数组（例如 ["标签1","标签2"]），不要输出任何其他内容。\n\n标题：${title || '（无）'}\n\n内容：\n${content || '（无）'}`;
-      const result = await callConfiguredModel(data, body.connectionId, [{ role: 'system', content: '你是谨慎的本地知识归档助手。只根据提供的内容生成标签，仅返回 JSON 数组。' }, { role: 'user', content: prompt }], { json: true, maxTokens: 300 });
+      const result = await callConfiguredModel(data, body.connectionId, [{ role: 'system', content: '你是谨慎的本地知识归档助手。只根据提供的内容生成标签，仅返回 JSON 数组。' }, { role: 'user', content: prompt }], { source: '/api/model/suggest-tags', projectId: body.projectId, json: true, maxTokens: 300 });
       const parsed = parseModelJson(result.content);
       const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.tags) ? parsed.tags : [];
       const tags = [...new Set(list.map(String).map(tag => tag.trim()).filter(Boolean))].slice(0, 8);
       if (!tags.length) throw new Error('模型未返回可用标签');
+      store.recordUsageEvent({ eventType: 'tag_suggest', source: '/api/model/suggest-tags', projectId: body.projectId, success: 1, durationMs: Date.now() - t0, resultCount: tags.length, metadata: { addedTags: tags.length } });
       return sendJson(res, 200, { success: true, tags });
-    } catch (error) { return sendJson(res, 400, { error: error.message || '标签生成失败' }); }
+    } catch (error) {
+      store.recordUsageEvent({ eventType: 'tag_suggest', source: '/api/model/suggest-tags', projectId: body?.projectId, success: 0, durationMs: Date.now() - t0, resultCount: 0, errorCode: classifyModelError(error) });
+      return sendJson(res, 400, { error: error.message || '标签生成失败' });
+    }
   }
   if (pathname === '/api/export' && method === 'GET') return sendJson(res, 200, { version: 2, exportedAt: new Date().toISOString(), ...data });
   if (pathname === '/api/sources' && method === 'GET') return sendJson(res, 200, { sources: buildSources(data.notes, query.project) });
@@ -1676,33 +1813,50 @@ const server = http.createServer(async (req, res) => {
     }) });
   }
   if (pathname === '/api/workspace-projects/archive' && method === 'POST') {
+    const t0 = Date.now();
     try {
       const body = await parseJsonBody(req);
       const folderNames = [...new Set(Array.isArray(body.folderNames) ? body.folderNames : [])].slice(0, 12);
-      if (!folderNames.length) return sendJson(res, 400, { error: '请选择至少一个项目文件夹' });
+      if (!folderNames.length) {
+        store.recordUsageEvent({ eventType: 'workspace_archive', source: '/api/workspace-projects/archive', success: 0, durationMs: Date.now() - t0, resultCount: 0, errorCode: 'validation' });
+        return sendJson(res, 400, { error: '请选择至少一个项目文件夹' });
+      }
       const results = folderNames.map(folderName => archiveWorkspaceProject(data, folderName));
       saveData(data);
+      store.recordUsageEvent({ eventType: 'workspace_archive', source: '/api/workspace-projects/archive', success: 1, durationMs: Date.now() - t0, resultCount: results.length });
       return sendJson(res, 201, { success: true, results });
-    } catch (error) { return sendJson(res, 400, { error: error.message || '项目归档失败' }); }
+    } catch (error) {
+      store.recordUsageEvent({ eventType: 'workspace_archive', source: '/api/workspace-projects/archive', success: 0, durationMs: Date.now() - t0, resultCount: 0, errorCode: classifyGeneralError(error) });
+      return sendJson(res, 400, { error: error.message || '项目归档失败' });
+    }
   }
   if (pathname === '/api/import' && method === 'POST') {
+    const t0 = Date.now();
     try {
       const body = await parseJsonBody(req);
-      if (!Array.isArray(body.notes)) return sendJson(res, 400, { error: '导入文件缺少 notes 数组' });
-      if (body.notes.length > 150) return sendJson(res, 400, { error: '单次最多导入 150 条笔记' }); // [P1-T2]
+      if (!Array.isArray(body.notes)) {
+        store.recordUsageEvent({ eventType: 'snapshot_import', source: '/api/import', success: 0, durationMs: Date.now() - t0, resultCount: 0, errorCode: 'validation' });
+        return sendJson(res, 400, { error: '导入文件缺少 notes 数组' });
+      }
+      if (body.notes.length > 150) {
+        store.recordUsageEvent({ eventType: 'snapshot_import', source: '/api/import', success: 0, durationMs: Date.now() - t0, resultCount: 0, errorCode: 'validation' });
+        return sendJson(res, 400, { error: '单次最多导入 150 条笔记' });
+      }
       const now = new Date().toISOString();
       const fallbackProjectId = data.projects[0]?.id || 'personal-vault';
-      // [P1-T2] schema 校验：每条必须有 title/content 字符串字段；复用 batch 字段白名单
       const notes = body.notes.map((item, index) => {
         if (typeof item.title !== 'string' || typeof item.content !== 'string') throw new Error(`笔记 ${index + 1} 缺少 title/content 字符串字段`);
         return sanitizeNoteInput(item, index, data, fallbackProjectId, now);
       });
-      // [P3-T1] SQLite 为数据源，无需备份 JSON；saveData 走事务
       const imported = { projects: Array.isArray(body.projects) && body.projects.length ? body.projects : data.projects, notes, categories: Array.isArray(body.categories) ? body.categories : data.categories };
       saveData(imported);
-      store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'import', ip: req.socket.remoteAddress, detail: `notes=${imported.notes.length}` }); // [P3-T2]
+      store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'import', ip: req.socket.remoteAddress, detail: `notes=${imported.notes.length}` });
+      store.recordUsageEvent({ eventType: 'snapshot_import', source: '/api/import', projectId: fallbackProjectId, success: 1, durationMs: Date.now() - t0, resultCount: imported.notes.length });
       return sendJson(res, 200, { success: true, notes: imported.notes.length });
-    } catch (error) { return sendJson(res, 400, { error: error.message || 'Invalid JSON' }); }
+    } catch (error) {
+      store.recordUsageEvent({ eventType: 'snapshot_import', source: '/api/import', success: 0, durationMs: Date.now() - t0, resultCount: 0, errorCode: classifyGeneralError(error) });
+      return sendJson(res, 400, { error: error.message || 'Invalid JSON' });
+    }
   }
   if (pathname === '/api/onboarding' && method === 'GET') {
     const requestedId = query.project || '';
@@ -2064,7 +2218,7 @@ async function maybeTriggerArchiveProposal() {
       const result = await callConfiguredModel(data, settings.activeConnectionId, [
         { role: 'system', content: '判断以下会话摘要是否包含值得长期保存的决策/SOP/研究结论。输出严格 JSON：{"shouldArchive":true|false,"kind":"决策|SOP|项目背景|研究|知识","title":"","summary":"","suggestedTags":[""]}。无价值时 shouldArchive=false。不要编造未在摘要中出现的内容。' },
         { role: 'user', content: `会话最近 5 条查询：\n${sessionSummary}` }
-      ], { json: true, maxTokens: 600, temperature: 0.1 });
+      ], { source: 'archive_trigger_check', projectId, json: true, maxTokens: 600, temperature: 0.1 });
       const cleaned = result.content.replace(/^```json\s*|```$/g, '').trim();
       try { Object.assign(proposal, JSON.parse(cleaned)); } catch { proposal.shouldArchive = false; proposal.parseError = '模型未返回有效 JSON'; }
     } catch (error) {
