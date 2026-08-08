@@ -1290,6 +1290,9 @@ function parseMultipartImport(buffer, contentType) {
 }
 
 function serveStatic(req, res, pathname) {
+  if (pathname.startsWith('/api/')) {
+    return sendJson(res, 404, { error: 'API route not found', path: pathname });
+  }
   const requested = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
   const filePath = path.resolve(PUBLIC_DIR, requested);
   if (!filePath.startsWith(PUBLIC_DIR + path.sep) && filePath !== path.join(PUBLIC_DIR, 'index.html')) {
@@ -1539,10 +1542,10 @@ const server = http.createServer(async (req, res) => {
     } catch (error) { return sendJson(res, 400, { error: error.message || '评测套件失败' }); }
   }
   if (pathname === '/api/ask' && method === 'GET') {
-    const project = data.projects.find(item => item.id === query.project);
+    const projectId = resolveCompatProjectId(data, query.project, '/api/ask', req);
     const mode = ['keyword', 'vector', 'hybrid'].includes(query.mode) ? query.mode : 'hybrid';
-    const retrieval = await hybridRetrieve(data, query.q, query.project, query.limit || 3, mode, { source: '/api/ask' });
-    recordRetrievalEvent(query.q, retrieval.found, retrieval.confidence, query.project); // [P2-T5]
+    const retrieval = await hybridRetrieve(data, query.q, projectId, query.limit || 3, mode, { source: '/api/ask' });
+    recordRetrievalEvent(query.q, retrieval.found, retrieval.confidence, projectId);
     const confidence = retrieval.confidence;
     const found = retrieval.found;
     let answer;

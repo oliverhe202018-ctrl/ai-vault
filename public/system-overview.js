@@ -2,10 +2,27 @@
 // 系统总览首页模块：加载与渲染全库状况（不加载单项目全量 Markdown）
 
 (function () {
-  async function fetchJson(url) {
-    const res = await fetch(url);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return res.json();
+  async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 10000) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await fetch(url, {
+        ...options,
+        signal: controller.signal
+      });
+      const contentType = response.headers.get('content-type') || '';
+      const text = await response.text();
+
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}: ${text.slice(0, 160)}`);
+      }
+      if (!contentType.includes('application/json')) {
+        throw new Error(`Expected JSON but received ${contentType}: ${text.slice(0, 160)}`);
+      }
+      return JSON.parse(text);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   // 1. 全库概览 (Stats)
@@ -17,7 +34,7 @@
     if (!totalNotesEl) return;
 
     try {
-      const stats = await fetchJson('/api/system/stats');
+      const stats = await fetchJsonWithTimeout('/api/system/stats');
       totalNotesEl.textContent = (stats.totalNotes ?? 0).toLocaleString();
       totalProjectsEl.textContent = (stats.totalProjects ?? 0).toLocaleString();
       totalTagsEl.textContent = (stats.totalTags ?? 0).toLocaleString();
@@ -46,7 +63,7 @@
     const modelTarget = document.getElementById('sysModelContent');
 
     try {
-      const data = await fetchJson('/api/usage/summary');
+      const data = await fetchJsonWithTimeout('/api/usage/summary');
       const s = data.summary || {};
       const t = s.today || {};
       const d7 = s['7d'] || {};
@@ -192,7 +209,7 @@
     if (!target) return;
 
     try {
-      const data = await fetchJson('/api/usage/recent?limit=8');
+      const data = await fetchJsonWithTimeout('/api/usage/recent?limit=8');
       const events = data.events || [];
       if (!events.length) {
         target.innerHTML = '<div class="muted">暂无最近系统事件</div>';
@@ -230,7 +247,7 @@
     // Model health
     if (modelHealth) {
       try {
-        const data = await fetchJson('/api/model-config');
+        const data = await fetchJsonWithTimeout('/api/model-config');
         const active = data.connections?.find(c => c.id === data.activeConnectionId);
         if (active) {
           modelHealth.innerHTML = `<span style="color:#7ee2a8">✓ ${active.name || '已配置'}</span>`;
@@ -245,7 +262,7 @@
     // Index health
     if (indexHealth) {
       try {
-        const data = await fetchJson('/api/index');
+        const data = await fetchJsonWithTimeout('/api/index');
         const vReady = data.vectorStatus === 'ready';
         indexHealth.innerHTML = `<span style="color:${vReady ? '#7ee2a8' : '#ffb36b'}">${vReady ? '✓ 向量就绪' : '索引正常 (向量未就绪)'} · ${data.documents?.length || 0} 篇</span>`;
       } catch (err) {
@@ -256,7 +273,7 @@
     // Proposals health
     if (proposalHealth) {
       try {
-        const data = await fetchJson('/api/archive/proposals');
+        const data = await fetchJsonWithTimeout('/api/archive/proposals');
         const count = (data.proposals || []).length;
         proposalHealth.innerHTML = `<span>${count} 条草稿待处理</span>`;
       } catch (err) {
