@@ -17,6 +17,32 @@ const freshnessScan = require('./freshness-scan');
 
 const PORT = process.env.PORT || 3000;
 const PUBLIC_DIR = path.join(__dirname, 'public');
+
+// [DIAG] 启动诊断日志 - 记录 server.js 的真实启动来源
+const DIAG_LOG_DIR = path.join(__dirname, 'logs');
+const DIAG_LOG_PATH = path.join(DIAG_LOG_DIR, 'server-diag.log');
+try {
+  if (!fs.existsSync(DIAG_LOG_DIR)) fs.mkdirSync(DIAG_LOG_DIR, { recursive: true });
+  const diagData = {
+    t: new Date().toISOString(),
+    pid: process.pid,
+    ppid: process.ppid,
+    execPath: process.execPath,
+    argv: process.argv,
+    cwd: process.cwd(),
+    port: PORT,
+    stage: 'startup'
+  };
+  // 尝试获取 commit hash（从 git 命令获取）
+  const { execSync } = require('child_process');
+  try {
+    const hash = execSync('git rev-parse --short HEAD', { cwd: __dirname, stdio: ['pipe', 'pipe', 'ignore'], timeout: 3000 }).toString().trim();
+    diagData.commit = hash;
+  } catch (_) { diagData.commit = 'unknown'; }
+  // 安全写入（不记录 token/env 正文）
+  const diagLine = JSON.stringify(diagData) + '\n';
+  fs.appendFileSync(DIAG_LOG_PATH, diagLine, 'utf8');
+} catch (_) { /* 诊断写入失败不影响服务 */ }
 const SESSION_INBOX_DIR = path.join(__dirname, 'session-inbox');
 // [P3-T1] DATA_FILE/INDEX_FILE/SECRETS_FILE/ARCHIVE/MCP_EVENTS/SYNC_STATE 常量全部移入 store.js
 const ARCHIVE_IDLE_THRESHOLD_MS = 10 * 60 * 1000;   // [P2-T5] 10 分钟空闲触发
