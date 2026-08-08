@@ -81,16 +81,27 @@ function getDb() {
 function migrateSchema(conn = getDb()) {
   // [P3-T2] 重试包装：SQLite 在并发启动时可能锁表，busy_timeout=5000ms 已设
   // 但 ALTER TABLE 等写操作仍可能触发 SQLITE_BUSY，加 3 次指数退避重试
+  // 支持两种调用方式：
+  // 1. SQL 字符串：execWithRetry('CREATE TABLE ...', 'label')
+  // 2. 函数回调：execWithRetry(() => transaction.immediate(), 'label')
   const maxAttempts = 3;
   const baseDelayMs = 1000;
-  function execWithRetry(sql, label) {
+  function execWithRetry(operation, label) {
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
-        conn.exec(sql);
+        if (typeof operation === 'function') {
+          operation();
+        } else if (typeof operation === 'string') {
+          conn.exec(operation);
+        } else {
+          throw new TypeError(
+            `Unsupported migration operation type for ${label}: ${typeof operation}`
+          );
+        }
         return;
       } catch (e) {
         if (attempt === maxAttempts) throw e;
-        if (e.code !== 'SQLITE_BUSY') throw e;
+        if (e.code !== 'SQLITE_BUSY' && e.code !== 'SQLITE_LOCKED') throw e;
         const delay = baseDelayMs * attempt;
         console.warn(`[AI Vault] migrateSchema: ${label} blocked (attempt ${attempt}/${maxAttempts}), retrying in ${delay}ms`);
         // busy-wait sleep via sync I/O (no external dep)
