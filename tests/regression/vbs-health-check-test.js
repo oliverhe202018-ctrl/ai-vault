@@ -67,8 +67,10 @@ async function runTests() {
   console.log('【Test 1】启动 server.js 并验证健康检查');
   let serverProc = null;
   try {
+    // 使用当前运行的 Node（确保 ABI 兼容）
+    const nodePath = process.execPath;
     serverProc = spawn(
-      'C:\\Program Files\\nodejs\\node.exe',
+      nodePath,
       [path.join(AI_VAULT_ROOT, 'server.js')],
       {
         env: {
