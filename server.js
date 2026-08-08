@@ -1923,6 +1923,51 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { success: true, confirmed: true, proposal: store.getArchiveProposal(proposal.id) });
     } catch (error) { return sendJson(res, 400, { error: error.message || 'Onboarding confirmation failed' }); }
   }
+  if (pathname === '/api/system/stats' && method === 'GET') {
+    const totalNotes = data.notes.length;
+    const totalProjects = data.projects.length;
+    const tagsSet = new Set();
+    const kindsSet = new Set();
+    const categoriesSet = new Set();
+    data.notes.forEach(note => {
+      (note.tags || []).forEach(t => { if (t) tagsSet.add(t); });
+      if (note.kind) kindsSet.add(note.kind);
+      if (note.category) categoriesSet.add(note.category);
+    });
+
+    const projectStats = data.projects.map(p => {
+      const pNotes = data.notes.filter(n => (n.projectId || 'personal-vault') === p.id);
+      let latestUpdate = p.updatedAt || p.createdAt || null;
+      pNotes.forEach(n => {
+        const t = n.updatedAt || n.createdAt;
+        if (t && (!latestUpdate || t > latestUpdate)) latestUpdate = t;
+      });
+      return {
+        id: p.id,
+        name: p.name,
+        description: p.description || '',
+        noteCount: pNotes.length,
+        updatedAt: latestUpdate
+      };
+    });
+
+    const communityCounts = {};
+    ['项目背景', '决策', 'SOP', '研究', '知识'].forEach(k => communityCounts[k] = 0);
+    data.notes.forEach(n => {
+      const k = n.kind || '知识';
+      communityCounts[k] = (communityCounts[k] || 0) + 1;
+    });
+
+    return sendJson(res, 200, {
+      totalNotes,
+      totalProjects,
+      totalTags: tagsSet.size,
+      totalKinds: kindsSet.size,
+      totalCategories: categoriesSet.size,
+      projectStats,
+      communityCounts
+    });
+  }
   if (pathname === '/api/projects' && method === 'GET') return sendJson(res, 200, { projects: data.projects });
   if (pathname === '/api/projects' && method === 'POST') {
     try {
