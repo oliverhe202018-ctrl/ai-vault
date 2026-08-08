@@ -1377,9 +1377,14 @@ const server = http.createServer(async (req, res) => {
       console.log(`[vault] ${method} ${pathname} → ${res.statusCode} ${ms.toFixed(1)}ms (token=${tokenTag} ip=${req.socket.remoteAddress})`);
     });
   }
-  // [P1-T1] CORS 收紧：仅允许无 Origin（本地 curl/MCP）或 localhost/null；TLS 下额外允许
+  // [P1-T1] CORS 收紧：仅允许无 Origin（本地 curl/MCP）或 localhost/null/127.0.0.1
   const origin = req.headers.origin;
-  const allowedOrigin = !origin || origin === 'null' || origin === `http://localhost:${PORT}` || origin === `https://localhost:${PORT}` || (USE_TLS && origin === `https://${BIND_HOST}:${PORT}`);
+  const allowedOrigin = !origin || origin === 'null' ||
+    origin === `http://localhost:${PORT}` ||
+    origin === `https://localhost:${PORT}` ||
+    origin === `http://127.0.0.1:${PORT}` ||
+    origin === `https://127.0.0.1:${PORT}` ||
+    (USE_TLS && origin === `https://${BIND_HOST}:${PORT}`);
   res.setHeader('Access-Control-Allow-Origin', allowedOrigin ? (origin || (USE_TLS ? `https://localhost:${PORT}` : `http://localhost:${PORT}`)) : 'null');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-vault-token');
