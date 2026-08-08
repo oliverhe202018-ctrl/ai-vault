@@ -23,9 +23,8 @@ const startupFolder = path.join(
 
 console.log('=== AI Vault Auto-Start Setup ===\n');
 
-// 确保 Node 路径是标准安装路径（非 Hermes 内嵌 node）
-const standardNodePath = 'C:\\Program Files\\nodejs\\node.exe';
-const effectiveNodePath = fs.existsSync(standardNodePath) ? standardNodePath : nodePath;
+// 使用当前运行 setup-autostart.js 的 Node 版本（确保 ABI 兼容）
+const effectiveNodePath = nodePath;
 
 // 创建 VBS 启动脚本（带健康检查、PID 追踪、日志）
 const vbsPath = path.join(startupFolder, 'AI-Vault-Server.vbs');
