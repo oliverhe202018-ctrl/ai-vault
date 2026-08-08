@@ -124,6 +124,16 @@
 - [ ] Git 私有远端仓库双端同步实测
 - [ ] Open WebUI 导入 Function 实测
 
+
+## 遗留事项
+
+### 待联调（需外部凭据）
+
+- [ ] TLS 证书配置与 HTTPS 实测（scripts/gen-cert.ps1 已备）
+- [ ] Discord BOT_TOKEN 创建应用并实测 slash 命令
+- [ ] Git 私有远端仓库双端同步实测
+- [ ] Open WebUI 导入 Function 实测
+
 ### 改进与修复
 
 - [x] 🔧 suggested 边过多（17,931 条）：已实施每节点 Top-5 并集截断，fixture 测试 72 条（降幅 99.6%），explicit/semantic 不受影响（2026-08-03）
@@ -131,6 +141,7 @@
 - [x] 🧹 url.parse() DEP0169 警告：server.js 改用 new URL(req.url, 'http://localhost')（2026-08-03）
 - [x] 🧹 删除遗留的一次性脚本 migrate_to_d_project.bat；migrate_to_sqlite.js 保留但从 package.json scripts 移除快捷命令（2026-08-03）
 - [ ] 🧪 test-kind-tier-migration.js 对活库笔记总数（1086/1020/17）做硬编码断言，数据变动后漂移误报"回归失败"；应改为相对关系断言（三个分层数量之和=总数、permanent 数量在合理区间等）（2026-08-06 记录）
+- [ ] ⚡ 向量检索首次请求冷启动热身耗时（约 17 秒）：向量索引首次载入内存为一次性成本，若服务频繁重启会被用户感知；后续可考虑在服务启动时后台异步预热向量索引（`vectorStore.seed` / `embedder.embed`），避免阻塞用户首条检索请求。（2026-08-08 记录）
 
 ### 维护与评估（2026-08-03）
 
@@ -148,13 +159,6 @@
 | 事项 | 状态 | 说明 |
 |------|------|------|
 | package-lock.json 异常变更 | ⚠️ 已恢复 | 触发源未知，与本轮任务无关，已通过 `git checkout` 恢复干净；npm ls 校验通过 |
-| Live Map 渲染性能 | ✅ 阶段一完成 | 边分级显示（suggested 默认隐藏）+ 视口裁剪已实施；方向 1/4/5/6 待后续 |
-
-## 审查问题 → 任务映射（全部解决）
-
-| 严重度 | 问题 | 状态 |
-|--------|------|------|
-| 🔴 | CORS `*` 零认证 | ✅ Phase 1 P0 |
 | 🔴 | 非原子写入 | ✅ Phase 1 P0 |
 | 🟠 | CJK 分词失效 | ✅ Phase 1 P0 |
 | 🟠 | 索引缺 tf/df | ✅ Phase 1 P0 |
