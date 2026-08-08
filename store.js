@@ -100,7 +100,10 @@ function migrateSchema(conn = getDb()) {
         }
         return;
       } catch (e) {
-        if (attempt === maxAttempts) throw e;
+        if (attempt === maxAttempts) {
+          e.message = `[${label}] ${e.message}`;
+          throw e;
+        }
         if (e.code !== 'SQLITE_BUSY' && e.code !== 'SQLITE_LOCKED') throw e;
         const delay = baseDelayMs * attempt;
         console.warn(`[AI Vault] migrateSchema: ${label} blocked (attempt ${attempt}/${maxAttempts}), retrying in ${delay}ms`);

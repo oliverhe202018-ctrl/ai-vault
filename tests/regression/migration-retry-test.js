@@ -9,22 +9,28 @@
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
-const os = require('os');
 
 const Database = require('better-sqlite3');
 
-// 临时数据库路径（在 node_modules 内，确保能解析 better-sqlite3）
-const TEST_DIR = path.join(__dirname, '..', 'node_modules', '.tmp-test-db');
-if (!fs.existsSync(TEST_DIR)) {
-  fs.mkdirSync(TEST_DIR, { recursive: true });
+// 临时数据库路径（使用 unique ID 避免冲突）
+const TEST_ID = Date.now();
+const TEST_DB = path.join(__dirname, `.tmp-test-db-${TEST_ID}.db`);
+
+// 确保清理函数
+function cleanup() {
+  try {
+    if (fs.existsSync(TEST_DB)) fs.unlinkSync(TEST_DB);
+    if (fs.existsSync(`${TEST_DB}-wal`)) fs.unlinkSync(`${TEST_DB}-wal`);
+    if (fs.existsSync(`${TEST_DB}-shm`)) fs.unlinkSync(`${TEST_DB}-shm`);
+  } catch (e) {
+    // 忽略清理错误
+  }
 }
 
-const TEST_DB = path.join(TEST_DIR, `vault-test-retry-${Date.now()}.db`);
-
-// 清理旧测试文件
-for (const f of [TEST_DB, `${TEST_DB}-wal`, `${TEST_DB}-shm`]) {
-  if (fs.existsSync(f)) fs.unlinkSync(f);
-}
+// 注册清理
+process.on('exit', cleanup);
+process.on('SIGINT', () => { cleanup(); process.exit(1); });
+process.on('uncaughtException', (e) => { cleanup(); console.error(e); process.exit(1); });
 
 console.log('=== execWithRetry 真实执行路径测试 ===\n');
 console.log(`测试数据库: ${TEST_DB}\n`);
@@ -45,7 +51,7 @@ function runTest(name, testFn) {
   }
 }
 
-// 复制 execWithRetry 实现到测试中
+// 复制 execWithRetry 实现（与 store.js 保持一致）
 function createExecWithRetry(db) {
   const maxAttempts = 3;
   const baseDelayMs = 10;
@@ -64,7 +70,10 @@ function createExecWithRetry(db) {
         }
         return;
       } catch (e) {
-        if (attempt === maxAttempts) throw e;
+        if (attempt === maxAttempts) {
+          e.message = `[${label}] ${e.message}`;
+          throw e;
+        }
         if (e.code !== 'SQLITE_BUSY' && e.code !== 'SQLITE_LOCKED') throw e;
         const delay = baseDelayMs * attempt;
         console.warn(`[TEST] ${label} blocked (attempt ${attempt}/${maxAttempts}), retrying`);
@@ -147,7 +156,7 @@ runTest('测试 3: callback 持续失败，达到最大次数', () => {
   
   assert.strictEqual(callCount, 3, `should attempt 3 times, got ${callCount}`);
   assert.ok(errorCaught, 'should throw error after max attempts');
-  assert.ok(errorCaught.message.includes('test_persistent_busy'), 'error should contain label');
+  assert.ok(errorCaught.message.includes('test_persistent_busy'), `error should contain label, got: ${errorCaught.message}`);
   db.close();
 });
 
@@ -175,7 +184,7 @@ runTest('测试 4: SQL 字符串持续失败，达到最大次数', () => {
   
   assert.strictEqual(callCount, 3, `should attempt 3 times, got ${callCount}`);
   assert.ok(errorCaught, 'should throw error after max attempts');
-  assert.ok(errorCaught.message.includes('test_sql_busy'), 'error should contain label');
+  assert.ok(errorCaught.message.includes('test_sql_busy'), `error should contain label, got: ${errorCaught.message}`);
   db.close();
 });
 
@@ -193,7 +202,7 @@ runTest('测试 5: 无效类型传入，抛出 TypeError', () => {
   }
   
   assert.ok(errorCaught instanceof TypeError, 'should throw TypeError');
-  assert.ok(errorCaught.message.includes('test_invalid'), 'error should contain label');
+  assert.ok(errorCaught.message.includes('test_invalid'), `error should contain label, got: ${errorCaught.message}`);
   db.close();
 });
 
@@ -285,17 +294,15 @@ runTest('测试 8: 空临时数据库可完成完整迁移', () => {
     CREATE INDEX IF NOT EXISTS idx_notes_project ON notes(project_id)
   `, 'idx_notes_project');
   
-  const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all();
-  const tableNames = tables.map(t => t.name).sort();
+  const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all();
+  const tableNames = tables.map(t => t.name);
   
-  assert.deepStrictEqual(tableNames, ['chunks', 'notes', 'projects'], 'all tables should be created');
+  assert.deepStrictEqual(tableNames, ['chunks', 'notes', 'projects'], `expected [chunks, notes, projects], got: ${JSON.stringify(tableNames)}`);
   db.close();
 });
 
-// 清理测试文件
-for (const f of [TEST_DB, `${TEST_DB}-wal`, `${TEST_DB}-shm`]) {
-  if (fs.existsSync(f)) fs.unlinkSync(f);
-}
+// 清理
+cleanup();
 
 // 汇总结果
 console.log('=== 测试汇总 ===');
