@@ -176,9 +176,9 @@ WshShell.Environment("Process")("NODE_ENV") = "production"
 WshShell.CurrentDirectory = workingDir
 WshShell.Run """" & nodePath & """ """ & serverPath & """", 0, False
 
-' Step 5: Poll health check (up to 30 seconds)
+' Step 5: Poll health check (up to 120 seconds; server.js startup can exceed 60s during vector reindex)
 started = False
-For i = 1 To 30
+For i = 1 To 120
     WScript.Sleep 1000
     If IsServerHealthy() Then
         ' Get new PID from port
@@ -203,7 +203,7 @@ If Not started Then
         newPid = GetPort3000PID()
         LogMsg "WARNING: Port 3000 listening but health check failed (PID=" & newPid & ")"
     Else
-        LogMsg "FAILED: Server did not become healthy within 30 seconds"
+        LogMsg "FAILED: Server did not become healthy within 120 seconds"
     End If
 End If
 
@@ -231,7 +231,7 @@ if (fs.existsSync(vbsPath)) {
   console.log('  - PID tracking: verifies server.js in PID file');
   console.log('  - Port conflict: logs but does not kill');
   console.log('  - Working dir: explicit D:\\project\\ai-vault');
-  console.log('  - Timeout: polls /api/health for 30s');
+  console.log('  - Timeout: polls /api/health for 120s (longer than vector reindex)');
   console.log('');
   console.log('To disable: delete the VBS file from the Startup folder.');
   console.log('Service URL: http://127.0.0.1:3000');
