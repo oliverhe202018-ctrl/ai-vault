@@ -1029,13 +1029,26 @@ function initTokens() {
   const conn = getDb();
   const count = conn.prepare('SELECT COUNT(*) AS n FROM tokens WHERE revoked=0').get().n;
   if (count > 0) {
-    // 已有 token，尝试从文件读取并返回（用于前端注入）
-    try {
-      const saved = require('fs').readFileSync(TOKEN_FILE, 'utf8').trim();
-      if (saved && saved.length >= 32) return saved;
-    } catch (e) { /* ignore */ }
+    // 已有 token，从数据库获取第一个 admin token 的 hash
+    const adminToken = conn.prepare("SELECT token_hash FROM tokens WHERE scope='admin' AND revoked=0 ORDER BY created_at DESC LIMIT 1").get();
+    if (adminToken) {
+      // 尝试从文件读取（可能已保存明文）
+      try {
+        const saved = require('fs').readFileSync(TOKEN_FILE, 'utf8').trim();
+        if (saved && saved.length >= 32) {
+          const savedHash = hashToken(saved);
+          if (savedHash === adminToken.token_hash) {
+            return saved; // 文件中的 token 有效
+          }
+          // 文件中的 token 无效，清空文件
+          try { require('fs').unlinkSync(TOKEN_FILE); } catch (e) { /* ignore */ }
+        }
+      } catch (e) { /* ignore */ }
+      return null; // 文件不存在或无效，需要用户手动配置
+    }
     return null;
   }
+  // 首次启动，生成新 token
   const plaintext = crypto.randomBytes(20).toString('hex');
   const id = 'tok-' + Date.now();
   conn.prepare('INSERT INTO tokens (id,name,token_hash,scope,created_at) VALUES (?,?,?,?,?)')
