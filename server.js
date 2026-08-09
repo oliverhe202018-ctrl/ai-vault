@@ -85,9 +85,9 @@ const KNOWLEDGE_TEMPLATES = {
   '知识': '# 知识：\n\n## 核心结论\n\n## 适用条件\n\n## 示例\n\n## 关联\n'
 };
 
-// [P3-T2] 多 token 管理：启动时若 tokens 表为空，生成一个 admin token 打印到控制台
-const BOOTSTRAP_TOKEN = store.initTokens();
-if (BOOTSTRAP_TOKEN) console.log(`[AI Vault] admin token (首次显示，请保存): ${BOOTSTRAP_TOKEN}`);
+// [SIMPLIFIED] 固定 token 启动日志
+const VAULT_TOKEN = store.initTokens();
+console.log(`[AI Vault] token: ${VAULT_TOKEN}`);
 
 function defaultData() {
   return {
@@ -1397,6 +1397,12 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { ok: true, service: 'ai-vault' });
   }
 
+  // [UX] 无认证 token 暴露端点：供本机浏览器自动填充 UI（仅返回明文 token，无其他数据）
+  if (pathname === '/api/vault-token' && method === 'GET') {
+    const token = store.getTokenPlaintext();
+    return sendJson(res, token ? 200 : 404, token ? { token } : { error: 'no token' });
+  }
+
   if (pathname.startsWith('/api/')) {
     const token = req.headers['x-vault-token'];
     authInfo = store.findTokenByValue(token);
@@ -2473,8 +2479,7 @@ const listener = () => {
   const proto = USE_TLS ? 'https' : 'http';
   const host = BIND_HOST === '0.0.0.0' ? 'localhost' : BIND_HOST;
   console.log(`[AI Vault] running at ${proto}://${host}:${PORT} (bind=${BIND_HOST}, tls=${USE_TLS})`);
-  if (BOOTSTRAP_TOKEN) console.log(`[AI Vault] admin token 已生成（见上方）`);
-  else console.log(`[AI Vault] token 管理见 /api/tokens（需 admin scope）`);
+  console.log(`[AI Vault] token: ${VAULT_TOKEN}`);
   console.log(`[AI Vault] embedder status: ${embedder.getStatus().status}`); // [P2-T1]
   console.log(`[AI Vault] vector backend: ${vectorStore.getStatus().backend} (chunks=${vectorStore.getStatus().chunkCount})`); // [P2-T1]
   maybeRunDailySync();
