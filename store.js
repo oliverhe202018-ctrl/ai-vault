@@ -1022,14 +1022,28 @@ function saveSecrets(secrets) {
 function hashToken(plaintext) {
   return crypto.createHash('sha256').update(String(plaintext)).digest('hex');
 }
+
+const TOKEN_FILE = require('path').join(__dirname, '.vault-token');
+
 function initTokens() {
   const conn = getDb();
   const count = conn.prepare('SELECT COUNT(*) AS n FROM tokens WHERE revoked=0').get().n;
-  if (count > 0) return null;
-  const plaintext = crypto.randomBytes(16).toString('hex');
+  if (count > 0) {
+    // 已有 token，尝试从文件读取并返回（用于前端注入）
+    try {
+      const saved = require('fs').readFileSync(TOKEN_FILE, 'utf8').trim();
+      if (saved && saved.length >= 32) return saved;
+    } catch (e) { /* ignore */ }
+    return null;
+  }
+  const plaintext = crypto.randomBytes(20).toString('hex');
   const id = 'tok-' + Date.now();
   conn.prepare('INSERT INTO tokens (id,name,token_hash,scope,created_at) VALUES (?,?,?,?,?)')
     .run(id, 'admin', hashToken(plaintext), 'admin', new Date().toISOString());
+  // 保存明文到文件供前端读取
+  try {
+    require('fs').writeFileSync(TOKEN_FILE, plaintext, 'utf8');
+  } catch (e) { /* ignore */ }
   return plaintext; // 仅此一次返回明文
 }
 function findTokenByValue(plaintext) {
