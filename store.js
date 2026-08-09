@@ -1028,26 +1028,42 @@ const TOKEN_FILE = require('path').join(__dirname, '.vault-token');
 function initTokens() {
   const conn = getDb();
   const count = conn.prepare('SELECT COUNT(*) AS n FROM tokens WHERE revoked=0').get().n;
-  if (count > 0) {
-    // 已有 token，从数据库获取第一个 admin token 的 hash
-    const adminToken = conn.prepare("SELECT token_hash FROM tokens WHERE scope='admin' AND revoked=0 ORDER BY created_at DESC LIMIT 1").get();
-    if (adminToken) {
-      // 尝试从文件读取（可能已保存明文）
-      try {
-        const saved = require('fs').readFileSync(TOKEN_FILE, 'utf8').trim();
-        if (saved && saved.length >= 32) {
-          const savedHash = hashToken(saved);
-          if (savedHash === adminToken.token_hash) {
-            return saved; // 文件中的 token 有效
-          }
-          // 文件中的 token 无效，清空文件
-          try { require('fs').unlinkSync(TOKEN_FILE); } catch (e) { /* ignore */ }
-        }
-      } catch (e) { /* ignore */ }
-      return null; // 文件不存在或无效，需要用户手动配置
+
+  // 检查是否有有效的 admin token 在数据库中
+  const adminToken = conn.prepare("SELECT token_hash FROM tokens WHERE scope='admin' AND revoked=0 ORDER BY created_at DESC LIMIT 1").get();
+
+  if (adminToken) {
+    // 已有 admin token，检查 .vault-token 文件
+    let savedToken = null;
+    try {
+      savedToken = require('fs').readFileSync(TOKEN_FILE, 'utf8').trim();
+    } catch (e) { /* 文件不存在 */ }
+
+    if (savedToken && savedToken.length >= 32) {
+      // 验证保存的 token 是否匹配数据库中的 hash
+      const savedHash = hashToken(savedToken);
+      if (savedHash === adminToken.token_hash) {
+        return savedToken; // 有效，直接返回
+      }
+      // hash 不匹配，删除无效文件
+      try { require('fs').unlinkSync(TOKEN_FILE); } catch (e) { /* ignore */ }
     }
-    return null;
+
+    // 文件不存在或无效，生成新 token 并保存
+    const plaintext = crypto.randomBytes(20).toString('hex');
+    const id = 'tok-' + Date.now();
+    conn.prepare('INSERT INTO tokens (id,name,token_hash,scope,created_at) VALUES (?,?,?,?,?)')
+      .run(id, 'browser-auto', hashToken(plaintext), 'admin', new Date().toISOString());
+    // 吊销旧的 admin token
+    conn.prepare("UPDATE tokens SET revoked=1 WHERE scope='admin' AND revoked=0 AND id != ?")
+      .run(id);
+    // 保存明文到文件
+    try {
+      require('fs').writeFileSync(TOKEN_FILE, plaintext, 'utf8');
+    } catch (e) { /* ignore */ }
+    return plaintext;
   }
+
   // 首次启动，生成新 token
   const plaintext = crypto.randomBytes(20).toString('hex');
   const id = 'tok-' + Date.now();
