@@ -1594,6 +1594,16 @@ const server = http.createServer(async (req, res) => {
     });
   }
 
+  if (pathname === '/api/notes' && method === 'GET' && query.summary === '1') {
+    return sendJson(res, 200, store.getNotesSummary(String(query.project || '').trim()));
+  }
+
+  // The first page only needs an empty inbox placeholder.  Generating archive
+  // suggestions requires a full graph and is deferred to the Inbox view.
+  if (pathname === '/api/inbox' && method === 'GET' && query.summary === '1') {
+    return sendJson(res, 200, { suggestions: [], deferred: true });
+  }
+
   const tLoad0 = Date.now();
   const data = loadData();
   const loadDataMs = Date.now() - tLoad0;

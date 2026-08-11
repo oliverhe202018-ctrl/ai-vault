@@ -512,6 +512,53 @@ function getIndexSummary() {
   };
 }
 
+// First-page note metadata.  Keep content and relationship generation out of
+// the startup path; full note bodies remain available from GET /api/notes/:id.
+function getNotesSummary(requestedProjectId) {
+  const conn = getDb();
+  const projects = conn.prepare('SELECT * FROM projects ORDER BY created_at').all().map(rowToProject);
+  const projectId = projects.some(project => project.id === requestedProjectId)
+    ? requestedProjectId
+    : (projects.find(project => project.id === 'personal-vault')?.id || projects[0]?.id || 'personal-vault');
+  const notes = conn.prepare(`
+    SELECT id, project_id, title, kind, category, tags_json, source, bytes, hash,
+           pin, hit_count, last_hit_at, created_at, updated_at, valid_from, valid_until,
+           supersedes_id, kind_tier, merged_to
+    FROM notes
+    WHERE project_id=?
+    ORDER BY datetime(updated_at) DESC
+  `).all(projectId).map(row => ({
+    id: row.id,
+    projectId: row.project_id,
+    title: row.title,
+    kind: row.kind || '知识',
+    category: row.category || '未分类',
+    tags: parseJson(row.tags_json, []),
+    source: row.source || '',
+    bytes: Number(row.bytes || 0),
+    hash: row.hash || '',
+    pin: row.pin === 1,
+    hitCount: Number(row.hit_count || 0),
+    lastHitAt: row.last_hit_at || null,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    validFrom: row.valid_from || null,
+    validUntil: row.valid_until || null,
+    supersedesId: row.supersedes_id || null,
+    kindTier: row.kind_tier || 'literature',
+    mergedTo: row.merged_to || null,
+    contentOmitted: true
+  }));
+  const categories = conn.prepare('SELECT name FROM categories ORDER BY name').all().map(row => row.name);
+  return {
+    projectId,
+    notes,
+    categories,
+    projects,
+    graph: { links: [], meta: { summary: true, explicit: 0, semantic: 0, suggested: 0, visibleLinks: 0, hiddenLinks: 0 } }
+  };
+}
+
 function rowToProject(row) {
   return {
     id: row.id,
@@ -1876,7 +1923,7 @@ function getTokenPlaintext() {
 
 module.exports = {
   DB_FILE, SECRETS_FILE, getDb, migrateSchema, hasVecSupport,
-  loadData, getIndexSummary, saveData, saveNote, deleteNote, getNote, mergeNote, findSimilarPermanent, recordRetrievalHits,
+  loadData, getIndexSummary, getNotesSummary, saveData, saveNote, deleteNote, getNote, mergeNote, findSimilarPermanent, recordRetrievalHits,
   saveLink, clearLinks, deleteLinksForNotes, listLinks,
   listChunks, listChunksBatch, saveChunkEmbedding, saveChunkEmbeddingVec, listVectorSyncFailures, checkVectorConsistency, searchVecKnn, deleteChunkEmbeddings, replaceChunks, getFirstChunkHashes,
   loadArchiveProposals, getArchiveProposal, getArchiveProposalByFingerprint, createArchiveProposal, saveArchiveProposal, saveArchiveProposals, deleteArchiveProposal, acceptArchiveProposal,
