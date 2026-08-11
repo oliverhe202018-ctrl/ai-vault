@@ -478,6 +478,40 @@ function loadData() {
   return { projects, notes, categories, proofRuns, modelSettings, syncSettings, rejectedLinks };
 }
 
+// Lightweight metadata for the Index page.  Deliberately avoids loading note
+// bodies, chunk text, or the full inverted index into the Node process.
+function getIndexSummary() {
+  const rows = getDb().prepare(`
+    SELECT n.id, n.project_id, n.title, n.kind, n.category, n.source,
+           n.bytes, n.hash, n.updated_at, COALESCE(c.chunk_count, 0) AS chunk_count
+    FROM notes n
+    LEFT JOIN (
+      SELECT note_id, COUNT(*) AS chunk_count
+      FROM chunks
+      GROUP BY note_id
+    ) c ON c.note_id = n.id
+    ORDER BY datetime(n.updated_at) DESC
+  `).all();
+  const documents = rows.map(row => ({
+    id: row.id,
+    projectId: row.project_id,
+    title: row.title,
+    kind: row.kind || '知识',
+    category: row.category || '未分类',
+    source: row.source || '',
+    bytes: Number(row.bytes || 0),
+    hash: row.hash || '',
+    updatedAt: row.updated_at,
+    chunkCount: Number(row.chunk_count || 0)
+  }));
+  return {
+    documents,
+    documentCount: documents.length,
+    chunkCount: documents.reduce((total, document) => total + document.chunkCount, 0),
+    generatedAt: new Date().toISOString()
+  };
+}
+
 function rowToProject(row) {
   return {
     id: row.id,
@@ -1842,7 +1876,7 @@ function getTokenPlaintext() {
 
 module.exports = {
   DB_FILE, SECRETS_FILE, getDb, migrateSchema, hasVecSupport,
-  loadData, saveData, saveNote, deleteNote, getNote, mergeNote, findSimilarPermanent, recordRetrievalHits,
+  loadData, getIndexSummary, saveData, saveNote, deleteNote, getNote, mergeNote, findSimilarPermanent, recordRetrievalHits,
   saveLink, clearLinks, deleteLinksForNotes, listLinks,
   listChunks, listChunksBatch, saveChunkEmbedding, saveChunkEmbeddingVec, listVectorSyncFailures, checkVectorConsistency, searchVecKnn, deleteChunkEmbeddings, replaceChunks, getFirstChunkHashes,
   loadArchiveProposals, getArchiveProposal, getArchiveProposalByFingerprint, createArchiveProposal, saveArchiveProposal, saveArchiveProposals, deleteArchiveProposal, acceptArchiveProposal,

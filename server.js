@@ -1577,6 +1577,23 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { healthy, initialization: { ...vectorInitializationState }, ...result });
   }
 
+  // The Index page only needs metadata.  Do this before loadData() so opening
+  // the page cannot deserialize every note body or build the full token index.
+  if (pathname === '/api/index' && method === 'GET' && query.summary === '1') {
+    const summary = store.getIndexSummary();
+    const embedStatus = embedder.getStatus();
+    const vecStatus = vectorStore.getStatus();
+    const vectorReady = vecStatus.backend !== 'none';
+    return sendJson(res, 200, {
+      ...summary,
+      vectorStatus: vectorReady ? (embedStatus.status === 'ready' ? 'ready' : 'deferred') : 'unavailable',
+      vectorBackend: vecStatus.backend,
+      vectorDimension: vecStatus.dimension,
+      vectorChunkCount: vecStatus.chunkCount,
+      embedderModel: embedStatus.model
+    });
+  }
+
   const tLoad0 = Date.now();
   const data = loadData();
   const loadDataMs = Date.now() - tLoad0;
