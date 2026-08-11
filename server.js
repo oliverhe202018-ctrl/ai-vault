@@ -1646,10 +1646,17 @@ const server = http.createServer(async (req, res) => {
     try {
       const body = await parseJsonBody(req);
       const projectId = resolveCompatProjectId(data, body.projectId, '/api/archive/proposals', req);
-      const proposal = { id: `prop-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`, ...body, projectId, createdAt: new Date().toISOString(), status: 'pending' };
-      const result = createArchiveProposal(proposal);
-      return sendJson(res, 201, { success: true, inserted: result.changes === 1, changes: result.changes, lastInsertRowid: result.lastInsertRowid, proposal });
-    } catch { return sendJson(res, 400, { error: 'Invalid JSON' }); }
+      const result = store.createOrReuseArchiveProposal({ ...body, projectId });
+      return sendJson(res, result.created ? 201 : 200, {
+        success: true,
+        created: result.created,
+        reused: result.reused,
+        inserted: result.created,
+        changes: result.created ? 1 : 0,
+        lastInsertRowid: result.lastInsertRowid || null,
+        proposal: result.proposal
+      });
+    } catch (e) { return sendJson(res, 400, { error: e.message || 'Invalid JSON' }); }
   }
   if (pathname.startsWith('/api/archive/proposals/') && method === 'DELETE') {
     const id = decodeURIComponent(pathname.slice('/api/archive/proposals/'.length));
@@ -2306,9 +2313,7 @@ async function maybeTriggerArchiveProposal() {
   const data = loadData();
   const settings = modelSettings(data);
   const projectId = lastRetrieve.projectId || 'personal-vault';
-  const timeWindow = Math.floor(Date.now() / ARCHIVE_TRIGGER_WINDOW_MS);
-  const fingerprint = crypto.createHash('sha256').update(`${projectId}|${recentQueries.join('\n')}|${timeWindow}`).digest('hex');
-  let proposal = { id: `prop-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`, source: idleTriggered ? 'idle' : 'no-save', triggerEvent: lastAny.tool, projectId, queries: recentQueries, createdAt: new Date().toISOString(), status: 'pending', fingerprint };
+  let proposal = { id: `prop-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`, source: idleTriggered ? 'idle' : 'no-save', triggerEvent: lastAny.tool, projectId, queries: recentQueries, createdAt: new Date().toISOString(), status: 'pending' };
   if (settings.activeConnectionId) {
     try {
       const result = await callConfiguredModel(data, settings.activeConnectionId, [
@@ -2333,7 +2338,7 @@ async function maybeTriggerArchiveProposal() {
     proposal.ruleBased = true;
   }
   if (proposal.shouldArchive) {
-    const result = store.createArchiveProposalIfAbsent(proposal);
+    const result = store.createOrReuseArchiveProposal(proposal);
     if (result.created) console.log(`[AI Vault] archive proposal created: ${proposal.title} (source=${proposal.source}, rowid=${result.lastInsertRowid})`);
     return result;
   }
@@ -2341,8 +2346,7 @@ async function maybeTriggerArchiveProposal() {
 }
 
 // [P1-T4] 服务端归档兜底 Trigger：不依赖 Agent 自觉，确定性判断
-// [P1-T4-fix] 仅由 60s 空闲巡检调用；触发条件可配置；fingerprint=SHA-256(projectId+规范化查询+时间窗口)，
-//             由 SQLite 唯一索引 + 事务保证去重；只写 pending 建议，绝不自动正式归档。
+// [P1-T4-fix] 仅由 60s 空闲巡检调用；触发条件可配置；fingerprint 稳定计算，由 SQLite 唯一索引 + 事务保证去重；只写 pending 建议。
 function archiveTriggerCheck(projectId) {
   if (!ARCHIVE_TRIGGER_ENABLED) return;
   const pid = projectId || 'personal-vault';
@@ -2357,8 +2361,6 @@ function archiveTriggerCheck(projectId) {
   if (Date.now() - lastRetrieveTime < ARCHIVE_TRIGGER_IDLE_MS) return; // 条件 3：空闲超过阈值
   // 规范化 recentQueries：去空白、小写、去重、排序，保证同会话语义等价查询得到同一 fingerprint
   const recentQueries = [...new Set(retrieveEvents.slice(-5).map(e => String(e.query || '').trim().toLowerCase()).filter(Boolean))].sort();
-  const timeWindow = Math.floor(Date.now() / ARCHIVE_TRIGGER_WINDOW_MS);
-  const fingerprint = crypto.createHash('sha256').update(`${pid}|${recentQueries.join('\n')}|${timeWindow}`).digest('hex');
   const proposal = {
     id: `prop-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
     source: 'auto-trigger', triggerEvent: 'retrieve', projectId: pid,
@@ -2366,10 +2368,9 @@ function archiveTriggerCheck(projectId) {
     shouldArchive: true, kind: '知识',
     title: `会话归档 · ${recentQueries[0]?.slice(0, 40) || '未命名'}`,
     summary: `基于服务端兜底触发的会话归档。查询关键词：\n${recentQueries.join('\n')}`,
-    suggestedTags: ['自动归档', '兜底触发'], ruleBased: true, fingerprint
+    suggestedTags: ['自动归档', '兜底触发'], ruleBased: true
   };
-  // 事务化插入：fingerprint 唯一索引冲突时返回 changes=0（同窗口重复建议被确定性抑制）
-  const created = store.createArchiveProposalIfAbsent(proposal);
+  const created = store.createOrReuseArchiveProposal(proposal);
   if (created.created) console.log(`[AI Vault] auto-trigger archive proposal: ${proposal.title} (rowid=${created.lastInsertRowid})`);
   return created;
 }

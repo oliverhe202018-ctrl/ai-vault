@@ -349,10 +349,16 @@ function migrateSchema(conn = getDb()) {
   `);
   const syncSettingsCols = conn.prepare('PRAGMA table_info(sync_settings)').all().map(c => c.name);
   if (!syncSettingsCols.includes('telemetry_enabled')) execWithRetry('ALTER TABLE sync_settings ADD COLUMN telemetry_enabled INTEGER DEFAULT 1', 'sync_settings.telemetry_enabled');
-  // [P1-T4-fix] 纯增量迁移：archive_queue 增加 fingerprint 列 + 部分唯一索引（NULL 不参与约束，兼容旧行）
+  // [P1-T4-fix] 纯增量迁移：archive_queue 增加 fingerprint 列、superseded_by 列 + partial unique index（仅约束 pending）
   const archiveQueueCols = conn.prepare('PRAGMA table_info(archive_queue)').all().map(c => c.name);
   if (!archiveQueueCols.includes('fingerprint')) execWithRetry('ALTER TABLE archive_queue ADD COLUMN fingerprint TEXT', 'archive_queue.fingerprint');
-  execWithRetry('CREATE UNIQUE INDEX IF NOT EXISTS idx_archive_queue_fingerprint ON archive_queue(fingerprint) WHERE fingerprint IS NOT NULL', 'idx_archive_queue_fingerprint');
+  if (!archiveQueueCols.includes('superseded_by')) execWithRetry('ALTER TABLE archive_queue ADD COLUMN superseded_by TEXT', 'archive_queue.superseded_by');
+  execWithRetry('DROP INDEX IF EXISTS idx_archive_queue_fingerprint', 'drop_legacy_archive_queue_fingerprint_idx');
+  try {
+    execWithRetry('CREATE UNIQUE INDEX IF NOT EXISTS idx_archive_queue_pending_fingerprint ON archive_queue(project_id, fingerprint) WHERE status = \'pending\' AND fingerprint IS NOT NULL', 'idx_archive_queue_pending_fingerprint');
+  } catch (e) {
+    console.warn('[AI Vault] Note: idx_archive_queue_pending_fingerprint creation deferred (duplicate pending proposals present). Run cleanup script first.');
+  }
   // [P2-T5-fix] 纯增量迁移：jobs 队列闭环字段（attempts/max_attempts/run_after/locked_at/last_error）
   const jobCols = conn.prepare('PRAGMA table_info(jobs)').all().map(c => c.name);
   if (!jobCols.includes('attempts')) execWithRetry('ALTER TABLE jobs ADD COLUMN attempts INTEGER DEFAULT 0', 'jobs.attempts');
@@ -807,9 +813,28 @@ function rowToArchiveProposal(r) {
     suggestedTags: parseJson(r.suggested_tags_json, []), projectId: r.project_id, source: r.source,
     triggerEvent: r.trigger_event, queries: parseJson(r.queries_json, []),
     shouldArchive: !!r.should_archive, createdAt: r.created_at, status: r.status,
-    fingerprint: r.fingerprint || null
+    fingerprint: r.fingerprint || null, supersededBy: r.superseded_by || null
   };
 }
+
+function calculateArchiveProposalFingerprint(proposal) {
+  if (!proposal) return null;
+  const norm = str => String(str || '').trim().replace(/\r\n|\r/g, '\n').replace(/[ \t]+/g, ' ');
+  const pid = norm(proposal.projectId || proposal.project_id || 'personal-vault');
+  const t = norm(proposal.title);
+  const s = norm(proposal.summary || proposal.content);
+  let q = '';
+  if (Array.isArray(proposal.queries)) {
+    q = proposal.queries.map(norm).filter(Boolean).sort().join('|');
+  } else if (proposal.queries_json) {
+    const parsed = parseJson(proposal.queries_json, []);
+    q = Array.isArray(parsed) ? parsed.map(norm).filter(Boolean).sort().join('|') : norm(proposal.queries_json);
+  } else {
+    q = norm(proposal.query);
+  }
+  return crypto.createHash('sha256').update(`${pid}\n${t}\n${s}\n${q}`).digest('hex');
+}
+
 function loadArchiveProposals(projectId) {
   const sql = projectId
     ? 'SELECT * FROM archive_queue WHERE status=? AND project_id=? ORDER BY datetime(created_at) DESC LIMIT 50'
@@ -820,8 +845,19 @@ function loadArchiveProposals(projectId) {
 function getArchiveProposal(id) {
   return rowToArchiveProposal(getDb().prepare('SELECT * FROM archive_queue WHERE id=?').get(id));
 }
-function getArchiveProposalByFingerprint(fingerprint) {
-  return rowToArchiveProposal(getDb().prepare('SELECT * FROM archive_queue WHERE fingerprint=? ORDER BY datetime(created_at) DESC LIMIT 1').get(fingerprint));
+function getArchiveProposalByFingerprint(projectId, fingerprint) {
+  let pid = projectId;
+  let fp = fingerprint;
+  if (!fp && pid && (pid.length > 20 || !pid.includes('-'))) {
+    fp = pid;
+    pid = null;
+  }
+  if (!fp) return null;
+  const sql = pid
+    ? "SELECT * FROM archive_queue WHERE status='pending' AND project_id=? AND fingerprint=? ORDER BY datetime(created_at) DESC LIMIT 1"
+    : "SELECT * FROM archive_queue WHERE status='pending' AND fingerprint=? ORDER BY datetime(created_at) DESC LIMIT 1";
+  const params = pid ? [pid, fp] : [fp];
+  return rowToArchiveProposal(getDb().prepare(sql).get(...params));
 }
 function archiveProposalParams(proposal) {
   return {
@@ -833,24 +869,76 @@ function archiveProposalParams(proposal) {
     created_at: proposal.createdAt || new Date().toISOString(), fingerprint: proposal.fingerprint || null
   };
 }
+
+function createOrReuseArchiveProposal(proposalData) {
+  if (!proposalData) return { created: false, reused: false, changes: 0, proposal: null };
+  const pid = proposalData.projectId || proposalData.project_id || 'personal-vault';
+  const fp = proposalData.fingerprint || calculateArchiveProposalFingerprint({ ...proposalData, projectId: pid });
+  
+  const conn = getDb();
+  const existingPending = conn.prepare("SELECT * FROM archive_queue WHERE status='pending' AND project_id=? AND fingerprint=? ORDER BY datetime(created_at) DESC LIMIT 1").get(pid, fp);
+  if (existingPending) {
+    return { created: false, reused: true, changes: 0, reason: 'duplicate', proposal: rowToArchiveProposal(existingPending) };
+  }
+
+  const isAutoSource = ['auto-trigger', 'idle', 'no-save', 'auto-freshness-scan', 'auto-low-value-scan'].includes(proposalData.source);
+  if (isAutoSource) {
+    const existingAccepted = conn.prepare("SELECT 1 FROM archive_queue WHERE status='accepted' AND project_id=? AND fingerprint=? LIMIT 1").get(pid, fp);
+    if (existingAccepted) {
+      return { created: false, reused: false, proposal: null, reason: 'already-accepted' };
+    }
+    const recentRejected = conn.prepare("SELECT 1 FROM archive_queue WHERE status='rejected' AND project_id=? AND fingerprint=? AND datetime(created_at) >= datetime('now', '-30 days') LIMIT 1").get(pid, fp);
+    if (recentRejected) {
+      return { created: false, reused: false, proposal: null, reason: 'recently-rejected-cooldown' };
+    }
+  }
+
+  const proposalStatus = ['pending', 'accepted', 'rejected', 'superseded'].includes(proposalData.status) ? proposalData.status : 'pending';
+  const fullProposal = {
+    id: proposalData.id || `prop-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+    title: String(proposalData.title || '会话归档草稿').slice(0, 160),
+    kind: ['决策', 'SOP', '项目背景', '研究', '知识'].includes(proposalData.kind) ? proposalData.kind : '知识',
+    category: String(proposalData.category || '会话归档'),
+    summary: String(proposalData.summary || proposalData.content || '').slice(0, 8000),
+    suggestedTags: Array.isArray(proposalData.suggestedTags) ? proposalData.suggestedTags.slice(0, 12) : ['自动归档'],
+    projectId: pid,
+    source: proposalData.source || 'auto',
+    triggerEvent: proposalData.triggerEvent || null,
+    queries: Array.isArray(proposalData.queries) ? proposalData.queries : [],
+    shouldArchive: proposalData.shouldArchive !== undefined ? Boolean(proposalData.shouldArchive) : true,
+    status: proposalStatus,
+    createdAt: proposalData.createdAt || new Date().toISOString(),
+    fingerprint: fp
+  };
+
+  const insertStmt = conn.prepare(`INSERT INTO archive_queue (id,title,kind,category,summary,suggested_tags_json,project_id,source,trigger_event,queries_json,should_archive,status,created_at,fingerprint)
+    VALUES (@id,@title,@kind,@category,@summary,@suggested_tags_json,@project_id,@source,@trigger_event,@queries_json,@should_archive,@status,@created_at,@fingerprint)`);
+
+  try {
+    const tx = conn.transaction(() => insertStmt.run(archiveProposalParams(fullProposal)));
+    const result = tx.immediate();
+    return { created: result.changes === 1, reused: false, changes: result.changes, lastInsertRowid: result.lastInsertRowid, proposal: fullProposal };
+  } catch (e) {
+    if (String(e.code || '').startsWith('SQLITE_CONSTRAINT') || String(e.message || '').includes('UNIQUE constraint')) {
+      const fallback = conn.prepare("SELECT * FROM archive_queue WHERE status='pending' AND project_id=? AND fingerprint=? ORDER BY datetime(created_at) DESC LIMIT 1").get(pid, fp);
+      if (fallback) {
+        return { created: false, reused: true, proposal: rowToArchiveProposal(fallback) };
+      }
+      return { created: false, reused: false, proposal: null, reason: 'duplicate-constraint' };
+    }
+    throw e;
+  }
+}
+
 function createArchiveProposal(proposal) {
-  return getDb().prepare(`INSERT INTO archive_queue (id,title,kind,category,summary,suggested_tags_json,project_id,source,trigger_event,queries_json,should_archive,status,created_at,fingerprint)
-    VALUES (@id,@title,@kind,@category,@summary,@suggested_tags_json,@project_id,@source,@trigger_event,@queries_json,@should_archive,@status,@created_at,@fingerprint)`)
-    .run(archiveProposalParams(proposal));
+  const result = createOrReuseArchiveProposal(proposal);
+  return { changes: result.created ? 1 : 0, lastInsertRowid: result.lastInsertRowid || null, proposal: result.proposal };
 }
 function saveArchiveProposal(proposal) {
-  return getDb().prepare(`INSERT INTO archive_queue (id,title,kind,category,summary,suggested_tags_json,project_id,source,trigger_event,queries_json,should_archive,status,created_at,fingerprint)
-    VALUES (@id,@title,@kind,@category,@summary,@suggested_tags_json,@project_id,@source,@trigger_event,@queries_json,@should_archive,@status,@created_at,@fingerprint)
-    ON CONFLICT(id) DO UPDATE SET status=@status`)
-    .run(archiveProposalParams(proposal));
+  return createOrReuseArchiveProposal(proposal);
 }
 function saveArchiveProposals(proposals) {
-  const conn = getDb();
-  const tx = conn.transaction(() => {
-    conn.prepare('DELETE FROM archive_queue').run();
-    proposals.forEach(p => saveArchiveProposal(p));
-  });
-  tx();
+  (proposals || []).forEach(p => createOrReuseArchiveProposal(p));
 }
 function deleteArchiveProposal(id) {
   return getDb().prepare('DELETE FROM archive_queue WHERE id=?').run(id).changes;
@@ -858,21 +946,84 @@ function deleteArchiveProposal(id) {
 function acceptArchiveProposal(id) {
   return getDb().prepare("UPDATE archive_queue SET status='accepted' WHERE id=? AND status='pending'").run(id).changes;
 }
-// [P1-T4-fix] 事务化创建归档建议：fingerprint 唯一约束保证幂等，返回真实 changes/lastInsertRowid（非先查后写）
 function createArchiveProposalIfAbsent(proposal) {
-  const conn = getDb();
-  const insert = conn.prepare(`INSERT INTO archive_queue (id,title,kind,category,summary,suggested_tags_json,project_id,source,trigger_event,queries_json,should_archive,status,created_at,fingerprint)
-    VALUES (@id,@title,@kind,@category,@summary,@suggested_tags_json,@project_id,@source,@trigger_event,@queries_json,@should_archive,@status,@created_at,@fingerprint)`);
-  const tx = conn.transaction(() => insert.run(archiveProposalParams(proposal)));
-  try {
-    const result = tx.immediate();
-    return { created: result.changes === 1, changes: result.changes, lastInsertRowid: result.lastInsertRowid, proposal };
-  } catch (e) {
-    if (String(e.code || '').startsWith('SQLITE_CONSTRAINT')) {
-      return { created: false, changes: 0, lastInsertRowid: null, proposal: null, reason: 'duplicate' };
-    }
-    throw e;
+  const res = createOrReuseArchiveProposal(proposal);
+  return {
+    created: res.created,
+    changes: res.created ? 1 : 0,
+    lastInsertRowid: res.lastInsertRowid || null,
+    proposal: res.proposal,
+    reason: res.reused ? 'duplicate' : res.reason
+  };
+}
+
+function dedupePendingProposals(dbInstance) {
+  const db = dbInstance || getDb();
+  const pendingRows = db.prepare("SELECT * FROM archive_queue WHERE status='pending' ORDER BY datetime(created_at) DESC").all();
+  
+  const formattedRows = pendingRows.map(r => {
+    const p = rowToArchiveProposal(r);
+    const fp = p.fingerprint || calculateArchiveProposalFingerprint(p);
+    return { ...r, calculatedFingerprint: fp, proposalObj: p };
+  });
+
+  const groups = new Map();
+  for (const r of formattedRows) {
+    const key = `${r.project_id || 'personal-vault'}:${r.calculatedFingerprint}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(r);
   }
+
+  let totalDupes = 0;
+  let groupCount = 0;
+  const plan = [];
+
+  for (const [key, items] of groups.entries()) {
+    if (items.length > 1) {
+      groupCount++;
+      const retained = items[0];
+      const toSupersede = items.slice(1);
+      totalDupes += toSupersede.length;
+      plan.push({
+        projectId: retained.project_id,
+        fingerprint: retained.calculatedFingerprint,
+        retainedId: retained.id,
+        retainedTitle: retained.title,
+        supersededIds: toSupersede.map(x => x.id)
+      });
+    }
+  }
+
+  return {
+    totalPending: pendingRows.length,
+    duplicateGroupsCount: groupCount,
+    totalSuperseded: totalDupes,
+    plan,
+    execute: () => {
+      const updateFpStmt = db.prepare("UPDATE archive_queue SET fingerprint=? WHERE id=? AND fingerprint IS NULL");
+      const updateSupersededStmt = db.prepare("UPDATE archive_queue SET status='superseded', superseded_by=@retainedId WHERE id=@id AND status='pending'");
+      const tx = db.transaction(() => {
+        // 1. Backfill fingerprints for retained items first
+        for (const r of formattedRows) {
+          if (!r.fingerprint && r.calculatedFingerprint) {
+            try { updateFpStmt.run(r.calculatedFingerprint, r.id); } catch {}
+          }
+        }
+        // 2. Update superseded status
+        for (const item of plan) {
+          for (const sId of item.supersededIds) {
+            updateSupersededStmt.run({ retainedId: item.retainedId, id: sId });
+          }
+        }
+        // 3. Ensure partial unique index
+        try {
+          db.prepare("CREATE UNIQUE INDEX IF NOT EXISTS idx_archive_queue_pending_fingerprint ON archive_queue(project_id, fingerprint) WHERE status = 'pending' AND fingerprint IS NOT NULL").run();
+        } catch {}
+      });
+      tx();
+      return { supersededCount: totalDupes };
+    }
+  };
 }
 // [P1-T4-fix] save_memory 成功后清理对应项目的 pending 自动建议（仅清自动来源，不动人工建议）
 function clearPendingAutoProposals(projectId) {
@@ -1685,7 +1836,7 @@ module.exports = {
   saveLink, clearLinks, deleteLinksForNotes, listLinks,
   listChunks, listChunksBatch, saveChunkEmbedding, saveChunkEmbeddingVec, listVectorSyncFailures, checkVectorConsistency, searchVecKnn, deleteChunkEmbeddings, replaceChunks, getFirstChunkHashes,
   loadArchiveProposals, getArchiveProposal, getArchiveProposalByFingerprint, createArchiveProposal, saveArchiveProposal, saveArchiveProposals, deleteArchiveProposal, acceptArchiveProposal,
-  createArchiveProposalIfAbsent, clearPendingAutoProposals,
+  createArchiveProposalIfAbsent, createOrReuseArchiveProposal, calculateArchiveProposalFingerprint, dedupePendingProposals, clearPendingAutoProposals,
   enqueueJob, claimJob, completeJob, failJob, recoverStaleJobs, listJobs, deleteEntityLinksForNote,
   loadMcpEvents, saveMcpEvents, recordMcpEvent,
   loadSyncState, saveSyncState, getSyncConfig, saveSyncConfig,
