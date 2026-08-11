@@ -1366,7 +1366,8 @@ const server = http.createServer(async (req, res) => {
   // [M3] url.parse() → new URL()（消除 DEP0169 警告）
   const parsedUrl = new URL(req.url, 'http://localhost');
   const rawPathname = parsedUrl.pathname;
-  const pathname = rawPathname.length > 1 && rawPathname.endsWith('/') ? rawPathname.slice(0, -1) : rawPathname;
+  const isApiPath = rawPathname === '/api' || rawPathname.startsWith('/api/');
+  const pathname = isApiPath ? (rawPathname.replace(/\/+$/, '') || '/') : rawPathname;
   const query = Object.fromEntries(parsedUrl.searchParams);
   const method = req.method.toUpperCase();
   // [debug] 响应结束时打印请求日志（受 AI_VAULT_DEBUG=1 控制）
