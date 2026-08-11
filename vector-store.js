@@ -112,6 +112,12 @@ function load() {
 // 返回 { added, reused, total }
 async function buildIncremental(chunksToIndex, options = {}) {
   const force = Boolean(options.force);
+  // Startup may have already seeded all persisted vectors while the current
+  // content scan finds no changed chunks.  Treat that as a true no-op instead
+  // of rebuilding an empty store and discarding the seeded index.
+  if (!force && Array.isArray(chunksToIndex) && chunksToIndex.length === 0 && store.chunks.length > 0) {
+    return { added: 0, reused: store.chunks.length, total: store.chunks.length, backend: store.backend, changed: false, updatedChunkIds: [], updatedDocIds: [] };
+  }
   const embedStatus = embedder.getStatus();
   if (embedStatus.status !== 'ready') {
     // 模型未就绪：尝试触发加载
