@@ -1000,25 +1000,35 @@ function dedupePendingProposals(dbInstance) {
     totalSuperseded: totalDupes,
     plan,
     execute: () => {
-      const updateFpStmt = db.prepare("UPDATE archive_queue SET fingerprint=? WHERE id=? AND fingerprint IS NULL");
+      const updateFpStmt = db.prepare("UPDATE archive_queue SET fingerprint=? WHERE id=?");
       const updateSupersededStmt = db.prepare("UPDATE archive_queue SET status='superseded', superseded_by=@retainedId WHERE id=@id AND status='pending'");
       const tx = db.transaction(() => {
-        // 1. Backfill fingerprints for retained items first
+        // 1. Drop index temporarily if present to allow batch fingerprint normalization
+        try { db.prepare("DROP INDEX IF EXISTS idx_archive_queue_pending_fingerprint").run(); } catch {}
+        try { db.prepare("DROP INDEX IF EXISTS idx_archive_queue_fingerprint").run(); } catch {}
+
+        // 2. Backfill stable fingerprints for all pending items
         for (const r of formattedRows) {
-          if (!r.fingerprint && r.calculatedFingerprint) {
-            try { updateFpStmt.run(r.calculatedFingerprint, r.id); } catch {}
+          if (r.calculatedFingerprint) {
+            updateFpStmt.run(r.calculatedFingerprint, r.id);
           }
         }
-        // 2. Update superseded status
+
+        // 3. Mark duplicate pending items as superseded
         for (const item of plan) {
           for (const sId of item.supersededIds) {
             updateSupersededStmt.run({ retainedId: item.retainedId, id: sId });
           }
         }
-        // 3. Ensure partial unique index
-        try {
-          db.prepare("CREATE UNIQUE INDEX IF NOT EXISTS idx_archive_queue_pending_fingerprint ON archive_queue(project_id, fingerprint) WHERE status = 'pending' AND fingerprint IS NOT NULL").run();
-        } catch {}
+
+        // 4. Verify no pending duplicates remain
+        const remainingDupes = db.prepare("SELECT project_id, fingerprint, COUNT(*) c FROM archive_queue WHERE status='pending' AND fingerprint IS NOT NULL GROUP BY project_id, fingerprint HAVING c > 1").all();
+        if (remainingDupes.length > 0) {
+          throw new Error(`Migration verification failed: ${remainingDupes.length} duplicate pending groups still remain.`);
+        }
+
+        // 5. Create pending partial unique index
+        db.prepare("CREATE UNIQUE INDEX IF NOT EXISTS idx_archive_queue_pending_fingerprint ON archive_queue(project_id, fingerprint) WHERE status = 'pending' AND fingerprint IS NOT NULL").run();
       });
       tx();
       return { supersededCount: totalDupes };
