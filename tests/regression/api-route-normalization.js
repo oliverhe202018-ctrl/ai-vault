@@ -40,6 +40,12 @@ function makeRequest(path, method = 'GET', headers = {}) {
   });
 }
 
+function stableApiBody(body) {
+  const copy = JSON.parse(JSON.stringify(body));
+  if (copy?.graph?.meta) delete copy.graph.meta.generatedIn;
+  return copy;
+}
+
 async function runTests() {
   console.log(`[Test API Route Normalization] Starting server test on port ${PORT}...`);
 
@@ -76,7 +82,7 @@ async function runTests() {
   const res5Norm = await makeRequest('/api/notes', 'GET', authHeaders);
   const res5Slash = await makeRequest('/api/notes/', 'GET', authHeaders);
   assert.strictEqual(res5Slash.status, 200, 'GET /api/notes/ should return 200');
-  assert.deepStrictEqual(res5Slash.body, res5Norm.body, 'GET /api/notes/ should match /api/notes');
+  assert.deepStrictEqual(stableApiBody(res5Slash.body), stableApiBody(res5Norm.body), 'GET /api/notes/ should match /api/notes apart from measured generation time');
 
   // 6. Multiple trailing slashes /// & Query parameters
   console.log('\n[Unit 6] Multiple trailing slashes and query parameter parsing');
