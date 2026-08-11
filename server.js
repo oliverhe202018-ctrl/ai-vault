@@ -17,6 +17,21 @@ const freshnessScan = require('./freshness-scan');
 
 const PORT = process.env.PORT || 3000;
 const PUBLIC_DIR = path.join(__dirname, 'public');
+const SERVER_STARTED_AT = new Date().toISOString();
+const API_CONTRACT_VERSION = 1;
+
+function resolveBuildVersion() {
+  try {
+    return require('child_process')
+      .execSync('git rev-parse --short HEAD', { cwd: __dirname, stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 })
+      .toString()
+      .trim() || 'unknown';
+  } catch (_) {
+    return 'unknown';
+  }
+}
+
+const BUILD_VERSION = resolveBuildVersion();
 
 // [DIAG] 启动诊断日志 - 记录 server.js 的真实启动来源
 const DIAG_LOG_DIR = path.join(__dirname, 'logs');
@@ -1272,6 +1287,73 @@ function sendJson(res, status, body) {
   res.end(JSON.stringify(body));
 }
 
+function getDatabaseHealth() {
+  try {
+    const probe = store.getDb().prepare('SELECT 1 AS ok').get();
+    return { ok: probe?.ok === 1 };
+  } catch (_) {
+    return { ok: false };
+  }
+}
+
+function buildSystemOverview(data, projectId) {
+  const notes = Array.isArray(data.notes) ? data.notes : [];
+  const projects = Array.isArray(data.projects) ? data.projects : [];
+  const tagSet = new Set();
+  const kindSet = new Set();
+  const communityCounts = {};
+  const noteStats = new Map(projects.map(project => [project.id, { noteCount: 0, updatedAt: null }]));
+
+  for (const note of notes) {
+    const kind = String(note.kind || '知识');
+    kindSet.add(kind);
+    communityCounts[kind] = (communityCounts[kind] || 0) + 1;
+    for (const tag of Array.isArray(note.tags) ? note.tags : []) tagSet.add(String(tag));
+    const stat = noteStats.get(note.projectId || 'personal-vault');
+    if (stat) {
+      stat.noteCount += 1;
+      if (note.updatedAt && (!stat.updatedAt || note.updatedAt > stat.updatedAt)) stat.updatedAt = note.updatedAt;
+    }
+  }
+
+  const settings = modelSettings(data);
+  const embedStatus = embedder.getStatus();
+  const vectorStatus = vectorStore.getStatus();
+  const selectedProjectId = projectId || undefined;
+
+  return {
+    stats: {
+      totalNotes: notes.length,
+      totalProjects: projects.length,
+      totalTags: tagSet.size,
+      totalKinds: kindSet.size,
+      projectStats: projects.map(project => ({
+        id: project.id,
+        name: project.name,
+        noteCount: noteStats.get(project.id)?.noteCount || 0,
+        updatedAt: noteStats.get(project.id)?.updatedAt || project.updatedAt || project.createdAt || null
+      })),
+      communityCounts
+    },
+    proposals: {
+      projectId: selectedProjectId || null,
+      proposals: loadArchiveProposals(selectedProjectId)
+    },
+    model: {
+      activeConnectionId: settings.activeConnectionId,
+      connections: settings.connections.map(publicModelConnection)
+    },
+    index: {
+      vectorStatus: embedStatus.status === 'ready' && vectorStatus.backend !== 'none' ? 'ready' : 'unavailable',
+      vectorBackend: vectorStatus.backend,
+      vectorChunkCount: vectorStatus.chunkCount,
+      vectorDimension: vectorStatus.dimension,
+      embedderModel: embedStatus.model
+    },
+    usage: store.getUsageSummary({ range: '7d', project: selectedProjectId, recentLimit: 8 })
+  };
+}
+
 function parseJsonBody(req) {
   return new Promise((resolve, reject) => {
     let body = '';
@@ -1394,7 +1476,22 @@ const server = http.createServer(async (req, res) => {
   // [P3-T2] 多 token 认证 + scope 校验 + 审计 + 限流
   let authInfo = null;
 
-  // [DIAG] 无认证健康检查端点（供 VBS 等外部工具使用）- 必须在认证检查之前
+  // Readiness endpoint: intentionally unauthenticated for the local watchdog.
+  // Keep this payload free of paths, tokens, and database contents.
+  if (pathname === '/api/health' && method === 'GET') {
+    const db = getDatabaseHealth();
+    return sendJson(res, db.ok ? 200 : 503, {
+      ok: db.ok,
+      service: 'ai-vault',
+      version: BUILD_VERSION,
+      pid: process.pid,
+      startedAt: SERVER_STARTED_AT,
+      apiContractVersion: API_CONTRACT_VERSION,
+      db
+    });
+  }
+
+  // Legacy liveness endpoint retained for existing local launchers.
   if (pathname === '/api/ping' && method === 'GET') {
     return sendJson(res, 200, { ok: true, service: 'ai-vault' });
   }
@@ -1434,15 +1531,6 @@ const server = http.createServer(async (req, res) => {
       store.writeAudit({ tokenId: authInfo.id, tokenName: authInfo.name, action: 'forbidden_admin', ip: req.socket.remoteAddress, detail: pathname });
       return sendJson(res, 403, { error: 'Forbidden: admin scope required' });
     }
-  }
-
-  // [DIAG] 无认证健康检查端点（供 VBS 等外部工具使用）- 必须在认证检查之前
-  if (pathname === '/api/ping' && method === 'GET') {
-    return sendJson(res, 200, { ok: true, service: 'ai-vault' });
-  }
-
-  if (pathname === '/api/health' && method === 'GET') {
-    return sendJson(res, 200, { healthy: true, service: 'ai-vault' });
   }
 
   // ── [Phase 2] 使用统计 REST APIs ──
@@ -1492,6 +1580,14 @@ const server = http.createServer(async (req, res) => {
   const tLoad0 = Date.now();
   const data = loadData();
   const loadDataMs = Date.now() - tLoad0;
+  if (pathname === '/api/system/overview' && method === 'GET') {
+    try {
+      const projectId = query.project ? resolveCompatProjectId(data, query.project, '/api/system/overview', req) : undefined;
+      return sendJson(res, 200, buildSystemOverview(data, projectId));
+    } catch (error) {
+      return sendJson(res, 500, { error: error.message || '系统总览加载失败' });
+    }
+  }
   if (pathname === '/api/notes' && method === 'GET') {
     const t0 = Date.now();
     const projectId = resolveCompatProjectId(data, query.project, '/api/notes', req);
