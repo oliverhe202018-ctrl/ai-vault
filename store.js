@@ -963,7 +963,7 @@ function dedupePendingProposals(dbInstance) {
   
   const formattedRows = pendingRows.map(r => {
     const p = rowToArchiveProposal(r);
-    const fp = p.fingerprint || calculateArchiveProposalFingerprint(p);
+    const fp = calculateArchiveProposalFingerprint(p);
     return { ...r, calculatedFingerprint: fp, proposalObj: p };
   });
 
