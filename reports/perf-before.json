@@ -1,0 +1,70 @@
+{
+  "label": "before",
+  "base": "http://localhost:3000",
+  "at": "2026-08-14T14:24:05.160Z",
+  "results": [
+    {
+      "endpoint": "/api/notes?summary=1",
+      "status": 200,
+      "bytes": 1187573,
+      "ms": 547,
+      "encoding": "identity"
+    },
+    {
+      "endpoint": "/api/notes",
+      "status": 200,
+      "bytes": 55454454,
+      "ms": 3543,
+      "encoding": "identity"
+    },
+    {
+      "endpoint": "/api/notes?graph=0&limit=12",
+      "status": 200,
+      "bytes": 55454454,
+      "ms": 3360,
+      "encoding": "identity"
+    },
+    {
+      "endpoint": "/api/notes?page=1&pageSize=100&graph=0",
+      "status": 200,
+      "bytes": 55454454,
+      "ms": 3788,
+      "encoding": "identity"
+    },
+    {
+      "endpoint": "/api/notes/issues",
+      "status": 404,
+      "bytes": 26,
+      "ms": 543,
+      "encoding": "identity"
+    },
+    {
+      "endpoint": "/api/graph",
+      "status": 200,
+      "bytes": 2029533,
+      "ms": 3223,
+      "encoding": "identity"
+    },
+    {
+      "endpoint": "/api/system/overview",
+      "status": 200,
+      "bytes": 28958,
+      "ms": 507,
+      "encoding": "identity"
+    },
+    {
+      "endpoint": "/api/index?summary=1",
+      "status": 200,
+      "bytes": 746293,
+      "ms": 111,
+      "encoding": "identity"
+    },
+    {
+      "endpoint": "/api/inbox?summary=1",
+      "status": 200,
+      "bytes": 34,
+      "ms": 2,
+      "encoding": "identity"
+    }
+  ]
+}
