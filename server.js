@@ -1652,16 +1652,29 @@ const server = http.createServer(async (req, res) => {
     const projectId = resolveCompatProjectId(data, query.project, '/api/notes', req);
     const search = String(query.search || '').toLowerCase();
     const category = String(query.category || '');
-    const notes = data.notes.filter(note => note.projectId === projectId)
+    let notes = data.notes.filter(note => note.projectId === projectId)
       .filter(note => !category || note.category === category)
       .filter(note => !search || [note.title, note.content, note.category, ...normalizeTags(note.tags)].join(' ').toLowerCase().includes(search));
     if (search && notes.length) store.recordRetrievalHits({ noteIds: notes.slice(0, 12).map(note => note.id) });
     const tFilter = Date.now();
+    // [C2] opt-in 传输控制：不传新参数时响应与旧版逐字段一致。
+    // graph=0 跳过 buildGraph；limit=N 服务端截断；page/pageSize 分页（仅在分页时附加 total/page/pageSize）。
+    const wantGraph = query.graph !== '0';
+    const total = notes.length;
+    const limitN = Math.min(Math.max(Number.parseInt(query.limit, 10) || 0, 0), 500);
+    const pageN = Math.max(Number.parseInt(query.page, 10) || 0, 0);
+    const pageSizeN = Math.min(Math.max(Number.parseInt(query.pageSize, 10) || 0, 0), 500);
+    if (pageN > 0 && pageSizeN > 0) notes = notes.slice((pageN - 1) * pageSizeN, pageN * pageSizeN);
+    else if (limitN > 0) notes = notes.slice(0, limitN);
     // [T9] suggested 边默认不下发（前端默认隐藏且未加载），?includeSuggested=1 时按需返回
-    const graph = buildGraph(notes, { includeSuggested: query.includeSuggested === '1' });
+    const graph = wantGraph
+      ? buildGraph(notes, { includeSuggested: query.includeSuggested === '1' })
+      : { nodes: [], links: [], meta: { skipped: true, reason: 'graph=0' } };
     const tGraph = Date.now();
-    sendJson(res, 200, { projectId, notes, categories: data.categories, projects: data.projects, graph });
-    console.log(`[perf] /api/notes loadData=${loadDataMs}ms filter=${tFilter - t0}ms buildGraph=${tGraph - tFilter}ms send=${Date.now() - tGraph}ms total=${Date.now() - tLoad0}ms notes=${notes.length} links=${graph.links.length} meta=${JSON.stringify(graph.meta)}`);
+    const payload = { projectId, notes, categories: data.categories, projects: data.projects, graph };
+    if (pageN > 0 && pageSizeN > 0) { payload.total = total; payload.page = pageN; payload.pageSize = pageSizeN; }
+    sendJson(res, 200, payload);
+    console.log(`[perf] /api/notes loadData=${loadDataMs}ms filter=${tFilter - t0}ms buildGraph=${tGraph - tFilter}ms send=${Date.now() - tGraph}ms total=${Date.now() - tLoad0}ms notes=${notes.length}/${total} links=${graph.links.length} meta=${JSON.stringify(graph.meta)}`);
     return;
   }
   if (pathname === '/api/graph' && method === 'GET') return sendJson(res, 200, buildGraph(query.project ? data.notes.filter(note => (note.projectId || 'personal-vault') === query.project) : data.notes, { includeSuggested: query.includeSuggested === '1' }));
