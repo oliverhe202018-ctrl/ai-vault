@@ -545,7 +545,7 @@ function getNotesSummary(requestedProjectId) {
            pin, hit_count, last_hit_at, created_at, updated_at, valid_from, valid_until,
            supersedes_id, kind_tier, merged_to
     FROM notes
-    WHERE project_id=?
+    WHERE project_id=? AND merged_to IS NULL
     ORDER BY datetime(updated_at) DESC
   `).all(projectId).map(row => ({
     id: row.id,

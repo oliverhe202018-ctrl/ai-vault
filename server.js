@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const url = require('url');
 const crypto = require('crypto');
+const zlib = require('zlib');
 // [P3-T1] 数据访问层迁移至 store.js（SQLite），server.js 只改 import 不改业务逻辑
 const store = require('./store');
 // [P2-T1] 向量检索基础设施（本地离线推理 + 可选 hnswlib）
@@ -1330,10 +1331,21 @@ function memoryMarkdown(notes, query, project) {
   return `${header}\n\n${body || '（没有匹配的记忆）'}`;
 }
 
+const GZIP_MIN_BYTES = 16384;
 function sendJson(res, status, body) {
+  const payload = JSON.stringify(body);
   res.statusCode = status;
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
-  res.end(JSON.stringify(body));
+  // [C6] 大响应 gzip：客户端声明 Accept-Encoding 且体积超阈值时压缩；未声明则明文回退
+  const acceptEncoding = String((res.req && res.req.headers && res.req.headers['accept-encoding']) || '');
+  if (/\bgzip\b/i.test(acceptEncoding) && Buffer.byteLength(payload, 'utf8') >= GZIP_MIN_BYTES) {
+    const compressed = zlib.gzipSync(payload);
+    res.setHeader('Content-Encoding', 'gzip');
+    res.setHeader('Vary', 'Accept-Encoding');
+    res.setHeader('Content-Length', compressed.length);
+    return res.end(compressed);
+  }
+  res.end(payload);
 }
 
 function getDatabaseHealth() {
@@ -1456,7 +1468,19 @@ function serveStatic(req, res, pathname) {
       return;
     }
     res.setHeader('Content-Type', mime[path.extname(filePath)] || 'application/octet-stream');
-    if (path.extname(filePath) === '.html') res.setHeader('Cache-Control', 'no-store, max-age=0');
+    if (path.extname(filePath) === '.html') {
+      // .html 保持 no-store：保证重启/发版后前端立即拿到新版本（apiContractVersion 校验依赖此约定）
+      res.setHeader('Cache-Control', 'no-store, max-age=0');
+    } else {
+      // [C6] 静态资源（.js/.css/.svg）：ETag + no-cache，重复访问走 304 只在变化时重传
+      const etag = `"${crypto.createHash('sha1').update(content).digest('hex')}"`;
+      res.setHeader('ETag', etag);
+      res.setHeader('Cache-Control', 'no-cache');
+      if (String(req.headers['if-none-match'] || '') === etag) {
+        res.statusCode = 304;
+        return res.end();
+      }
+    }
     res.end(content);
   });
 }
