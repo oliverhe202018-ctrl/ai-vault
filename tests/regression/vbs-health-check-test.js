@@ -130,20 +130,25 @@ async function runTests() {
     console.log(`  无敏感信息: ${!hasToken ? 'PASS' : 'FAIL'}`);
   }
 
-  // Test 5: 验证 VBS 脚本包含正确的健康检查端点
-  console.log('\n【Test 5】VBS 脚本验证');
+  // Test 5: 验证 VBS 启动器与常驻 watchdog 配置
+  console.log('\n【Test 5】VBS + watchdog 验证');
   const vbsPath = path.join(process.env.APPDATA, 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup', 'AI-Vault-Server.vbs');
+  const watchdogPath = path.join(AI_VAULT_ROOT, 'scripts', 'vault-watchdog.ps1');
   if (fs.existsSync(vbsPath)) {
     const vbsContent = fs.readFileSync(vbsPath, 'utf8');
-    const hasPingEndpoint = vbsContent.includes('/api/ping');
-    const hasWorkingDir = vbsContent.includes('workingDir');
-    const hasPortConflict = vbsContent.includes('PORT-CONFLICT');
-    checks.push({ name: 'VBS 使用 /api/ping', pass: hasPingEndpoint });
-    checks.push({ name: 'VBS 设置工作目录', pass: hasWorkingDir });
-    checks.push({ name: 'VBS 记录 port-conflict', pass: hasPortConflict });
-    console.log(`  VBS 使用 /api/ping: ${hasPingEndpoint ? 'PASS' : 'FAIL'}`);
-    console.log(`  VBS 设置工作目录: ${hasWorkingDir ? 'PASS' : 'FAIL'}`);
-    console.log(`  VBS 记录 port-conflict: ${hasPortConflict ? 'PASS' : 'FAIL'}`);
+    const watchdogContent = fs.existsSync(watchdogPath) ? fs.readFileSync(watchdogPath, 'utf8') : '';
+    const launchesWatchdog = vbsContent.includes('vault-watchdog.ps1');
+    const hasPingEndpoint = watchdogContent.includes('/api/ping');
+    const hasWorkingDir = watchdogContent.includes('$vaultRoot');
+    const preservesUnresponsiveProcess = watchdogContent.includes('(left running)');
+    checks.push({ name: 'VBS 启动 watchdog', pass: launchesWatchdog });
+    checks.push({ name: 'watchdog 使用 /api/ping', pass: hasPingEndpoint });
+    checks.push({ name: 'watchdog 设置工作目录', pass: hasWorkingDir });
+    checks.push({ name: 'watchdog 不误杀暂时无响应进程', pass: preservesUnresponsiveProcess });
+    console.log(`  VBS 启动 watchdog: ${launchesWatchdog ? 'PASS' : 'FAIL'}`);
+    console.log(`  watchdog 使用 /api/ping: ${hasPingEndpoint ? 'PASS' : 'FAIL'}`);
+    console.log(`  watchdog 设置工作目录: ${hasWorkingDir ? 'PASS' : 'FAIL'}`);
+    console.log(`  watchdog 不误杀暂时无响应进程: ${preservesUnresponsiveProcess ? 'PASS' : 'FAIL'}`);
   } else {
     checks.push({ name: 'VBS 文件存在', pass: false });
     console.log('  VBS 文件不存在: FAIL');

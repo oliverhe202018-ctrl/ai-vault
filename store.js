@@ -212,6 +212,26 @@ function migrateSchema(conn = getDb()) {
       status TEXT DEFAULT 'pending',
       created_at TEXT NOT NULL
     );
+    -- 归档草稿的近似重复候选。仅保存元数据相似度与引用，不保存/修改记忆正文。
+    CREATE TABLE IF NOT EXISTS archive_review_candidates (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL,
+      proposal_a_id TEXT NOT NULL,
+      proposal_b_id TEXT NOT NULL,
+      summary_similarity REAL NOT NULL,
+      tag_similarity REAL NOT NULL,
+      kind_match INTEGER NOT NULL DEFAULT 0,
+      score REAL NOT NULL,
+      reasons_json TEXT,
+      status TEXT NOT NULL DEFAULT 'pending',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      reviewed_at TEXT,
+      review_resolution TEXT,
+      UNIQUE(project_id, proposal_a_id, proposal_b_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_archive_review_candidates_project_status
+      ON archive_review_candidates(project_id, status, updated_at DESC);
     CREATE TABLE IF NOT EXISTS sync_state (
       id INTEGER PRIMARY KEY CHECK(id=1),
       last_run_at TEXT,
@@ -916,6 +936,55 @@ function calculateArchiveProposalFingerprint(proposal) {
   return crypto.createHash('sha256').update(`${pid}\n${t}\n${s}\n${q}`).digest('hex');
 }
 
+const ARCHIVE_PROPOSAL_KINDS = new Set(['决策', 'SOP', '项目背景', '研究', '知识']);
+const ARCHIVE_KIND_ALIASES = new Map([
+  ['decision', '决策'], ['decisions', '决策'], ['决策记录', '决策'], ['架构决策', '决策'], ['技术决策', '决策'],
+  ['sop', 'SOP'], ['standardoperatingprocedure', 'SOP'], ['操作流程', 'SOP'], ['标准流程', 'SOP'], ['流程', 'SOP'],
+  ['projectbackground', '项目背景'], ['项目背景', '项目背景'], ['背景说明', '项目背景'],
+  ['research', '研究'], ['研究发现', '研究'], ['调研', '研究'],
+  ['knowledge', '知识'], ['通用知识', '知识']
+]);
+
+function normalizeArchiveMetadataText(value) {
+  return String(value || '')
+    .normalize('NFKC')
+    .toLocaleLowerCase('zh-CN')
+    .replace(/[\s\p{P}\p{S}_]+/gu, '');
+}
+
+function canonicalizeArchiveProposalKind(kind) {
+  const raw = String(kind || '').trim();
+  if (ARCHIVE_PROPOSAL_KINDS.has(raw)) return raw;
+  return ARCHIVE_KIND_ALIASES.get(normalizeArchiveMetadataText(raw)) || '知识';
+}
+
+function archiveMetadataNgrams(value) {
+  const normalized = normalizeArchiveMetadataText(value);
+  if (!normalized) return new Set();
+  if (normalized.length < 2) return new Set([normalized]);
+  const grams = new Set();
+  for (let index = 0; index < normalized.length - 1; index += 1) grams.add(normalized.slice(index, index + 2));
+  return grams;
+}
+
+function jaccardSimilarity(left, right) {
+  if (!left.size && !right.size) return 1;
+  if (!left.size || !right.size) return 0;
+  let intersection = 0;
+  for (const item of left) if (right.has(item)) intersection += 1;
+  return intersection / (left.size + right.size - intersection);
+}
+
+function archiveProposalMetadataSimilarity(left, right) {
+  const summarySimilarity = jaccardSimilarity(archiveMetadataNgrams(left.summary), archiveMetadataNgrams(right.summary));
+  const leftTags = new Set((left.suggestedTags || []).map(normalizeArchiveMetadataText).filter(Boolean));
+  const rightTags = new Set((right.suggestedTags || []).map(normalizeArchiveMetadataText).filter(Boolean));
+  const tagSimilarity = jaccardSimilarity(leftTags, rightTags);
+  const kindMatch = canonicalizeArchiveProposalKind(left.kind) === canonicalizeArchiveProposalKind(right.kind) ? 1 : 0;
+  const score = Number((summarySimilarity * 0.72 + tagSimilarity * 0.20 + kindMatch * 0.08).toFixed(4));
+  return { summarySimilarity, tagSimilarity, kindMatch, score };
+}
+
 function loadArchiveProposals(projectId) {
   const sql = projectId
     ? 'SELECT * FROM archive_queue WHERE status=? AND project_id=? ORDER BY datetime(created_at) DESC LIMIT 50'
@@ -978,7 +1047,7 @@ function createOrReuseArchiveProposal(proposalData) {
   const fullProposal = {
     id: proposalData.id || `prop-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
     title: String(proposalData.title || '会话归档草稿').slice(0, 160),
-    kind: ['决策', 'SOP', '项目背景', '研究', '知识'].includes(proposalData.kind) ? proposalData.kind : '知识',
+    kind: canonicalizeArchiveProposalKind(proposalData.kind),
     category: String(proposalData.category || '会话归档'),
     summary: String(proposalData.summary || proposalData.content || '').slice(0, 8000),
     suggestedTags: Array.isArray(proposalData.suggestedTags) ? proposalData.suggestedTags.slice(0, 12) : ['自动归档'],
@@ -998,6 +1067,9 @@ function createOrReuseArchiveProposal(proposalData) {
   try {
     const tx = conn.transaction(() => insertStmt.run(archiveProposalParams(fullProposal)));
     const result = tx.immediate();
+    if (result.changes === 1 && fullProposal.status === 'pending') {
+      try { refreshArchiveReviewCandidates(conn); } catch (error) { console.warn('[AI Vault] archive metadata review refresh failed:', error.message); }
+    }
     return { created: result.changes === 1, reused: false, changes: result.changes, lastInsertRowid: result.lastInsertRowid, proposal: fullProposal };
   } catch (e) {
     if (String(e.code || '').startsWith('SQLITE_CONSTRAINT') || String(e.message || '').includes('UNIQUE constraint')) {
@@ -1021,11 +1093,32 @@ function saveArchiveProposal(proposal) {
 function saveArchiveProposals(proposals) {
   (proposals || []).forEach(p => createOrReuseArchiveProposal(p));
 }
+function markArchiveReviewCandidatesStaleForProposal(id) {
+  return getDb().prepare("UPDATE archive_review_candidates SET status='stale',updated_at=? WHERE status='pending' AND (proposal_a_id=? OR proposal_b_id=?)")
+    .run(new Date().toISOString(), id, id).changes;
+}
 function deleteArchiveProposal(id) {
-  return getDb().prepare('DELETE FROM archive_queue WHERE id=?').run(id).changes;
+  const changes = getDb().prepare('DELETE FROM archive_queue WHERE id=?').run(id).changes;
+  if (changes) markArchiveReviewCandidatesStaleForProposal(id);
+  return changes;
 }
 function acceptArchiveProposal(id) {
-  return getDb().prepare("UPDATE archive_queue SET status='accepted' WHERE id=? AND status='pending'").run(id).changes;
+  const changes = getDb().prepare("UPDATE archive_queue SET status='accepted' WHERE id=? AND status='pending'").run(id).changes;
+  if (changes) markArchiveReviewCandidatesStaleForProposal(id);
+  return changes;
+}
+// 接受草稿与写入正式笔记必须在同一事务内完成，避免草稿已 accepted 但笔记未落库。
+function acceptArchiveProposalWithNote(id, note) {
+  const conn = getDb();
+  const tx = conn.transaction(() => {
+    const changes = conn.prepare("UPDATE archive_queue SET status='accepted' WHERE id=? AND status='pending'").run(id).changes;
+    if (changes === 0) return { accepted: false };
+    saveNote(note);
+    conn.prepare('INSERT OR IGNORE INTO categories (project_id,name) VALUES (?,?)').run(note.projectId || 'personal-vault', note.category || '会话归档');
+    markArchiveReviewCandidatesStaleForProposal(id);
+    return { accepted: true };
+  });
+  return tx.immediate();
 }
 function createArchiveProposalIfAbsent(proposal) {
   const res = createOrReuseArchiveProposal(proposal);
@@ -1114,6 +1207,206 @@ function dedupePendingProposals(dbInstance) {
       tx();
       return { supersededCount: totalDupes };
     }
+  };
+}
+
+function refreshArchiveReviewCandidates(dbInstance) {
+  const conn = dbInstance || getDb();
+  const pending = conn.prepare("SELECT * FROM archive_queue WHERE status='pending' ORDER BY project_id, datetime(created_at) DESC").all()
+    .map(rowToArchiveProposal);
+  const byProject = new Map();
+  for (const proposal of pending) {
+    if (!byProject.has(proposal.projectId)) byProject.set(proposal.projectId, []);
+    byProject.get(proposal.projectId).push(proposal);
+  }
+  const candidates = [];
+  for (const [projectId, proposals] of byProject.entries()) {
+    for (let leftIndex = 0; leftIndex < proposals.length; leftIndex += 1) {
+      for (let rightIndex = leftIndex + 1; rightIndex < proposals.length; rightIndex += 1) {
+        const left = proposals[leftIndex];
+        const right = proposals[rightIndex];
+        if (calculateArchiveProposalFingerprint(left) === calculateArchiveProposalFingerprint(right)) continue;
+        const similarity = archiveProposalMetadataSimilarity(left, right);
+        if (similarity.summarySimilarity < 0.78 || similarity.score < 0.72) continue;
+        const [proposalAId, proposalBId] = [left.id, right.id].sort();
+        candidates.push({
+          id: `review-${crypto.createHash('sha256').update(`${projectId}|${proposalAId}|${proposalBId}`).digest('hex').slice(0, 24)}`,
+          projectId,
+          proposalAId,
+          proposalBId,
+          ...similarity,
+          reasons: ['仅比较摘要、类型和标签', `摘要相似度 ${Math.round(similarity.summarySimilarity * 100)}%`, `标签相似度 ${Math.round(similarity.tagSimilarity * 100)}%`, similarity.kindMatch ? '类型一致' : '类型不同']
+        });
+      }
+    }
+  }
+  const now = new Date().toISOString();
+  const upsert = conn.prepare(`INSERT INTO archive_review_candidates
+    (id,project_id,proposal_a_id,proposal_b_id,summary_similarity,tag_similarity,kind_match,score,reasons_json,status,created_at,updated_at)
+    VALUES (@id,@project_id,@proposal_a_id,@proposal_b_id,@summary_similarity,@tag_similarity,@kind_match,@score,@reasons_json,'pending',@created_at,@updated_at)
+    ON CONFLICT(id) DO UPDATE SET summary_similarity=excluded.summary_similarity,tag_similarity=excluded.tag_similarity,kind_match=excluded.kind_match,score=excluded.score,reasons_json=excluded.reasons_json,status='pending',updated_at=excluded.updated_at,reviewed_at=NULL,review_resolution=NULL`);
+  const markStale = conn.prepare(`UPDATE archive_review_candidates SET status='stale',updated_at=?
+    WHERE status='pending' AND (
+      NOT EXISTS (SELECT 1 FROM archive_queue a WHERE a.id=archive_review_candidates.proposal_a_id AND a.status='pending') OR
+      NOT EXISTS (SELECT 1 FROM archive_queue b WHERE b.id=archive_review_candidates.proposal_b_id AND b.status='pending')
+    )`);
+  const tx = conn.transaction(() => {
+    markStale.run(now);
+    for (const candidate of candidates) {
+      upsert.run({
+        id: candidate.id, project_id: candidate.projectId, proposal_a_id: candidate.proposalAId, proposal_b_id: candidate.proposalBId,
+        summary_similarity: candidate.summarySimilarity, tag_similarity: candidate.tagSimilarity, kind_match: candidate.kindMatch,
+        score: candidate.score, reasons_json: stringifyJson(candidate.reasons), created_at: now, updated_at: now
+      });
+    }
+  });
+  tx();
+  return { scannedPending: pending.length, candidateCount: candidates.length };
+}
+
+function listArchiveReviewCandidates(projectId, limit = 100) {
+  const normalizedLimit = Math.max(1, Math.min(Number(limit) || 100, 200));
+  const sql = projectId
+    ? `SELECT c.*,a.title AS proposal_a_title,a.created_at AS proposal_a_created_at,b.title AS proposal_b_title,b.created_at AS proposal_b_created_at FROM archive_review_candidates c
+       JOIN archive_queue a ON a.id=c.proposal_a_id AND a.status='pending'
+       JOIN archive_queue b ON b.id=c.proposal_b_id AND b.status='pending'
+       WHERE c.project_id=? AND c.status='pending' ORDER BY c.score DESC,c.updated_at DESC LIMIT ?`
+    : `SELECT c.*,a.title AS proposal_a_title,a.created_at AS proposal_a_created_at,b.title AS proposal_b_title,b.created_at AS proposal_b_created_at FROM archive_review_candidates c
+       JOIN archive_queue a ON a.id=c.proposal_a_id AND a.status='pending'
+       JOIN archive_queue b ON b.id=c.proposal_b_id AND b.status='pending'
+       WHERE c.status='pending' ORDER BY c.score DESC,c.updated_at DESC LIMIT ?`;
+  return getDb().prepare(sql).all(...(projectId ? [projectId, normalizedLimit] : [normalizedLimit])).map(row => ({
+    id: row.id, projectId: row.project_id, proposalAId: row.proposal_a_id, proposalATitle: row.proposal_a_title, proposalACreatedAt: row.proposal_a_created_at,
+    proposalBId: row.proposal_b_id, proposalBTitle: row.proposal_b_title, proposalBCreatedAt: row.proposal_b_created_at, summarySimilarity: row.summary_similarity,
+    tagSimilarity: row.tag_similarity, kindMatch: Boolean(row.kind_match), score: row.score, reasons: parseJson(row.reasons_json, []),
+    createdAt: row.created_at, updatedAt: row.updated_at
+  }));
+}
+
+function resolveArchiveReviewCandidate(id, resolution = 'not-duplicate') {
+  return getDb().prepare("UPDATE archive_review_candidates SET status='reviewed',review_resolution=?,reviewed_at=?,updated_at=? WHERE id=? AND status='pending'")
+    .run(String(resolution || 'not-duplicate').slice(0, 80), new Date().toISOString(), new Date().toISOString(), id).changes;
+}
+
+// 近似重复只能在人工确认后处理：保留一条 pending，将另一条标为 superseded，绝不硬删除。
+function resolveArchiveReviewCandidateByKeeping(id, retainedProposalId) {
+  const conn = getDb();
+  const tx = conn.transaction(() => {
+    const candidate = conn.prepare("SELECT * FROM archive_review_candidates WHERE id=? AND status='pending'").get(id);
+    if (!candidate) return { resolved: false, reason: 'candidate-not-pending' };
+    if (![candidate.proposal_a_id, candidate.proposal_b_id].includes(retainedProposalId)) return { resolved: false, reason: 'retained-proposal-mismatch' };
+    const supersededProposalId = candidate.proposal_a_id === retainedProposalId ? candidate.proposal_b_id : candidate.proposal_a_id;
+    const retained = conn.prepare("SELECT id FROM archive_queue WHERE id=? AND project_id=? AND status='pending'").get(retainedProposalId, candidate.project_id);
+    const superseded = conn.prepare("SELECT * FROM archive_queue WHERE id=? AND project_id=? AND status='pending'").get(supersededProposalId, candidate.project_id);
+    if (!retained || !superseded) return { resolved: false, reason: 'proposal-not-pending' };
+    const now = new Date().toISOString();
+    const changes = conn.prepare("UPDATE archive_queue SET status='superseded',superseded_by=? WHERE id=? AND status='pending'").run(retainedProposalId, supersededProposalId).changes;
+    if (!changes) return { resolved: false, reason: 'proposal-not-pending' };
+    conn.prepare("UPDATE archive_review_candidates SET status='reviewed',review_resolution=?,reviewed_at=?,updated_at=? WHERE id=? AND status='pending'")
+      .run(`keep:${retainedProposalId}`, now, now, id);
+    conn.prepare("UPDATE archive_review_candidates SET status='stale',updated_at=? WHERE status='pending' AND (proposal_a_id=? OR proposal_b_id=?)")
+      .run(now, supersededProposalId, supersededProposalId);
+    return { resolved: true, retainedProposalId, supersededProposalId, estimatedTokensSaved: estimateArchiveProposalContextTokens(rowToArchiveProposal(superseded)) };
+  });
+  return tx.immediate();
+}
+
+// 将元数据折算为检索上下文 Token 的保守估算值。它只用于展示去重后可避免
+// 重复带入检索上下文的量，不代表任何模型供应商已经实际计费的 Token。
+function estimateArchiveProposalContextTokens(proposal) {
+  const metadata = [
+    proposal?.title || '', proposal?.summary || '', proposal?.kind || '', proposal?.category || '',
+    ...(Array.isArray(proposal?.suggestedTags) ? proposal.suggestedTags : [])
+  ].join('\n').trim();
+  return metadata ? Math.max(1, Math.ceil(Buffer.byteLength(metadata, 'utf8') / 4)) : 0;
+}
+
+// 批量按建议去重时，候选对可能共享同一条草稿。按连通组保留创建时间最新的一条，
+// 才不会出现逐对处理造成“中间草稿已失效、较早草稿却被遗漏”的结果。
+function resolveArchiveReviewCandidatesByRecommendation(projectId, candidateIds = []) {
+  const conn = getDb();
+  const normalizedProjectId = String(projectId || '').trim();
+  const ids = [...new Set((Array.isArray(candidateIds) ? candidateIds : []).map(id => String(id || '').trim()).filter(Boolean))].slice(0, 200);
+  if (!normalizedProjectId || !ids.length) return { resolved: false, reason: 'candidate-ids-required' };
+  const placeholders = ids.map(() => '?').join(',');
+  const tx = conn.transaction(() => {
+    const candidates = conn.prepare(`SELECT * FROM archive_review_candidates WHERE project_id=? AND status='pending' AND id IN (${placeholders})`).all(normalizedProjectId, ...ids);
+    if (!candidates.length) return { resolved: false, reason: 'candidate-not-pending' };
+    const proposalIds = [...new Set(candidates.flatMap(candidate => [candidate.proposal_a_id, candidate.proposal_b_id]))];
+    const proposalPlaceholders = proposalIds.map(() => '?').join(',');
+    const proposals = conn.prepare(`SELECT * FROM archive_queue WHERE project_id=? AND status='pending' AND id IN (${proposalPlaceholders})`).all(normalizedProjectId, ...proposalIds)
+      .map(rowToArchiveProposal);
+    const proposalById = new Map(proposals.map(proposal => [proposal.id, proposal]));
+    const adjacency = new Map(proposalIds.map(id => [id, new Set()]));
+    for (const candidate of candidates) {
+      adjacency.get(candidate.proposal_a_id)?.add(candidate.proposal_b_id);
+      adjacency.get(candidate.proposal_b_id)?.add(candidate.proposal_a_id);
+    }
+    const components = [];
+    const visited = new Set();
+    for (const proposalId of proposalIds) {
+      if (visited.has(proposalId) || !proposalById.has(proposalId)) continue;
+      const component = [];
+      const stack = [proposalId];
+      visited.add(proposalId);
+      while (stack.length) {
+        const current = stack.pop();
+        component.push(current);
+        for (const neighbor of adjacency.get(current) || []) {
+          if (!visited.has(neighbor) && proposalById.has(neighbor)) { visited.add(neighbor); stack.push(neighbor); }
+        }
+      }
+      components.push(component);
+    }
+    if (!components.length) return { resolved: false, reason: 'proposal-not-pending' };
+    const now = new Date().toISOString();
+    const supersededProposalIds = [];
+    const retainedProposalIds = [];
+    let estimatedTokensSaved = 0;
+    const supersede = conn.prepare("UPDATE archive_queue SET status='superseded',superseded_by=? WHERE id=? AND status='pending'");
+    for (const component of components) {
+      component.sort((left, right) => {
+        const byCreatedAt = new Date(proposalById.get(right).createdAt || 0) - new Date(proposalById.get(left).createdAt || 0);
+        return byCreatedAt || String(right).localeCompare(String(left));
+      });
+      const retainedProposalId = component[0];
+      retainedProposalIds.push(retainedProposalId);
+      for (const supersededProposalId of component.slice(1)) {
+        if (supersede.run(retainedProposalId, supersededProposalId).changes) {
+          supersededProposalIds.push(supersededProposalId);
+          estimatedTokensSaved += estimateArchiveProposalContextTokens(proposalById.get(supersededProposalId));
+        }
+      }
+    }
+    if (!supersededProposalIds.length) return { resolved: false, reason: 'proposal-not-pending' };
+    const candidatePlaceholders = candidates.map(() => '?').join(',');
+    conn.prepare(`UPDATE archive_review_candidates SET status='reviewed',review_resolution='batch-recommendation',reviewed_at=?,updated_at=? WHERE status='pending' AND id IN (${candidatePlaceholders})`).run(now, now, ...candidates.map(candidate => candidate.id));
+    const supersededPlaceholders = supersededProposalIds.map(() => '?').join(',');
+    conn.prepare(`UPDATE archive_review_candidates SET status='stale',updated_at=? WHERE status='pending' AND (proposal_a_id IN (${supersededPlaceholders}) OR proposal_b_id IN (${supersededPlaceholders}))`).run(now, ...supersededProposalIds, ...supersededProposalIds);
+    return { resolved: true, resolvedCandidateIds: candidates.map(candidate => candidate.id), retainedProposalIds, supersededProposalIds, estimatedTokensSaved };
+  });
+  return tx.immediate();
+}
+
+function runArchiveQueueMaintenance(options = {}) {
+  const conn = options.dbInstance || getDb();
+  const integrityRows = conn.prepare('PRAGMA integrity_check').all();
+  const integrityOk = integrityRows.length === 1 && String(Object.values(integrityRows[0])[0] || '').toLowerCase() === 'ok';
+  const indexPresent = Boolean(conn.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_archive_queue_pending_fingerprint'").get());
+  const invalidStatuses = conn.prepare("SELECT COUNT(*) AS count FROM archive_queue WHERE status NOT IN ('pending','accepted','rejected','superseded') OR status IS NULL").get().count;
+  const missingFingerprints = conn.prepare("SELECT COUNT(*) AS count FROM archive_queue WHERE status='pending' AND (fingerprint IS NULL OR fingerprint='')").get().count;
+  const orphanedSuperseded = conn.prepare("SELECT COUNT(*) AS count FROM archive_queue s WHERE s.status='superseded' AND s.superseded_by IS NOT NULL AND NOT EXISTS (SELECT 1 FROM archive_queue retained WHERE retained.id=s.superseded_by)").get().count;
+  const dedupe = dedupePendingProposals(conn);
+  let cleanup = { executed: false, supersededCount: 0 };
+  if (integrityOk && options.executeExactDedupe !== false && (dedupe.totalSuperseded > 0 || missingFingerprints > 0 || !indexPresent)) {
+    cleanup = { executed: true, ...dedupe.execute() };
+  }
+  const candidates = integrityOk ? refreshArchiveReviewCandidates(conn) : { scannedPending: dedupe.totalPending, candidateCount: 0, skipped: 'integrity_check_failed' };
+  return {
+    checkedAt: new Date().toISOString(), integrityOk, integrityMessages: integrityRows.map(row => String(Object.values(row)[0] || '')),
+    indexPresent: indexPresent || cleanup.executed, invalidStatuses, missingFingerprints, orphanedSuperseded,
+    exactDuplicates: { groups: dedupe.duplicateGroupsCount, candidates: dedupe.totalSuperseded, ...cleanup },
+    metadataReview: candidates
   };
 }
 // [P1-T4-fix] save_memory 成功后清理对应项目的 pending 自动建议（仅清自动来源，不动人工建议）
@@ -1604,7 +1897,8 @@ function recordUsageEvent(event = {}) {
       const allowedKeys = [
         'candidateCount', 'extractedChunkCount', 'bytesRead', 'found', 'mode',
         'warning', 'reject', 'pass', 'addedTags', 'count', 'mergedCount',
-        'totalNotes', 'status', 'ruleMatched', 'stage'
+        'totalNotes', 'status', 'ruleMatched', 'stage',
+        'inputTokens', 'outputTokens', 'totalTokens', 'estimatedTokensSaved', 'dedupedProposalCount'
       ];
       const sanitized = {};
       for (const k of allowedKeys) {
@@ -1690,6 +1984,8 @@ function getUsageSummary(options = {}) {
 
   if (rangeKey === 'today') {
     fromDate = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  } else if (rangeKey === 'all') {
+    fromDate = new Date(0);
   } else if (rangeKey === '30d') {
     fromDate = new Date(now.getTime() - 30 * 86400000);
   } else if (rangeKey === '7d') {
@@ -1731,6 +2027,10 @@ function getUsageSummary(options = {}) {
   let tagSuggestions = 0;
   let similarityChecks = 0;
   let merges = 0;
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let totalTokens = 0;
+  let estimatedTokensSaved = 0;
 
   let modelDurationSum = 0;
   let modelDurationCount = 0;
@@ -1765,6 +2065,14 @@ function getUsageSummary(options = {}) {
         modelDurationSum += dur;
         modelDurationCount++;
       }
+      if (r.metadata_json) {
+        try {
+          const meta = JSON.parse(r.metadata_json);
+          inputTokens += Number(meta.inputTokens) || 0;
+          outputTokens += Number(meta.outputTokens) || 0;
+          totalTokens += Number(meta.totalTokens) || 0;
+        } catch {}
+      }
     } else if (type === 'retrieval') {
       retrievals++;
       if (isSuccess) retrievalHits++;
@@ -1797,6 +2105,9 @@ function getUsageSummary(options = {}) {
       similarityChecks++;
     } else if (type === 'merge') {
       merges++;
+    }
+    if (type === 'archive_dedupe' && r.metadata_json) {
+      try { estimatedTokensSaved += Number(JSON.parse(r.metadata_json).estimatedTokensSaved) || 0; } catch {}
     }
   }
 
@@ -1839,6 +2150,7 @@ function getUsageSummary(options = {}) {
       similarityChecks,
       merges
     },
+    tokens: { input: inputTokens, output: outputTokens, total: totalTokens, estimatedSaved: estimatedTokensSaved },
     rates: {
       modelSuccessRate,
       retrievalHitRate,
@@ -1926,8 +2238,9 @@ module.exports = {
   loadData, getIndexSummary, getNotesSummary, saveData, saveNote, deleteNote, getNote, mergeNote, findSimilarPermanent, recordRetrievalHits,
   saveLink, clearLinks, deleteLinksForNotes, listLinks,
   listChunks, listChunksBatch, saveChunkEmbedding, saveChunkEmbeddingVec, listVectorSyncFailures, checkVectorConsistency, searchVecKnn, deleteChunkEmbeddings, replaceChunks, getFirstChunkHashes,
-  loadArchiveProposals, getArchiveProposal, getArchiveProposalByFingerprint, createArchiveProposal, saveArchiveProposal, saveArchiveProposals, deleteArchiveProposal, acceptArchiveProposal,
-  createArchiveProposalIfAbsent, createOrReuseArchiveProposal, calculateArchiveProposalFingerprint, dedupePendingProposals, clearPendingAutoProposals,
+  loadArchiveProposals, getArchiveProposal, getArchiveProposalByFingerprint, createArchiveProposal, saveArchiveProposal, saveArchiveProposals, deleteArchiveProposal, acceptArchiveProposal, acceptArchiveProposalWithNote,
+  createArchiveProposalIfAbsent, createOrReuseArchiveProposal, calculateArchiveProposalFingerprint, canonicalizeArchiveProposalKind, archiveProposalMetadataSimilarity, dedupePendingProposals,
+  refreshArchiveReviewCandidates, listArchiveReviewCandidates, resolveArchiveReviewCandidate, resolveArchiveReviewCandidateByKeeping, resolveArchiveReviewCandidatesByRecommendation, estimateArchiveProposalContextTokens, runArchiveQueueMaintenance, clearPendingAutoProposals,
   enqueueJob, claimJob, completeJob, failJob, recoverStaleJobs, listJobs, deleteEntityLinksForNote,
   loadMcpEvents, saveMcpEvents, recordMcpEvent,
   loadSyncState, saveSyncState, getSyncConfig, saveSyncConfig,

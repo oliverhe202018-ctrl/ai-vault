@@ -67,6 +67,8 @@ const ARCHIVE_TRIGGER_ENABLED = process.env.ARCHIVE_TRIGGER_ENABLED !== 'false';
 const ARCHIVE_TRIGGER_IDLE_MS = Math.max(60000, Number.parseInt(process.env.ARCHIVE_TRIGGER_IDLE_MS || '300000', 10) || 300000);
 const ARCHIVE_TRIGGER_WINDOW_MS = 30 * 60 * 1000;
 const ARCHIVE_TRIGGER_SWEEP_MS = 60 * 1000;          // 60s 空闲巡检（archiveTriggerCheck 唯一自动入口）
+// 队列自检默认每天一次；最低一小时，避免错误配置造成高频全表巡检。
+const ARCHIVE_QUEUE_AUDIT_INTERVAL_MS = Math.max(60 * 60 * 1000, Number.parseInt(process.env.ARCHIVE_QUEUE_AUDIT_INTERVAL_MS || String(24 * 60 * 60 * 1000), 10) || 24 * 60 * 60 * 1000);
 // [P3-auto-bridge] codex 加入同步源，配合 auto-bridge 自动抓取本地会话
 const SYNC_SOURCES = new Set(['hermes', 'antigravity', 'trae', 'perplexity', 'codex']);
 const PROJECTS_ROOT = path.resolve(process.env.AI_VAULT_PROJECTS_ROOT || path.dirname(__dirname));
@@ -147,12 +149,31 @@ const loadArchiveProposals = store.loadArchiveProposals.bind(store);
 const getArchiveProposal = store.getArchiveProposal.bind(store);
 const createArchiveProposal = store.createArchiveProposal.bind(store);
 const deleteArchiveProposal = store.deleteArchiveProposal.bind(store);
-const acceptArchiveProposal = store.acceptArchiveProposal.bind(store);
 const loadMcpEvents = store.loadMcpEvents.bind(store);
 const saveMcpEvents = store.saveMcpEvents.bind(store);
 const recordMcpEvent = store.recordMcpEvent.bind(store);
 function recordRetrievalEvent(query, found, confidence, projectId) { recordMcpEvent({ tool: 'retrieve_evidence', query, found, confidence, projectId }); }
 function recordSaveMemoryEvent(noteId, title, projectId) { recordMcpEvent({ tool: 'save_memory', noteId, title, projectId }); }
+function archiveProposalToNote(proposal, data, requestedProjectId) {
+  const projectId = data.projects.some(project => project.id === (proposal.projectId || requestedProjectId))
+    ? (proposal.projectId || requestedProjectId)
+    : (data.projects[0]?.id || 'personal-vault');
+  const kind = ['决策', 'SOP', '项目背景', '研究', '知识'].includes(proposal.kind) ? proposal.kind : '知识';
+  const now = new Date().toISOString();
+  return {
+    id: `note-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
+    title: String(proposal.title || '未命名归档').slice(0, 160),
+    kind,
+    category: String(proposal.category || '会话归档'),
+    projectId,
+    tags: Array.isArray(proposal.suggestedTags) ? proposal.suggestedTags.slice(0, 12) : ['自动归档'],
+    content: String(proposal.summary || proposal.content || '').slice(0, 120000),
+    source: proposal.source || 'archive-accept',
+    kindTier: ['决策', 'SOP', '项目背景'].includes(kind) ? 'permanent' : 'literature',
+    createdAt: now,
+    updatedAt: now
+  };
+}
 function compatCallerHint(req) {
   return String(req.headers['x-vault-source'] || req.headers['user-agent'] || req.socket.remoteAddress || 'unknown')
     .replace(/\s+/g, ' ')
@@ -414,6 +435,7 @@ async function callConfiguredModel(data, connectionId, messages, options = {}) {
   let modelName = null;
   let callSuccess = false;
   let callError = null;
+  let tokenUsage = null;
 
   try {
     const settings = modelSettings(data);
@@ -434,6 +456,13 @@ async function callConfiguredModel(data, connectionId, messages, options = {}) {
       if (!response.ok) throw new Error(payload.error?.message || `模型请求失败（${response.status}）`);
       const content = payload.choices?.[0]?.message?.content;
       if (!content) throw new Error('模型没有返回可用内容');
+      const providerUsage = payload.usage || {};
+      tokenUsage = {
+        inputTokens: Number(providerUsage.prompt_tokens ?? providerUsage.input_tokens) || 0,
+        outputTokens: Number(providerUsage.completion_tokens ?? providerUsage.output_tokens) || 0,
+        totalTokens: Number(providerUsage.total_tokens) || 0
+      };
+      if (!tokenUsage.totalTokens) tokenUsage.totalTokens = tokenUsage.inputTokens + tokenUsage.outputTokens;
       callSuccess = true;
       return { connection: publicModelConnection(connection, secrets), content: typeof content === 'string' ? content : JSON.stringify(content) };
     } finally { clearTimeout(timer); }
@@ -451,7 +480,8 @@ async function callConfiguredModel(data, connectionId, messages, options = {}) {
       model: modelName,
       success: callSuccess ? 1 : 0,
       durationMs,
-      errorCode
+      errorCode,
+      metadata: tokenUsage || undefined
     });
   }
 }
@@ -1413,11 +1443,13 @@ function serveStatic(req, res, pathname) {
       fs.readFile(path.join(PUBLIC_DIR, 'index.html'), (fallbackError, fallback) => {
         if (fallbackError) { res.statusCode = 404; return res.end('Not Found'); }
         res.setHeader('Content-Type', mime['.html']);
+        res.setHeader('Cache-Control', 'no-store, max-age=0');
         res.end(fallback);
       });
       return;
     }
     res.setHeader('Content-Type', mime[path.extname(filePath)] || 'application/octet-stream');
+    if (path.extname(filePath) === '.html') res.setHeader('Cache-Control', 'no-store, max-age=0');
     res.end(content);
   });
 }
@@ -1522,7 +1554,7 @@ const server = http.createServer(async (req, res) => {
     rateLimitMap.set(rlKey, hits);
     // [P3-T2] scope 拦截：write/admin 才能写，admin 才能删/管理 token
     const isWrite = method === 'POST' || method === 'PUT' || method === 'DELETE';
-    const isAdminOnly = pathname.startsWith('/api/tokens') || pathname.startsWith('/api/audit') || pathname.startsWith('/api/health/vectors') || pathname === '/api/sync/git' || pathname === '/api/maintenance/low-value-scan' || pathname === '/api/maintenance/freshness-scan' || pathname.startsWith('/api/archive/proposals') && method === 'DELETE';
+    const isAdminOnly = pathname.startsWith('/api/tokens') || pathname.startsWith('/api/audit') || pathname.startsWith('/api/health/vectors') || pathname === '/api/sync/git' || pathname === '/api/maintenance/low-value-scan' || pathname === '/api/maintenance/freshness-scan' || pathname === '/api/maintenance/archive-queue' || pathname.startsWith('/api/archive/proposals') && method === 'DELETE';
     if (isWrite && !['write', 'admin'].includes(authInfo.scope)) {
       store.writeAudit({ tokenId: authInfo.id, tokenName: authInfo.name, action: 'forbidden_write', ip: req.socket.remoteAddress, detail: pathname });
       return sendJson(res, 403, { error: 'Forbidden: write scope required' });
@@ -1765,7 +1797,7 @@ const server = http.createServer(async (req, res) => {
   // [P2-T5] 归档建议草稿管理（server 端路由；MCP 同名工具调用这些函数）
   if (pathname === '/api/archive/proposals' && method === 'GET') {
     const projectId = resolveCompatProjectId(data, query.project, '/api/archive/proposals', req);
-    return sendJson(res, 200, { projectId, proposals: loadArchiveProposals(projectId) });
+    return sendJson(res, 200, { projectId, proposals: loadArchiveProposals(projectId), reviewCandidates: store.listArchiveReviewCandidates(projectId) });
   }
   if (pathname === '/api/archive/proposals' && method === 'POST') {
     try {
@@ -1783,11 +1815,80 @@ const server = http.createServer(async (req, res) => {
       });
     } catch (e) { return sendJson(res, 400, { error: e.message || 'Invalid JSON' }); }
   }
+  if (pathname.startsWith('/api/archive/proposals/review-candidates/') && pathname.endsWith('/resolve') && method === 'POST') {
+    try {
+      const candidateId = decodeURIComponent(pathname.slice('/api/archive/proposals/review-candidates/'.length, -'/resolve'.length));
+      const body = await parseJsonBody(req);
+      let result;
+      if (body.action === 'keep-both') {
+        result = { resolved: store.resolveArchiveReviewCandidate(candidateId, 'keep-both') === 1, resolution: 'keep-both' };
+      } else if (body.action === 'keep-one') {
+        result = store.resolveArchiveReviewCandidateByKeeping(candidateId, String(body.retainedProposalId || ''));
+      } else {
+        return sendJson(res, 400, { error: 'action must be keep-one or keep-both' });
+      }
+      if (!result.resolved) return sendJson(res, 409, { success: false, error: result.reason || 'Candidate is no longer pending' });
+      if (body.action === 'keep-one') {
+        store.recordUsageEvent({ eventType: 'archive_dedupe', source: '/api/archive/proposals/review-candidates/resolve', projectId: (store.getArchiveProposal(result.retainedProposalId) || {}).projectId || null, success: 1, resultCount: 1, metadata: { estimatedTokensSaved: result.estimatedTokensSaved || 0, dedupedProposalCount: 1 } });
+      }
+      store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'archive_review_resolve', resourceId: candidateId, ip: req.socket.remoteAddress, detail: result.resolution || `keep:${result.retainedProposalId}` });
+      return sendJson(res, 200, { success: true, result });
+    } catch (error) { return sendJson(res, 400, { error: error.message || 'Invalid JSON' }); }
+  }
+  if (pathname === '/api/archive/proposals/review-candidates/resolve-batch' && method === 'POST') {
+    try {
+      const body = await parseJsonBody(req);
+      const projectId = resolveCompatProjectId(data, body.projectId, '/api/archive/proposals/review-candidates/resolve-batch', req);
+      const result = store.resolveArchiveReviewCandidatesByRecommendation(projectId, body.candidateIds);
+      if (!result.resolved) return sendJson(res, 409, { success: false, error: result.reason || 'Candidates are no longer pending' });
+      store.recordUsageEvent({ eventType: 'archive_dedupe', source: '/api/archive/proposals/review-candidates/resolve-batch', projectId, success: 1, resultCount: result.supersededProposalIds.length, metadata: { estimatedTokensSaved: result.estimatedTokensSaved, dedupedProposalCount: result.supersededProposalIds.length } });
+      store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'archive_review_resolve_batch', ip: req.socket.remoteAddress, detail: JSON.stringify({ candidateCount: result.resolvedCandidateIds.length, supersededCount: result.supersededProposalIds.length }) });
+      return sendJson(res, 200, { success: true, result });
+    } catch (error) { return sendJson(res, 400, { error: error.message || 'Invalid JSON' }); }
+  }
   if (pathname.startsWith('/api/archive/proposals/') && method === 'DELETE') {
     const id = decodeURIComponent(pathname.slice('/api/archive/proposals/'.length));
     const changes = deleteArchiveProposal(id);
     if (changes === 0) return sendJson(res, 404, { success: false, error: 'Proposal not found' });
     return sendJson(res, 200, { success: true, deleted: true });
+  }
+  // 批量接受：页面快照可能过期；已不再 pending 的项作为 skipped 返回，不能中断剩余入库。
+  if (pathname === '/api/archive/proposals/accept-batch' && method === 'POST') {
+    const t0 = Date.now();
+    try {
+      const body = await parseJsonBody(req);
+      const proposalIds = [...new Set((Array.isArray(body.proposalIds) ? body.proposalIds : []).map(id => String(id || '').trim()).filter(Boolean))].slice(0, 100);
+      if (!proposalIds.length) return sendJson(res, 400, { error: 'proposalIds is required' });
+      const requestedProjectId = resolveCompatProjectId(data, body.projectId, '/api/archive/proposals/accept-batch', req);
+      const accepted = [];
+      const skipped = [];
+      const failed = [];
+      for (const proposalId of proposalIds) {
+        const proposal = getArchiveProposal(proposalId);
+        if (!proposal) { skipped.push({ proposalId, reason: 'not-found' }); continue; }
+        if (proposal.projectId !== requestedProjectId) { skipped.push({ proposalId, reason: 'project-mismatch' }); continue; }
+        if (proposal.status !== 'pending') { skipped.push({ proposalId, reason: 'not-pending' }); continue; }
+        const note = archiveProposalToNote(proposal, data, requestedProjectId);
+        try {
+          const result = store.acceptArchiveProposalWithNote(proposal.id, note);
+          if (!result.accepted) { skipped.push({ proposalId, reason: 'not-pending' }); continue; }
+          recordSaveMemoryEvent(note.id, note.title, note.projectId);
+          store.recordUsageEvent({ eventType: 'archive', source: '/api/archive/proposals/accept-batch', projectId: note.projectId, noteId: note.id, success: 1, durationMs: Date.now() - t0, resultCount: 1 });
+          accepted.push({ proposalId, note });
+        } catch (error) {
+          failed.push({ proposalId, error: error.message || 'archive failed' });
+          store.recordUsageEvent({ eventType: 'archive', source: '/api/archive/proposals/accept-batch', projectId: proposal.projectId, success: 0, durationMs: Date.now() - t0, resultCount: 0, errorCode: classifyGeneralError(error) });
+        }
+      }
+      if (accepted.length) scheduleVectorAndLinksUpdate(loadData());
+      return sendJson(res, 200, {
+        success: failed.length === 0,
+        acceptedProposalIds: accepted.map(item => item.proposalId),
+        skippedProposalIds: skipped.map(item => item.proposalId),
+        failed,
+        notes: accepted.map(item => item.note)
+      });
+    } catch (error) { return sendJson(res, 400, { error: error.message || 'Invalid JSON' }); }
   }
   // [P2-T5] 接受归档草稿：转为正式笔记
   if (pathname === '/api/archive/proposals/accept' && method === 'POST') {
@@ -1804,22 +1905,16 @@ const server = http.createServer(async (req, res) => {
         store.recordUsageEvent({ eventType: 'archive', source: '/api/archive/proposals/accept', projectId: proposalObj.projectId, success: 0, durationMs: Date.now() - t0, resultCount: 0, errorCode: 'validation' });
         return sendJson(res, 409, { success: false, error: 'Proposal is not pending' });
       }
-      const changes = acceptArchiveProposal(proposalObj.id);
-      if (changes === 0) {
+      const note = archiveProposalToNote(proposalObj, data, body.projectId);
+      const accepted = store.acceptArchiveProposalWithNote(proposalObj.id, note);
+      if (!accepted.accepted) {
         store.recordUsageEvent({ eventType: 'archive', source: '/api/archive/proposals/accept', projectId: proposalObj.projectId, success: 0, durationMs: Date.now() - t0, resultCount: 0, errorCode: 'validation' });
         return sendJson(res, 409, { success: false, error: 'Proposal is not pending' });
       }
-      const now = new Date().toISOString();
-      const projectId = data.projects.some(p => p.id === (proposalObj.projectId || body.projectId)) ? (proposalObj.projectId || body.projectId) : (data.projects[0]?.id || 'personal-vault');
-      const acceptKind = ['决策', 'SOP', '项目背景', '研究', '知识'].includes(proposalObj.kind) ? proposalObj.kind : '知识';
-      const acceptPinAllowed = ['决策', 'SOP', '项目背景'].includes(acceptKind);
-      const note = { id: `note-${Date.now()}`, title: String(proposalObj.title || '未命名归档').slice(0, 160), kind: acceptKind, category: String(proposalObj.category || '会话归档'), projectId, tags: Array.isArray(proposalObj.suggestedTags) ? proposalObj.suggestedTags.slice(0, 12) : ['自动归档'], content: String(proposalObj.summary || proposalObj.content || '').slice(0, 120000), source: proposalObj.source || 'archive-accept', kindTier: acceptPinAllowed ? 'permanent' : 'literature', createdAt: now, updatedAt: now };
-      data.notes.unshift(note);
-      if (!data.categories.includes(note.category)) data.categories.push(note.category);
-      recordSaveMemoryEvent(note.id, note.title, projectId);
-      saveData(data);
-      store.recordUsageEvent({ eventType: 'archive', source: '/api/archive/proposals/accept', projectId, noteId: note.id, success: 1, durationMs: Date.now() - t0, resultCount: 1 });
-      return sendJson(res, 201, { success: true, updated: true, changes, note });
+      recordSaveMemoryEvent(note.id, note.title, note.projectId);
+      scheduleVectorAndLinksUpdate(loadData());
+      store.recordUsageEvent({ eventType: 'archive', source: '/api/archive/proposals/accept', projectId: note.projectId, noteId: note.id, success: 1, durationMs: Date.now() - t0, resultCount: 1 });
+      return sendJson(res, 201, { success: true, updated: true, changes: 1, note });
     } catch (error) {
       store.recordUsageEvent({ eventType: 'archive', source: '/api/archive/proposals/accept', projectId: proposalObj?.projectId, success: 0, durationMs: Date.now() - t0, resultCount: 0, errorCode: classifyGeneralError(error) });
       return sendJson(res, 400, { error: error.message || 'Invalid JSON' });
@@ -2076,6 +2171,13 @@ const server = http.createServer(async (req, res) => {
       store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'freshness_scan', ip: req.socket.remoteAddress, detail: `candidates=${result.candidateCount}` });
       return sendJson(res, 200, result);
     } catch (error) { return sendJson(res, 400, { error: error.message || 'Freshness scan failed' }); }
+  }
+  if (pathname === '/api/maintenance/archive-queue' && method === 'POST') {
+    try {
+      const result = store.runArchiveQueueMaintenance({ executeExactDedupe: true });
+      store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'archive_queue_maintenance', ip: req.socket.remoteAddress, detail: JSON.stringify({ integrityOk: result.integrityOk, superseded: result.exactDuplicates.supersededCount, reviewCandidates: result.metadataReview.candidateCount }) });
+      return sendJson(res, 200, { success: true, result });
+    } catch (error) { return sendJson(res, 500, { error: error.message || 'Archive queue maintenance failed' }); }
   }
   if (pathname === '/api/onboarding/check' && method === 'POST') {
     try {
@@ -2508,6 +2610,23 @@ function archiveTriggerSweep() {
   projectIds.forEach(id => archiveTriggerCheck(id));
 }
 
+let archiveQueueMaintenanceBusy = false;
+function runScheduledArchiveQueueMaintenance() {
+  if (archiveQueueMaintenanceBusy) return null;
+  archiveQueueMaintenanceBusy = true;
+  try {
+    const result = store.runArchiveQueueMaintenance({ executeExactDedupe: true });
+    const exact = result.exactDuplicates;
+    console.log(`[AI Vault] archive queue maintenance: integrity=${result.integrityOk ? 'ok' : 'failed'} exact_superseded=${exact.supersededCount} metadata_review=${result.metadataReview.candidateCount}`);
+    return result;
+  } catch (error) {
+    console.warn('[AI Vault] archive queue maintenance failed:', error.message);
+    return null;
+  } finally {
+    archiveQueueMaintenanceBusy = false;
+  }
+}
+
 // ── [P2-T5-fix] jobs worker：单循环 5s 轮询、unref、进程内防重入；仅 SQLite，无外部 MQ ──
 const JOB_HANDLERS = new Map();
 let jobWorkerBusy = false;
@@ -2609,6 +2728,7 @@ const listener = () => {
   console.log(`[AI Vault] embedder status: ${embedder.getStatus().status}`); // [P2-T1]
   console.log(`[AI Vault] vector backend: ${vectorStore.getStatus().backend} (chunks=${vectorStore.getStatus().chunkCount})`); // [P2-T1]
   maybeRunDailySync();
+  setTimeout(runScheduledArchiveQueueMaintenance, 0);
   setTimeout(() => { initializeVectorStore().catch(e => console.warn('[AI Vault] startup vector build failed:', e.message)); }, 0);
 };
 if (USE_TLS) {
@@ -2619,6 +2739,7 @@ if (USE_TLS) {
   server.listen(PORT, BIND_HOST, listener);
 }
 setInterval(maybeRunDailySync, 30 * 60 * 1000).unref();
+setInterval(runScheduledArchiveQueueMaintenance, ARCHIVE_QUEUE_AUDIT_INTERVAL_MS).unref();
 // [P2-T5] 归档 Hook 每 30 秒检测一次会话收尾信号
 setInterval(() => { maybeTriggerArchiveProposal().catch(e => console.warn('[AI Vault] archive hook failed:', e.message)); }, ARCHIVE_HOOK_INTERVAL_MS).unref();
 // [P1-T4-fix] 60s 空闲巡检：archiveTriggerCheck 的唯一自动入口；ENABLED=false 时不启动
@@ -2633,5 +2754,6 @@ module.exports = {
   server,
   maybeTriggerArchiveProposal,
   archiveTriggerCheck,
+  runScheduledArchiveQueueMaintenance,
   getVectorInitializationState: () => ({ ...vectorInitializationState })
 };

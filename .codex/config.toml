@@ -1,8 +1,11 @@
-[mcp_servers.ai_vault]
-command = "node"
-args = ["D:\\project\\ai-vault\\mcp-server.js"]
-cwd = "D:\\project\\ai-vault"
+[mcp_servers.ai-vault]
+command = 'C:\Users\a2515\AppData\Local\OpenAI\Codex\runtimes\cua_node\5b26acff135cec6b\bin\node.exe'
+args = ["d:\\project\\ai-vault\\mcp-server.js"]
+cwd = "d:\\project\\ai-vault"
 enabled = true
-default_tools_approval_mode = "writes"
-startup_timeout_sec = 10
+startup_timeout_sec = 30
 tool_timeout_sec = 30
+
+[mcp_servers.ai-vault.env]
+AI_VAULT_SERVER = "http://127.0.0.1:3000"
+AI_VAULT_TOKEN = "2c73f8ba702fc969c0bef6f2d3682cf93143a47a"
