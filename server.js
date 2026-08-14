@@ -1630,6 +1630,11 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, store.getNotesSummary(String(query.project || '').trim()));
   }
 
+  // [C3] 归档问题清单：SQL 侧计算，供 MCP get_archive_queue 使用，避免拉取全量 notes（46MB 级）
+  if (pathname === '/api/notes/issues' && method === 'GET') {
+    return sendJson(res, 200, store.getNoteIssues(String(query.project || '').trim()));
+  }
+
   // The first page only needs an empty inbox placeholder.  Generating archive
   // suggestions requires a full graph and is deferred to the Inbox view.
   if (pathname === '/api/inbox' && method === 'GET' && query.summary === '1') {

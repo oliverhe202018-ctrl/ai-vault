@@ -267,15 +267,9 @@ function archiveQueueNoteIssues(note) {
 }
 
 async function archiveQueue(projectId) {
-  const payload = await apiRequest('GET', '/api/notes', { query: projectId ? { project: projectId } : {} });
-  const notes = (payload && Array.isArray(payload.notes)) ? payload.notes : [];
-  return notes
-    .filter(note => !projectId || (note.projectId || 'personal-vault') === projectId)
-    .map(note => {
-      const issues = archiveQueueNoteIssues(note);
-      return issues.length ? { id: note.id, title: note.title, kind: note.kind || '知识', issues } : null;
-    })
-    .filter(Boolean);
+  // [C3] 改走 SQL 侧轻量端点 /api/notes/issues，不再拉取全量 notes（旧路径 46MB 级）
+  const payload = await apiRequest('GET', '/api/notes/issues', { query: projectId ? { project: projectId } : {} });
+  return (payload && Array.isArray(payload.notes)) ? payload.notes : [];
 }
 
 // [P3-T1] propose_archive：POST /api/archive/proposals（写操作需要 write/admin scope token）

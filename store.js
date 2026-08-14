@@ -579,6 +579,37 @@ function getNotesSummary(requestedProjectId) {
   };
 }
 
+// [C3] 归档问题清单（SQL 侧计算）：MCP get_archive_queue 的轻量数据源，不传输 content。
+// 判定语义与 mcp-server.js archiveQueueNoteIssues 在 rowToNote 兜底后的结果一致：
+// kind/category 在读取侧总有兜底值，因此实际可触发的 issue 为 缺标签/未分类/无双链。
+function getNoteIssues(requestedProjectId) {
+  const conn = getDb();
+  const projectIds = conn.prepare('SELECT id FROM projects').all().map(row => row.id);
+  const projectId = projectIds.includes(requestedProjectId)
+    ? requestedProjectId
+    : (projectIds.includes('personal-vault') ? 'personal-vault' : projectIds[0] || 'personal-vault');
+  const rows = conn.prepare(`
+    SELECT id, title,
+      COALESCE(NULLIF(kind, ''), '知识') AS kind,
+      CASE WHEN json_valid(tags_json) AND json_type(tags_json) = 'array'
+        THEN CASE WHEN EXISTS (SELECT 1 FROM json_each(tags_json) WHERE TRIM(COALESCE(value, '')) <> '') THEN 0 ELSE 1 END
+        ELSE 1 END AS no_tags,
+      CASE WHEN COALESCE(NULLIF(category, ''), '未分类') = '未分类' THEN 1 ELSE 0 END AS no_category,
+      CASE WHEN content LIKE '%[[%' THEN 0 ELSE 1 END AS no_links
+    FROM notes
+    WHERE project_id = ?
+    ORDER BY datetime(updated_at) DESC
+  `).all(projectId);
+  const notes = rows.map(row => {
+    const issues = [];
+    if (row.no_tags) issues.push('缺少标签');
+    if (row.no_category) issues.push('未分类');
+    if (row.no_links) issues.push('未建立显式双链');
+    return issues.length ? { id: row.id, title: row.title, kind: row.kind, issues } : null;
+  }).filter(Boolean);
+  return { projectId, notes };
+}
+
 function rowToProject(row) {
   return {
     id: row.id,
@@ -2235,7 +2266,7 @@ function getTokenPlaintext() {
 
 module.exports = {
   DB_FILE, SECRETS_FILE, getDb, migrateSchema, hasVecSupport,
-  loadData, getIndexSummary, getNotesSummary, saveData, saveNote, deleteNote, getNote, mergeNote, findSimilarPermanent, recordRetrievalHits,
+  loadData, getIndexSummary, getNotesSummary, getNoteIssues, saveData, saveNote, deleteNote, getNote, mergeNote, findSimilarPermanent, recordRetrievalHits,
   saveLink, clearLinks, deleteLinksForNotes, listLinks,
   listChunks, listChunksBatch, saveChunkEmbedding, saveChunkEmbeddingVec, listVectorSyncFailures, checkVectorConsistency, searchVecKnn, deleteChunkEmbeddings, replaceChunks, getFirstChunkHashes,
   loadArchiveProposals, getArchiveProposal, getArchiveProposalByFingerprint, createArchiveProposal, saveArchiveProposal, saveArchiveProposals, deleteArchiveProposal, acceptArchiveProposal, acceptArchiveProposalWithNote,
