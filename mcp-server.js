@@ -114,9 +114,10 @@ function tags(value) {
 }
 
 // [P3-T1] search_vault：调用 /api/notes?search= 关键词过滤
+// [C2] 启用 graph=0&limit=12：工具只取前 12 条且不使用 graph，服务端截断避免全量传输
 async function searchNotes(query, projectId, limit) {
   const payload = requirePayloadObject(await apiRequest('GET', '/api/notes', {
-    query: { search: query, project: projectId }
+    query: { search: query, project: projectId, graph: '0', limit: '12' }
   }), 'search_vault');
   const notes = (payload && Array.isArray(payload.notes)) ? payload.notes : [];
   const trimmed = notes.slice(0, Math.min(Math.max(Number(limit) || 6, 1), 12));
