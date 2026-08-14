@@ -43,7 +43,8 @@ check('rel_type contradicts style exists', html.includes('data-rel-type="contrad
 check('rel_type part-of style exists', html.includes('data-rel-type="part-of"'));
 check('graph meta exposes visibleLinks', /meta:\s*\{[^}]*visibleLinks:\s*explicit\s*\+\s*semantic/.test(server));
 check('graph meta exposes hiddenLinks', /meta:\s*\{[^}]*hiddenLinks:\s*suggested/.test(server));
-check('Task 9 /api/notes excludes suggested by default', /buildGraph\(notes,\s*\{\s*includeSuggested:\s*query\.includeSuggested\s*===\s*'1'\s*\}\)/.test(server));
+// [C4] 调用点改为 buildGraphCached 包装（内部以同一 options 调 buildGraph），断言同步改指活代码路径
+check('Task 9 /api/notes excludes suggested by default', /buildGraphCached\(notes,\s*\{\s*includeSuggested:\s*query\.includeSuggested\s*===\s*'1'\s*\}/.test(server));
 check('no D3 dependency', !Object.keys({ ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) }).some(name => /^d3(?:-|$)/.test(name)));
 
 async function checkApi() {

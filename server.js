@@ -14,6 +14,7 @@ const reranker = require('./reranker');
 const onboarding = require('./onboarding');
 const lowValueScan = require('./low-value-scan');
 const freshnessScan = require('./freshness-scan');
+const graphCache = require('./graph-cache');
 
 const PORT = process.env.PORT || 3000;
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -1179,7 +1180,8 @@ function buildGraph(notes, options = {}) {
 
   // 1. explicit 边：人工 [[链接]]（同项目或跨项目均允许，但同项目 ×1.5）
   // [P3-T3-fix] rel_type 透传：从 links 表建立 (source:target:type) → rel_type 索引，供 Live Map 着色
-  const allLinks = store.listLinks();
+  // [C4] 允许调用方传入已查好的 allLinks（指纹计算已查过一次），避免重复 SQL
+  const allLinks = options.allLinks || store.listLinks();
   const relTypeOf = new Map(allLinks.map(l => [`${l.source_id}:${l.target_id}:${l.type}`, l.rel_type || 'similar']));
   notes.forEach(note => {
     noteLinks(note).forEach(title => {
@@ -1244,6 +1246,12 @@ function buildGraph(notes, options = {}) {
   const explicit = links.filter(link => link.type === 'explicit').length;
   const semantic = links.filter(link => link.type === 'semantic').length;
   const suggested = links.filter(link => link.type === 'suggested').length;
+  // [C4] linkCount 复杂度修复：一次遍历 links 累计度数，替代每节点 O(L) 的 filter（原 O(N·L)）
+  const connectionCounts = new Map();
+  links.forEach(link => {
+    connectionCounts.set(link.source, (connectionCounts.get(link.source) || 0) + 1);
+    connectionCounts.set(link.target, (connectionCounts.get(link.target) || 0) + 1);
+  });
   return {
     nodes: notes.map(note => ({
       id: note.id,
@@ -1252,13 +1260,24 @@ function buildGraph(notes, options = {}) {
       kind: note.kind || '知识',
       projectId: note.projectId || 'personal-vault',
       tags: normalizeTags(note.tags),
-      linkCount: links.filter(link => link.source === note.id || link.target === note.id).length,
+      linkCount: connectionCounts.get(note.id) || 0,
       autoLinkCount: (note.autoLinks || []).length,
       updatedAt: note.updatedAt
     })),
     links,
     meta: { generatedIn: Date.now() - start, explicit, semantic, suggested, visibleLinks: explicit + semantic, hiddenLinks: suggested }
   };
+}
+
+// [C4] 指纹缓存包装：同一数据状态下的重复构图直接命中缓存（/api/graph 全量重算实测 3.4s 级）
+function buildGraphCached(notes, options, cacheKey) {
+  const allLinks = store.listLinks();
+  const fingerprint = graphCache.fingerprintOf(notes, allLinks);
+  const cached = graphCache.get(cacheKey, fingerprint);
+  if (cached) return cached;
+  const graph = buildGraph(notes, { ...options, allLinks });
+  graphCache.set(cacheKey, fingerprint, graph);
+  return graph;
 }
 
 // [P1-T7] getMemoryContext 改用 retrieveIndexedEvidence 的 excerpts 组装 Context Pack
@@ -1673,7 +1692,7 @@ const server = http.createServer(async (req, res) => {
     else if (limitN > 0) notes = notes.slice(0, limitN);
     // [T9] suggested 边默认不下发（前端默认隐藏且未加载），?includeSuggested=1 时按需返回
     const graph = wantGraph
-      ? buildGraph(notes, { includeSuggested: query.includeSuggested === '1' })
+      ? buildGraphCached(notes, { includeSuggested: query.includeSuggested === '1' }, `notes:${projectId}:${search}:${category}:${pageN}:${pageSizeN}:${limitN}:${query.includeSuggested === '1'}`)
       : { nodes: [], links: [], meta: { skipped: true, reason: 'graph=0' } };
     const tGraph = Date.now();
     const payload = { projectId, notes, categories: data.categories, projects: data.projects, graph };
@@ -1682,7 +1701,10 @@ const server = http.createServer(async (req, res) => {
     console.log(`[perf] /api/notes loadData=${loadDataMs}ms filter=${tFilter - t0}ms buildGraph=${tGraph - tFilter}ms send=${Date.now() - tGraph}ms total=${Date.now() - tLoad0}ms notes=${notes.length}/${total} links=${graph.links.length} meta=${JSON.stringify(graph.meta)}`);
     return;
   }
-  if (pathname === '/api/graph' && method === 'GET') return sendJson(res, 200, buildGraph(query.project ? data.notes.filter(note => (note.projectId || 'personal-vault') === query.project) : data.notes, { includeSuggested: query.includeSuggested === '1' }));
+  if (pathname === '/api/graph' && method === 'GET') {
+    const graphNotes = query.project ? data.notes.filter(note => (note.projectId || 'personal-vault') === query.project) : data.notes;
+    return sendJson(res, 200, buildGraphCached(graphNotes, { includeSuggested: query.includeSuggested === '1' }, `graph:${query.project || 'all'}:${query.includeSuggested === '1'}`));
+  }
   if (pathname === '/api/templates' && method === 'GET') return sendJson(res, 200, { templates: KNOWLEDGE_TEMPLATES });
   if (pathname === '/api/memory' && method === 'GET') {
     const project = data.projects.find(item => item.id === query.project);
