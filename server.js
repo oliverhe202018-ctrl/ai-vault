@@ -1346,24 +1346,12 @@ function getDatabaseHealth() {
 }
 
 function buildSystemOverview(data, projectId) {
-  const notes = Array.isArray(data.notes) ? data.notes : [];
   const projects = Array.isArray(data.projects) ? data.projects : [];
-  const tagSet = new Set();
-  const kindSet = new Set();
-  const communityCounts = {};
-  const noteStats = new Map(projects.map(project => [project.id, { noteCount: 0, updatedAt: null }]));
-
-  for (const note of notes) {
-    const kind = String(note.kind || '知识');
-    kindSet.add(kind);
-    communityCounts[kind] = (communityCounts[kind] || 0) + 1;
-    for (const tag of Array.isArray(note.tags) ? note.tags : []) tagSet.add(String(tag));
-    const stat = noteStats.get(note.projectId || 'personal-vault');
-    if (stat) {
-      stat.noteCount += 1;
-      if (note.updatedAt && (!stat.updatedAt || note.updatedAt > stat.updatedAt)) stat.updatedAt = note.updatedAt;
-    }
-  }
+  // [C5] 笔记侧统计改 SQL 聚合（store.getOverviewNoteStats），不再遍历全量 notes；
+  // 快照 diff 验证：改动前后 /api/system/overview 响应逐字段一致（artifacts/overview-before/after.json）
+  const noteAgg = store.getOverviewNoteStats();
+  const perProject = new Map(noteAgg.perProject.map(row => [row.project_id, row]));
+  const communityCounts = noteAgg.communityCounts;
 
   const settings = modelSettings(data);
   const embedStatus = embedder.getStatus();
@@ -1372,15 +1360,15 @@ function buildSystemOverview(data, projectId) {
 
   return {
     stats: {
-      totalNotes: notes.length,
+      totalNotes: noteAgg.totalNotes,
       totalProjects: projects.length,
-      totalTags: tagSet.size,
-      totalKinds: kindSet.size,
+      totalTags: noteAgg.totalTags,
+      totalKinds: noteAgg.totalKinds,
       projectStats: projects.map(project => ({
         id: project.id,
         name: project.name,
-        noteCount: noteStats.get(project.id)?.noteCount || 0,
-        updatedAt: noteStats.get(project.id)?.updatedAt || project.updatedAt || project.createdAt || null
+        noteCount: perProject.get(project.id)?.note_count || 0,
+        updatedAt: perProject.get(project.id)?.updated_at || project.updatedAt || project.createdAt || null
       })),
       communityCounts
     },

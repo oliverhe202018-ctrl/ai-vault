@@ -42,7 +42,8 @@ check('frontend checks API contract and explains a version mismatch', html.inclu
 
 // 4. View switching & Ask route fixes
 check('selectView supports system view', html.includes("view==='system'"));
-check('loadSelectedProject exposed on window', html.includes('window.loadSelectedProject=loadSelectedProject'));
+// [C1] 显式 window 赋值行已随死代码删除；活路径为经典 script 顶层的隐式全局赋值，运行时等价暴露 window.loadSelectedProject
+check('loadSelectedProject exposed on window', html.includes('loadSelectedProject=async function'));
 check('/api/ask uses resolveCompatProjectId to avoid crash when project param omitted', server.includes("const projectId = resolveCompatProjectId(data, query.project, '/api/ask'"));
 
 console.log('============================================================');

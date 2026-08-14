@@ -610,6 +610,26 @@ function getNoteIssues(requestedProjectId) {
   return { projectId, notes };
 }
 
+// [C5] 系统总览的笔记侧统计（SQL 聚合）：替代 buildSystemOverview 对全量 notes 的 JS 遍历。
+// 语义对齐 JS 版：kind 空串回退 '知识'；project_id 空串回退 'personal-vault'；
+// totalTags 等价 JS 的 Set<String(tag)>（json_each 展开后按文本去重）；tags_json 非法的行在 JS 侧 parse 回退 []，SQL 侧用 CTE 排除。
+function getOverviewNoteStats() {
+  const conn = getDb();
+  const totalNotes = conn.prepare('SELECT COUNT(*) AS c FROM notes').get().c;
+  const kindRows = conn.prepare(`SELECT COALESCE(NULLIF(kind, ''), '知识') AS kind, COUNT(*) AS c FROM notes GROUP BY 1`).all();
+  const communityCounts = {};
+  for (const row of kindRows) communityCounts[row.kind] = row.c;
+  const totalTags = conn.prepare(`
+    WITH valid AS (SELECT tags_json FROM notes WHERE json_valid(tags_json) AND json_type(tags_json) = 'array')
+    SELECT COUNT(DISTINCT CAST(value AS TEXT)) AS c FROM valid, json_each(valid.tags_json)
+  `).get().c;
+  const perProject = conn.prepare(`
+    SELECT COALESCE(NULLIF(project_id, ''), 'personal-vault') AS project_id, COUNT(*) AS note_count, MAX(updated_at) AS updated_at
+    FROM notes GROUP BY 1
+  `).all();
+  return { totalNotes, communityCounts, totalKinds: kindRows.length, totalTags, perProject };
+}
+
 function rowToProject(row) {
   return {
     id: row.id,
@@ -2266,7 +2286,7 @@ function getTokenPlaintext() {
 
 module.exports = {
   DB_FILE, SECRETS_FILE, getDb, migrateSchema, hasVecSupport,
-  loadData, getIndexSummary, getNotesSummary, getNoteIssues, saveData, saveNote, deleteNote, getNote, mergeNote, findSimilarPermanent, recordRetrievalHits,
+  loadData, getIndexSummary, getNotesSummary, getNoteIssues, getOverviewNoteStats, saveData, saveNote, deleteNote, getNote, mergeNote, findSimilarPermanent, recordRetrievalHits,
   saveLink, clearLinks, deleteLinksForNotes, listLinks,
   listChunks, listChunksBatch, saveChunkEmbedding, saveChunkEmbeddingVec, listVectorSyncFailures, checkVectorConsistency, searchVecKnn, deleteChunkEmbeddings, replaceChunks, getFirstChunkHashes,
   loadArchiveProposals, getArchiveProposal, getArchiveProposalByFingerprint, createArchiveProposal, saveArchiveProposal, saveArchiveProposals, deleteArchiveProposal, acceptArchiveProposal, acceptArchiveProposalWithNote,
