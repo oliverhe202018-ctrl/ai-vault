@@ -15,8 +15,10 @@ function read(file) {
 }
 
 const html = read('public/index.html');
-assert(/fetch\('\/api\/projects'\)/.test(html), 'frontend loads projects before notes');
-assert(/fetch\('\/api\/notes\?project='/.test(html), 'frontend notes requests include project');
+// [C1] 活代码路径：首屏 load 用 apiJson('/api/projects') + apiJson('/api/notes?summary=1&project=')，
+// 项目切换用 vaultJson('/api/notes?summary=1&project=')；旧的全量 fetch 死代码已删除，断言改为匹配活路径。
+assert(/apiJson\('\/api\/projects'\)/.test(html), 'frontend loads projects before notes');
+assert(/(apiJson|vaultJson)\('\/api\/notes\?summary=1&project='/.test(html), 'frontend notes requests include project');
 assert(/\/api\/archive\/proposals\?project=/.test(html), 'frontend archive queue includes project');
 assert(!/fetch\('\/api\/notes'\)/.test(html), 'frontend has no unscoped fetch GET /api/notes');
 assert(!/vaultJson\('\/api\/notes'\)/.test(html), 'frontend has no unscoped vaultJson GET /api/notes');
