@@ -345,7 +345,42 @@ curl http://127.0.0.1:3000/api/health
 
 ---
 
-## 10. 故障排查
+## 10. Linux systemd 守护接入
+
+与 Windows 看门狗（`scripts/vault-watchdog.ps1`）共用同一份判定核心 `scripts/watchdog-core.js`，无 systemd 轮询脚本：
+
+| systemd 钩子 | core 模式 | 语义（与 Windows 看门狗对齐） |
+|---|---|---|
+| `ExecStartPre` | `prestart` | 端口被占用即阻断启动、unit 记失败并留 journal；**不杀任何进程**（外来/残留一视同仁） |
+| `ExecStartPost` | `verify` | 指数退避就绪探测：同一份路由契约 + 版本钉（`--expected-version git` 每次运行解析 HEAD，等价任务B版本钉死） |
+| `Restart=on-failure` | — | 崩溃/契约失败自动拉起，替代看门狗轮询循环 |
+
+安装（会先用 `watchdog-core resolve-node` 权威解析 node 路径再渲染 unit）：
+
+```bash
+# 系统级（需 sudo）
+bash scripts/install-systemd.sh
+# 或用户级（免 sudo；开机自启需 loginctl enable-linger $USER）
+bash scripts/install-systemd.sh --user
+# 自定义端口 / 数据目录
+bash scripts/install-systemd.sh --port 3000 --data-dir /var/lib/ai-vault
+# 卸载
+bash scripts/install-systemd.sh --uninstall
+```
+
+安装后：
+
+```bash
+systemctl enable --now ai-vault
+journalctl -u ai-vault -f          # 用户级: journalctl --user -u ai-vault -f
+cat /var/lib/ai-vault/.vault-token # 首次启动生成的 admin token（数据目录下）
+```
+
+注意：unit 中的 `@VAULT_ROOT@` 等占位符由安装器渲染；手改 `deploy/ai-vault.service` 后需重跑安装器。
+
+---
+
+## 11. 故障排查
 
 | 症状 | 排查 |
 |---|---|

@@ -16,6 +16,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# Architecture: the authority for port-ownership / route-contract / cycle classification
+# decisions is scripts/watchdog-core.js (platform-agnostic). This script only handles
+# Windows process lifecycle (start/stop/mutex/logging). Decision parity with the pre-extraction
+# implementation is enforced by tests/regression/watchdog-parity.js.
 $vaultRoot = Split-Path -Parent $PSScriptRoot
 $serverPath = if ($ServerPath) { $ServerPath } else { Join-Path $vaultRoot 'server.js' }
 $logsPath = if ($LogsPath) { $LogsPath } else { Join-Path $vaultRoot 'logs' }
@@ -25,6 +29,7 @@ $watchdogLog = Join-Path $logsPath 'server-watchdog.log'
 $stdoutLog = Join-Path $logsPath 'server-current.stdout.log'
 $stderrLog = Join-Path $logsPath 'server-current.stderr.log'
 $tokenPath = if ($TokenPath) { $TokenPath } else { Join-Path $vaultRoot '.vault-token' }
+$corePath = Join-Path $PSScriptRoot 'watchdog-core.js'
 
 New-Item -ItemType Directory -Force -Path $logsPath | Out-Null
 
@@ -51,6 +56,8 @@ function Write-WatchdogLog([string]$Message) {
     Add-Content -LiteralPath $watchdogLog -Value "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $Message" -Encoding UTF8
 }
 
+# Bootstrap node resolution: only finds an interpreter able to run watchdog-core.js.
+# Cross-platform resolution (systemd installer etc.) lives in core: node scripts/watchdog-core.js resolve-node.
 function Test-NodeUsable([string]$FilePath) {
     try {
         $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
@@ -97,12 +104,6 @@ function Get-LogTail([string]$Path, [int]$MaxChars = 400) {
     } catch { return '' }
 }
 
-function Get-VaultListener {
-    @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue |
-        Where-Object { $_.LocalAddress -in @('127.0.0.1', '::1', '0.0.0.0', '::') } |
-        Select-Object -First 1)
-}
-
 function Get-OwnerRecord {
     if (-not (Test-Path -LiteralPath $ownerPath)) { return $null }
     try { return Get-Content -LiteralPath $ownerPath -Raw | ConvertFrom-Json } catch { return $null }
@@ -128,56 +129,27 @@ function Remove-OwnerRecord {
     Remove-Item -LiteralPath $pidPath -Force -ErrorAction SilentlyContinue
 }
 
-function Test-OwnedServer($Owner, [int]$ListenerPid) {
-    if ($null -eq $Owner -or $Owner.managedBy -ne 'ai-vault-watchdog' -or [int]$Owner.serverPid -ne $ListenerPid -or [int]$Owner.port -ne $Port) {
-        return $false
-    }
-    $process = Get-CimInstance Win32_Process -Filter "ProcessId=$ListenerPid" -ErrorAction SilentlyContinue
-    if ($null -eq $process -or -not $process.CommandLine) { return $false }
-    return $process.CommandLine.IndexOf($serverPath, [System.StringComparison]::OrdinalIgnoreCase) -ge 0
+# Core decision invocation: port ownership / route contract / cycle classification / owner recheck
+# are all delegated to watchdog-core.js.
+function Invoke-Core([string]$Mode, [int]$TargetPid = 0) {
+    $coreArgs = @($corePath, $Mode,
+        '--port', [string]$Port, '--vault-root', $vaultRoot,
+        '--expected-version', $ExpectedVersion, '--expected-contract', [string]$ExpectedApiContractVersion,
+        '--owner-file', $ownerPath, '--token-file', $tokenPath, '--server-path', $serverPath,
+        '--grace-seconds', [string]$StartupGraceSeconds)
+    if ($SkipRestart) { $coreArgs += '--skip-restart' }
+    if ($TargetPid -gt 0) { $coreArgs += @('--pid', [string]$TargetPid) }
+    $out = & $script:nodePath $coreArgs 2>$null
+    if ($LASTEXITCODE -eq 2) { Write-WatchdogLog "CORE_ERROR mode=$Mode output=$out"; return $null }
+    try { return ($out | ConvertFrom-Json) } catch { Write-WatchdogLog "CORE_ERROR mode=$Mode parse_failed output=$out"; return $null }
 }
 
-function Get-WatchdogToken {
-    try {
-        $token = (Get-Content -LiteralPath $tokenPath -Raw -ErrorAction Stop).Trim()
-        if ($token.Length -ge 32) { return $token }
-    } catch {}
-    return $null
-}
-
-function Invoke-JsonGet([string]$Path, [hashtable]$Headers = @{}) {
-    $uri = "http://127.0.0.1:$Port$Path"
-    $response = Invoke-WebRequest -Uri $uri -Headers $Headers -UseBasicParsing -TimeoutSec 3 -ErrorAction Stop
-    if ($response.StatusCode -lt 200 -or $response.StatusCode -ge 300) { throw "http_$($response.StatusCode):$Path" }
-    $contentType = [string]$response.Headers['Content-Type']
-    if (-not $contentType.Contains('application/json')) { throw "non_json:$Path" }
-    try { return $response.Content | ConvertFrom-Json } catch { throw "invalid_json:$Path" }
-}
-
+# Function name kept as thin-shell contract (regression tests and callers depend on it);
+# the actual check runs in core.
 function Test-VaultRouteContract {
-    $result = [ordered]@{ ok = $false; reason = 'unknown' }
-    try {
-        $health = Invoke-JsonGet '/api/health'
-        if ($health.ok -ne $true) { $result.reason = 'health_ok_false'; return [pscustomobject]$result }
-        if ($health.service -ne 'ai-vault') { $result.reason = 'health_service_mismatch'; return [pscustomobject]$result }
-        if ([int]$health.apiContractVersion -ne $ExpectedApiContractVersion) { $result.reason = 'health_contract_mismatch'; return [pscustomobject]$result }
-        if (-not $health.db -or $health.db.ok -ne $true) { $result.reason = 'health_db_not_ready'; return [pscustomobject]$result }
-        if ($ExpectedVersion -ne 'unknown' -and $health.version -ne $ExpectedVersion) { $result.reason = 'health_version_mismatch'; return [pscustomobject]$result }
-
-        $token = Get-WatchdogToken
-        if (-not $token) { $result.reason = 'watchdog_token_missing'; return [pscustomobject]$result }
-        $headers = @{ 'x-vault-token' = $token }
-        $projects = Invoke-JsonGet '/api/projects' $headers
-        if ($null -eq $projects.projects -or -not ($projects.projects -is [System.Collections.IEnumerable])) { $result.reason = 'projects_contract_invalid'; return [pscustomobject]$result }
-        $overview = Invoke-JsonGet '/api/system/overview?project=personal-vault' $headers
-        if (-not $overview.stats -or -not $overview.proposals -or -not $overview.model -or -not $overview.index -or -not $overview.usage) { $result.reason = 'overview_contract_invalid'; return [pscustomobject]$result }
-        if ($null -eq $overview.stats.totalNotes -or $null -eq $overview.usage.totals -or $null -eq $overview.usage.rates) { $result.reason = 'overview_fields_missing'; return [pscustomobject]$result }
-        $result.ok = $true
-        $result.reason = 'ready'
-    } catch {
-        $result.reason = "request_failed:$($_.Exception.Message)"
-    }
-    return [pscustomobject]$result
+    $r = Invoke-Core 'contract'
+    if ($null -eq $r) { return [pscustomobject]@{ ok = $false; reason = 'core_error' } }
+    return $r
 }
 
 function Wait-VaultReadiness([int]$ProcessId) {
@@ -205,12 +177,12 @@ function Start-VaultServer {
     $env:NODE_ENV = 'production'
     Remove-Item -LiteralPath $stdoutLog,$stderrLog -Force -ErrorAction SilentlyContinue
     try {
-        $process = Start-Process -FilePath $nodePath -ArgumentList @($serverPath) -WorkingDirectory $vaultRoot -WindowStyle Hidden -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru -ErrorAction Stop
+        $process = Start-Process -FilePath $script:nodePath -ArgumentList @($serverPath) -WorkingDirectory $vaultRoot -WindowStyle Hidden -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru -ErrorAction Stop
     } catch {
-        Write-WatchdogLog "START_SPAWN_ERROR node=$nodePath error=$($_.Exception.Message)"
+        Write-WatchdogLog "START_SPAWN_ERROR node=$($script:nodePath) error=$($_.Exception.Message)"
         return 'spawn_error'
     }
-    Write-WatchdogLog "START pid=$($process.Id) node=$nodePath port=$Port version=$ExpectedVersion"
+    Write-WatchdogLog "START pid=$($process.Id) node=$($script:nodePath) port=$Port version=$ExpectedVersion"
     $readiness = Wait-VaultReadiness $process.Id
     if ($readiness -ne 'ready') {
         Write-WatchdogLog "START_FAILED pid=$($process.Id) reason=$readiness"
@@ -221,83 +193,91 @@ function Start-VaultServer {
     return 'ready'
 }
 
-function Restart-OwnedServer($Owner, [int]$ListenerPid, [string]$Reason) {
-    if (-not (Test-OwnedServer $Owner $ListenerPid)) {
-        Write-WatchdogLog "RESTART_REFUSED pid=$ListenerPid reason=ownership_lost"
+function Restart-OwnedServer([int]$TargetPid, [string]$Reason) {
+    # Ownership recheck before restart (core owner-check: owner record + cmdline match) so a
+    # foreign process is never killed. Equivalent to the legacy Test-OwnedServer; does not
+    # require a live listener (listener_missing restart path).
+    $chk = Invoke-Core 'owner-check' -TargetPid $TargetPid
+    if ($null -eq $chk -or $chk.owned -ne $true) {
+        Write-WatchdogLog "RESTART_REFUSED pid=$TargetPid reason=ownership_lost"
         return $false
     }
-    Write-WatchdogLog "RESTART pid=$ListenerPid reason=$Reason"
-    Stop-Process -Id $ListenerPid -Force -ErrorAction SilentlyContinue
+    Write-WatchdogLog "RESTART pid=$TargetPid reason=$Reason"
+    Stop-Process -Id $TargetPid -Force -ErrorAction SilentlyContinue
     Remove-OwnerRecord
     Start-Sleep -Seconds 1
     return Start-VaultServer
 }
 
 function Invoke-WatchdogCycle {
-    $listener = Get-VaultListener
-    if ($null -eq $listener) {
-        $script:lastForeignListenerPid = $null
-        $owner = Get-OwnerRecord
-        if ($owner) {
-            $ownedProcess = Get-Process -Id $owner.serverPid -ErrorAction SilentlyContinue
-            if ($ownedProcess) {
-                $ageSeconds = ((Get-Date) - $ownedProcess.StartTime).TotalSeconds
-                if ($ageSeconds -lt $StartupGraceSeconds) {
-                    Write-WatchdogLog "WAITING_NO_LISTENER pid=$($owner.serverPid) age_seconds=$([math]::Round($ageSeconds))"
-                    return [pscustomobject]@{ ok = $false; reason = 'startup_grace' }
-                }
-                Restart-OwnedServer $owner ([int]$owner.serverPid) 'listener_missing' | Out-Null
-                return [pscustomobject]@{ ok = $false; reason = 'listener_missing_restart' }
-            }
+    $cycle = Invoke-Core 'cycle'
+    if ($null -eq $cycle) { return [pscustomobject]@{ ok = $false; reason = 'core_error' } }
+
+    switch ($cycle.action) {
+        'wait' {
+            $script:lastForeignListenerPid = $null
+            Write-WatchdogLog "WAITING_NO_LISTENER pid=$($cycle.ownerPid) age_seconds=$($cycle.ageSeconds)"
+            return [pscustomobject]@{ ok = $false; reason = 'startup_grace' }
+        }
+        'restart' {
+            $script:lastForeignListenerPid = $null
+            Restart-OwnedServer ([int]$cycle.ownerPid) 'listener_missing' | Out-Null
+            return [pscustomobject]@{ ok = $false; reason = 'listener_missing_restart' }
+        }
+        'remove_owner' {
+            $script:lastForeignListenerPid = $null
             Remove-OwnerRecord
+            return [pscustomobject]@{ ok = $false; reason = 'listener_missing' }
         }
-        if ($SkipRestart) { return [pscustomobject]@{ ok = $false; reason = 'listener_missing' } }
-        $startResult = Start-VaultServer
-        if ($startResult -eq 'ready') {
-            return [pscustomobject]@{ ok = $false; reason = 'server_started' }
+        'remove_owner_and_start' {
+            $script:lastForeignListenerPid = $null
+            Remove-OwnerRecord
+            $startResult = Start-VaultServer
+            if ($startResult -eq 'ready') { return [pscustomobject]@{ ok = $false; reason = 'server_started' } }
+            return [pscustomobject]@{ ok = $false; reason = "start_failed_$startResult" }
         }
-        return [pscustomobject]@{ ok = $false; reason = "start_failed_$startResult" }
-    }
-
-    $listenerPid = [int]$listener.OwningProcess
-    $owner = Get-OwnerRecord
-    if (-not (Test-OwnedServer $owner $listenerPid)) {
-        if ($script:lastForeignListenerPid -ne $listenerPid) {
-            Write-WatchdogLog "FOREIGN_LISTENER pid=$listenerPid port=$Port action=leave_running"
-            $script:lastForeignListenerPid = $listenerPid
-            $script:foreignListenerCycles = 0
-        } else {
-            $script:foreignListenerCycles++
-            if (($script:foreignListenerCycles % 240) -eq 0) {
-                Write-WatchdogLog "FOREIGN_LISTENER_HEARTBEAT pid=$listenerPid port=$Port cycles=$($script:foreignListenerCycles)"
+        'start' {
+            $script:lastForeignListenerPid = $null
+            $startResult = Start-VaultServer
+            if ($startResult -eq 'ready') { return [pscustomobject]@{ ok = $false; reason = 'server_started' } }
+            return [pscustomobject]@{ ok = $false; reason = "start_failed_$startResult" }
+        }
+        default {
+            if ($cycle.reason -eq 'foreign_listener') {
+                # A foreign process is never adopted, killed, or restarted by this watchdog.
+                $listenerPid = [int]$cycle.listenerPid
+                if ($script:lastForeignListenerPid -ne $listenerPid) {
+                    Write-WatchdogLog "FOREIGN_LISTENER pid=$listenerPid port=$Port action=leave_running"
+                    $script:lastForeignListenerPid = $listenerPid
+                    $script:foreignListenerCycles = 0
+                } else {
+                    $script:foreignListenerCycles++
+                    if (($script:foreignListenerCycles % 240) -eq 0) {
+                        Write-WatchdogLog "FOREIGN_LISTENER_HEARTBEAT pid=$listenerPid port=$Port cycles=$($script:foreignListenerCycles)"
+                    }
+                }
             }
+            return [pscustomobject]@{ ok = $cycle.ok; reason = $cycle.reason }
         }
-        return [pscustomobject]@{ ok = $false; reason = 'foreign_listener' }
     }
-
-    $contract = Test-VaultRouteContract
-    if ($contract.ok) {
-        return $contract
-    }
-    return $contract
 }
 
 Write-WatchdogLog "WATCHDOG_START poll=${PollSeconds}s port=$Port version=$ExpectedVersion contract=$ExpectedApiContractVersion"
 
+$script:nodePath = Resolve-NodePath
+if (-not $script:nodePath) {
+    Write-WatchdogLog "LAUNCH_IMPOSSIBLE reason=no_valid_node port=$Port"
+    exit 1
+}
+Write-WatchdogLog "NODE_SELECTED node=$($script:nodePath)"
+
 if ($Once) {
-    # Once mode deliberately tests only the route contract; it is used by isolated regression fixtures.
+    # Once mode deliberately tests only the route contract (core decision); used by isolated regression fixtures.
     $contract = Test-VaultRouteContract
     Write-WatchdogLog "CONTRACT_ONCE port=$Port ok=$($contract.ok) reason=$($contract.reason)"
     if ($contract.ok -eq $true) { exit 0 }
     exit 1
 }
-
-$nodePath = Resolve-NodePath
-if (-not $nodePath) {
-    Write-WatchdogLog "LAUNCH_IMPOSSIBLE reason=no_valid_node port=$Port"
-    exit 1
-}
-Write-WatchdogLog "NODE_SELECTED node=$nodePath"
 
 $script:lastForeignListenerPid = $null
 $script:foreignListenerCycles = 0
@@ -310,13 +290,11 @@ while ($true) {
         } else {
             $consecutiveFailures++
             if ($cycle.reason -eq 'foreign_listener') {
-                # A foreign process is never adopted, killed, or restarted by this watchdog.
                 $consecutiveFailures = 0
             } elseif ($consecutiveFailures -ge $MaxConsecutiveFailures) {
-                $listener = Get-VaultListener
-                $owner = Get-OwnerRecord
-                if ($listener -and (Test-OwnedServer $owner ([int]$listener.OwningProcess))) {
-                    Restart-OwnedServer $owner ([int]$listener.OwningProcess) $cycle.reason | Out-Null
+                $cls = Invoke-Core 'classify'
+                if ($null -ne $cls -and $cls.state -eq 'owned') {
+                    Restart-OwnedServer ([int]$cls.listenerPid) $cycle.reason | Out-Null
                 } else {
                     Write-WatchdogLog "CONTRACT_FAILURE reason=$($cycle.reason) action=no_foreign_restart"
                 }

@@ -1,0 +1,24 @@
+# AI Vault systemd unit 模板（任务C P0-2）
+# 由 scripts/install-systemd.sh 渲染安装；@PLACEHOLDER@ 不要手改后直接用于生产。
+# 语义与 Windows 看门狗对齐：同一份 watchdog-core 判定（prestart 占用预检 / verify 就绪+版本钉）。
+[Unit]
+Description=AI Vault server (watchdog-core prestart/verify)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=@VAULT_ROOT@
+Environment=NODE_ENV=production
+Environment=PORT=@PORT@
+Environment=AI_VAULT_DATA_DIR=@DATA_DIR@
+# 端口占用预检：任何占用（外来进程或残留）都阻断启动，unit 标记失败并在 journal 留痕；不杀任何进程
+ExecStartPre=@NODE@ @VAULT_ROOT@/scripts/watchdog-core.js prestart --port @PORT@ --vault-root @VAULT_ROOT@ --server-path @VAULT_ROOT@/server.js
+ExecStart=@NODE@ @VAULT_ROOT@/server.js
+# 就绪探测：与 Windows 看门狗同一份路由契约 + 版本钉判定（git = 每次运行时解析 HEAD，等价任务B版本钉死）
+ExecStartPost=@NODE@ @VAULT_ROOT@/scripts/watchdog-core.js verify --port @PORT@ --vault-root @VAULT_ROOT@ --expected-version git --expected-contract 1 --token-file @DATA_DIR@/.vault-token --server-path @VAULT_ROOT@/server.js
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

@@ -54,10 +54,11 @@ function runOnce(port) {
 
 async function run() {
   const watchdog = fs.readFileSync(WATCHDOG, 'utf8');
+  const core = fs.readFileSync(path.join(ROOT, 'scripts', 'watchdog-core.js'), 'utf8');
   assert.ok(watchdog.includes('Test-VaultRouteContract'), 'watchdog must validate API routes');
-  assert.ok(watchdog.includes('/api/health'), 'watchdog must request health');
-  assert.ok(watchdog.includes('/api/projects'), 'watchdog must request projects');
-  assert.ok(watchdog.includes('/api/system/overview?project=personal-vault'), 'watchdog must request overview');
+  assert.ok(core.includes('/api/health'), 'core must request health');
+  assert.ok(core.includes('/api/projects'), 'core must request projects');
+  assert.ok(core.includes('/api/system/overview?project=personal-vault'), 'core must request overview');
   assert.ok(watchdog.includes('watchdog-owner.json'), 'watchdog must persist PID ownership');
   assert.ok(watchdog.includes('FOREIGN_LISTENER'), 'watchdog must reject foreign listeners');
 

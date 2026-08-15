@@ -3,10 +3,11 @@ const path = require('path');
 
 const root = path.join(__dirname, '..', '..');
 const watchdog = fs.readFileSync(path.join(root, 'scripts', 'vault-watchdog.ps1'), 'utf8');
+const core = fs.readFileSync(path.join(root, 'scripts', 'watchdog-core.js'), 'utf8');
 const installer = fs.readFileSync(path.join(root, 'scripts', 'setup-autostart.js'), 'utf8');
 const checks = [
   ['global mutex prevents duplicate watchdogs (per-port)', watchdog.includes('Local\\AI-Vault-Watchdog-$Port')],
-  ['health check requests /api/health', watchdog.includes("'/api/health'")],
+  ['health check requests /api/health', core.includes("'/api/health'") && watchdog.includes('Invoke-Core')],
   ['missing server is restarted', watchdog.includes('Start-VaultServer')],
   ['foreign listener is left running', watchdog.includes('action=leave_running')],
   ['foreign listener logging is throttled', watchdog.includes('FOREIGN_LISTENER_HEARTBEAT')],
