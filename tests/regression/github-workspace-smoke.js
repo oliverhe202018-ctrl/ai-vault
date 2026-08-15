@@ -51,13 +51,6 @@ async function main() {
   fs.rmSync(PROJECTS_ROOT, { recursive: true, force: true });
   mkTestProject();
 
-  // 预置 admin token（全新库的 tokens 表为空，initTokens 的值不会入库，需显式创建）
-  process.env.AI_VAULT_DATA_DIR = DATA_DIR;
-  process.env.AI_VAULT_PROJECTS_ROOT = PROJECTS_ROOT;
-  const store = require(path.join(PROJECT_ROOT, 'store.js'));
-  const seeded = store.createToken('smoke-admin', 'admin');
-  store.getDb().close();
-
   const env = {
     ...process.env,
     PORT: String(PORT),
@@ -75,7 +68,8 @@ async function main() {
     if (!(await waitHealthy())) { console.log('SERVER FAILED TO START:\n' + serverLog.slice(-3000)); process.exit(1); }
     report('服务器启动 /api/health', true);
     await new Promise(r => setTimeout(r, 1000));
-    const token = seeded.plaintext;
+    const token = (await api('GET', '/api/vault-token')).payload?.token;
+    if (!token) { console.log('NO BOOTSTRAP TOKEN AVAILABLE'); process.exit(1); }
 
     let r = await api('GET', '/api/workspace-projects', undefined, token);
     report('任务一 列出项目 200', r.status === 200, `status=${r.status}`);

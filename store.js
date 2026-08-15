@@ -1635,6 +1635,21 @@ function findTokenByValue(plaintext) {
   getDb().prepare('UPDATE tokens SET last_used_at=? WHERE id=?').run(new Date().toISOString(), row.id);
   return { id: row.id, name: row.name, scope: row.scope, createdAt: row.created_at, lastUsedAt: row.last_used_at };
 }
+// [P0] initTokens 的值只写文件不入库；全新数据目录首次启动时 tokens 表为空，findTokenByValue 只查表，
+// 会导致所有 API 永久 401（服务看似启动成功却无任何可用凭据）。启动时把引导 token 幂等落为 admin 行。
+function ensureBootstrapAdminToken(plaintext) {
+  if (!plaintext) return;
+  const hash = hashToken(plaintext);
+  const db = getDb();
+  if (db.prepare('SELECT id FROM tokens WHERE token_hash=? AND revoked=0').get(hash)) return;
+  const now = new Date().toISOString();
+  if (db.prepare("SELECT id FROM tokens WHERE id='tok-bootstrap-admin'").get()) {
+    db.prepare("UPDATE tokens SET token_hash=?, revoked=0 WHERE id='tok-bootstrap-admin'").run(hash);
+  } else {
+    db.prepare('INSERT INTO tokens (id,name,token_hash,scope,created_at) VALUES (?,?,?,?,?)')
+      .run('tok-bootstrap-admin', 'bootstrap-admin', hash, 'admin', now);
+  }
+}
 function listTokens() {
   return getDb().prepare('SELECT id,name,scope,created_at,last_used_at,revoked FROM tokens ORDER BY datetime(created_at) DESC').all()
     .map(r => ({ ...r, lastUsedAt: r.last_used_at, createdAt: r.created_at }));
@@ -2300,7 +2315,7 @@ module.exports = {
   loadMcpEvents, saveMcpEvents, recordMcpEvent,
   loadSyncState, saveSyncState, getSyncConfig, saveSyncConfig,
   loadSecrets, saveSecrets,
-  hashToken, initTokens, findTokenByValue, listTokens, createToken, revokeToken, getTokenPlaintext,
+  hashToken, initTokens, ensureBootstrapAdminToken, findTokenByValue, listTokens, createToken, revokeToken, getTokenPlaintext,
   writeAudit, listAudit, countAudit,
   saveEntity, listEntities, saveEntityLink, getEntityLinks, getNoteEntities, getCrossProjectEntities,
   saveHandoff, getLatestHandoff, listHandoffs,

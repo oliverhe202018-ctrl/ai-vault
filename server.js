@@ -107,6 +107,7 @@ const KNOWLEDGE_TEMPLATES = {
 
 // [SIMPLIFIED] 固定 token 启动日志
 const VAULT_TOKEN = store.initTokens();
+store.ensureBootstrapAdminToken(VAULT_TOKEN); // [P0] 引导 token 幂等入库，防全新库冷启动 401 死锁
 console.log(`[AI Vault] token: ${VAULT_TOKEN}`);
 
 function defaultData() {

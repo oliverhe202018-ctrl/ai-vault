@@ -312,6 +312,15 @@ curl http://127.0.0.1:3000/api/health
 # {"ok":true,"version":"<commit-hash>","db":{"ok":true}}
 ```
 
+**全新部署首次启动验证（标准验收步骤，必做）**：
+
+```bash
+TOKEN=$(sudo cat /opt/ai-vault/data/.vault-token)
+curl -H "x-vault-token: $TOKEN" http://127.0.0.1:3000/api/projects
+# 应返回 200 与项目列表：说明引导 token 已随启动幂等写入 tokens 表（admin scope）。
+# 若返回 401：引导 token 未入库（本修复之前的旧版本缺陷），拉取最新代码重启即可。
+```
+
 ### 4.2 查看日志
 
 ```bash
