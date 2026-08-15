@@ -300,10 +300,14 @@ async function saveMemory(args) {
       tags: tags(args.tags).slice(0, 12),
       content: String(args.content || '').slice(0, 120000),
       source: args.source || 'save-memory-manual',
-      kind_tier: args.kind_tier || (['决策', 'SOP', '项目背景'].includes(args.kind) ? 'permanent' : 'literature')
+      kind_tier: args.kind_tier || (['决策', 'SOP', '项目背景'].includes(args.kind) ? 'permanent' : 'literature'),
+      // [任务A] 幂等去重：同 project+title+content 已存在时服务端复用既有笔记，防止重试/重复收尾产生重复簇
+      dedupe: true
     }
   });
-  return (payload && payload.note) || null;
+  const note = (payload && payload.note) || null;
+  if (note && payload && payload.reused) note.reused = true;
+  return note;
 }
 
 function tool(name, description, inputSchema) {
@@ -385,7 +389,8 @@ async function callTool(name, args) {
     }
     if (name === 'save_memory') {
       const note = await saveMemory(args);
-      return toolResult(note ? `Saved '${note.title}' to AI Vault.` : 'Failed to save memory.', { success: Boolean(note), note });
+      const text = note ? (note.reused ? `Reused existing '${note.title}' in AI Vault (dedupe hit).` : `Saved '${note.title}' to AI Vault.`) : 'Failed to save memory.';
+      return toolResult(text, { success: Boolean(note), reused: Boolean(note && note.reused), note });
     }
     // [P3-T1-fix] handoff 创建/读取
     if (name === 'create_handoff') {

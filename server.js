@@ -2415,6 +2415,13 @@ const server = http.createServer(async (req, res) => {
       const requestedPin = body.pin === true;
       const pinAllowed = ['决策', 'SOP', '项目背景'].includes(validKind);
       const note = { id: `note-${Date.now()}`, title: String(body.title || '未命名笔记'), kind: validKind, category: String(body.category || '未分类'), projectId, tags: normalizeTags(body.tags), pin: requestedPin && pinAllowed, content: String(body.content || ''), source: body.source || 'api-notes', kindTier: body.kind_tier || (pinAllowed ? 'permanent' : 'literature'), createdAt: now, updatedAt: now };
+      // [任务A] opt-in 幂等去重：调用方显式传 dedupe=true 时，同 project+title+content 且未归并的笔记已存在则复用，不新建
+      // （复用 createOrReuseArchiveProposal 的"存在即复用"思路；不传 dedupe 的调用方行为零变化）
+      if (body.dedupe === true) {
+        const existing = data.notes.find(item => item.projectId === projectId && !item.mergedTo
+          && item.title === note.title && item.content === note.content);
+        if (existing) return sendJson(res, 200, { success: true, note: existing, reused: true });
+      }
       data.notes.unshift(note);
       if (!data.categories.includes(note.category)) data.categories.push(note.category);
       saveData(data);
