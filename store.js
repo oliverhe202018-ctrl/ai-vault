@@ -24,8 +24,12 @@ try { sqliteVec = require('sqlite-vec'); } catch (e) {
   console.warn('[AI Vault] sqlite-vec 未安装，向量将回退到内存 hnswlib/线性模式:', e.message);
 }
 
-const DB_FILE = process.env.AI_VAULT_DB || path.join(__dirname, 'vault.db');
-const SECRETS_FILE = path.join(__dirname, 'vault_secrets.json'); // [P3-T1] 密钥独立文件，不进 DB 避免被同步
+// [任务C] 数据目录抽象：所有运行期数据文件（DB/密钥/token/日志/导出）统一位于 DATA_DIR 下，
+// 默认 __dirname（行为与历史完全一致）；容器部署时设为挂载卷路径（如 /data）。
+const DATA_DIR = process.env.AI_VAULT_DATA_DIR ? path.resolve(process.env.AI_VAULT_DATA_DIR) : __dirname;
+if (DATA_DIR !== __dirname) { try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch (e) { console.warn('[AI Vault] AI_VAULT_DATA_DIR 创建失败:', e.message); } }
+const DB_FILE = process.env.AI_VAULT_DB || path.join(DATA_DIR, 'vault.db');
+const SECRETS_FILE = path.join(DATA_DIR, 'vault_secrets.json'); // [P3-T1] 密钥独立文件，不进 DB 避免被同步
 const EMBEDDING_DIMENSION = 512;
 const EMBEDDING_BYTES = EMBEDDING_DIMENSION * Float32Array.BYTES_PER_ELEMENT;
 
@@ -1609,7 +1613,7 @@ function hashToken(plaintext) {
   return crypto.createHash('sha256').update(String(plaintext)).digest('hex');
 }
 
-const TOKEN_FILE = require('path').join(__dirname, '.vault-token');
+const TOKEN_FILE = path.join(DATA_DIR, '.vault-token');
 
 // [SIMPLIFIED] 单固定 token：优先读环境变量，其次读 .vault-token 文件
 function initTokens() {
@@ -2285,7 +2289,7 @@ function getTokenPlaintext() {
 }
 
 module.exports = {
-  DB_FILE, SECRETS_FILE, getDb, migrateSchema, hasVecSupport,
+  DATA_DIR, DB_FILE, SECRETS_FILE, TOKEN_FILE, getDb, migrateSchema, hasVecSupport,
   loadData, getIndexSummary, getNotesSummary, getNoteIssues, getOverviewNoteStats, saveData, saveNote, deleteNote, getNote, mergeNote, findSimilarPermanent, recordRetrievalHits,
   saveLink, clearLinks, deleteLinksForNotes, listLinks,
   listChunks, listChunksBatch, saveChunkEmbedding, saveChunkEmbeddingVec, listVectorSyncFailures, checkVectorConsistency, searchVecKnn, deleteChunkEmbeddings, replaceChunks, getFirstChunkHashes,

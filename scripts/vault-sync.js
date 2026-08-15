@@ -25,7 +25,7 @@ const { execSync } = require('child_process');
 
 const store = require('../store');
 const ROOT = path.resolve(__dirname, '..');
-const EXPORT_DIR = path.join(ROOT, 'vault-export');
+const EXPORT_DIR = path.join(store.DATA_DIR, 'vault-export');
 
 function parseArgs() {
   const args = { noPush: false, importOnly: false, dryRun: false, remoteUrl: '', branch: '' };

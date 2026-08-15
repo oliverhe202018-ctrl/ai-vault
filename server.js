@@ -36,7 +36,7 @@ function resolveBuildVersion() {
 const BUILD_VERSION = resolveBuildVersion();
 
 // [DIAG] 启动诊断日志 - 记录 server.js 的真实启动来源
-const DIAG_LOG_DIR = path.join(__dirname, 'logs');
+const DIAG_LOG_DIR = path.join(store.DATA_DIR, 'logs');
 const DIAG_LOG_PATH = path.join(DIAG_LOG_DIR, 'server-diag.log');
 try {
   if (!fs.existsSync(DIAG_LOG_DIR)) fs.mkdirSync(DIAG_LOG_DIR, { recursive: true });
@@ -60,7 +60,7 @@ try {
   const diagLine = JSON.stringify(diagData) + '\n';
   fs.appendFileSync(DIAG_LOG_PATH, diagLine, 'utf8');
 } catch (_) { /* 诊断写入失败不影响服务 */ }
-const SESSION_INBOX_DIR = path.join(__dirname, 'session-inbox');
+const SESSION_INBOX_DIR = path.join(store.DATA_DIR, 'session-inbox');
 // [P3-T1] DATA_FILE/INDEX_FILE/SECRETS_FILE/ARCHIVE/MCP_EVENTS/SYNC_STATE 常量全部移入 store.js
 const ARCHIVE_IDLE_THRESHOLD_MS = 10 * 60 * 1000;   // [P2-T5] 10 分钟空闲触发
 const ARCHIVE_HOOK_INTERVAL_MS = 30 * 1000;          // [P2-T5] 30 秒检测一次
@@ -2510,7 +2510,7 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/sync/git' && method === 'POST') {
     try {
       const { execSync } = require('child_process');
-      const exportDir = path.join(__dirname, 'vault-export');
+      const exportDir = path.join(store.DATA_DIR, 'vault-export');
       // 1. 导出 Vault 为 Markdown 文件树
       fs.mkdirSync(exportDir, { recursive: true });
       const existing = new Set(fs.readdirSync(exportDir).filter(f => f.endsWith('.md')).map(f => f));
