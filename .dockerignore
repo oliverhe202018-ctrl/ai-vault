@@ -1,0 +1,33 @@
+# 构建上下文排除清单——敏感文件与本地状态绝不入镜像层
+
+# VCS / 依赖
+.git
+node_modules
+
+# 数据与密钥
+vault.db
+vault.db-shm
+vault.db-wal
+vault_secrets.json
+.vault-token
+.env
+.env.*
+.mcp.json
+.codex
+certs
+data
+backups
+logs
+session-inbox
+vault-export
+artifacts
+reports
+.cache
+
+# 开发侧（运行不需要）
+tests
+docs
+scripts/_*.js
+*.log
+Dockerfile
+docker-compose.yml

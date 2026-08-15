@@ -83,7 +83,8 @@ const ARCHIVE_MAX_NOTES = 36;
 const TLS_CERT = process.env.AI_VAULT_TLS_CERT || '';
 const TLS_KEY = process.env.AI_VAULT_TLS_KEY || '';
 const USE_TLS = Boolean(TLS_CERT && TLS_KEY && fs.existsSync(TLS_CERT) && fs.existsSync(TLS_KEY));
-const BIND_HOST = USE_TLS ? (process.env.AI_VAULT_HOST || '0.0.0.0') : '127.0.0.1';
+// [任务C] 显式 AI_VAULT_HOST 优先（容器端口映射的技术前提是容器内绑 0.0.0.0）；未显式设置时维持原语义：TLS→0.0.0.0，HTTP→127.0.0.1
+const BIND_HOST = process.env.AI_VAULT_HOST || (USE_TLS ? '0.0.0.0' : '127.0.0.1');
 // [P3-T2] 限流：每 token 每 IP 60 req/min 滑动窗口
 const RATE_LIMIT_PER_MIN = 60;
 const rateLimitMap = new Map(); // key: `${tokenId}:${ip}` → [timestamps]
@@ -2790,6 +2791,10 @@ const listener = () => {
   setTimeout(runScheduledArchiveQueueMaintenance, 0);
   setTimeout(() => { initializeVectorStore().catch(e => console.warn('[AI Vault] startup vector build failed:', e.message)); }, 0);
 };
+// [任务C] 无 TLS 且绑定非回环地址时的显著启动警告：容器内绑 0.0.0.0 是端口映射前提，但是否暴露公网应由宿主侧端口映射/反代控制
+if (!USE_TLS && BIND_HOST !== '127.0.0.1' && BIND_HOST !== 'localhost' && BIND_HOST !== '::1') {
+  console.warn(`[AI Vault] 安全警告：当前未启用 TLS，且绑定了所有网络接口（${BIND_HOST}）。请勿直接暴露到公网，请通过反向代理终止 TLS。/ WARNING: TLS is disabled while binding ${BIND_HOST}; do not expose to the public internet directly — terminate TLS at a reverse proxy.`);
+}
 if (USE_TLS) {
   const tlsOptions = { cert: fs.readFileSync(TLS_CERT), key: fs.readFileSync(TLS_KEY) };
   const handler = server.listeners('request')[0] || ((req, res) => res.end('handler missing'));

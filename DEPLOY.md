@@ -322,13 +322,26 @@ curl "https://vault.example.com/api/audit?limit=50" -H "X-Vault-Token: $ADMIN_TO
 
 ## 9. Docker 部署
 
+仓库已内置多阶段 `Dockerfile`（node:22，builder 编译原生依赖 + 预热嵌入模型，runtime 精简镜像非 root 运行）：
+
 ```bash
-# 构建镜像（需提供 Dockerfile，本仓库未包含默认 Dockerfile，
-# 可基于 node:20-slim 自行编写，或参考 docker-compose.yml）
-docker compose up -d
+# 1. 构建并启动（构建期需访问 npm registry 与 HuggingFace，模型经 sha256 校验）
+docker compose up -d --build
+
+# 2. 获取初始 admin token（首启自动生成，写入数据卷）
+cat ./data/.vault-token
+# 或：docker exec ai-vault-server cat /data/.vault-token
+
+# 3. 验证
+curl http://127.0.0.1:3000/api/health
 ```
 
-`docker-compose.yml` 已配置 server 服务与卷挂载；Discord bot 服务作为注释保留，按需启用。
+要点：
+
+- **数据持久化**：`./data` 目录整体挂载为 `/data`（`AI_VAULT_DATA_DIR`），内含 vault.db / vault_secrets.json / .vault-token / logs / session-inbox / vault-export。不要单独文件挂载 vault.db——WAL 伴生文件（-wal/-shm）会因此留在容器层，强杀即丢数据。
+- **网络暴露**：compose 默认 `127.0.0.1:3000:3000`，公网入口必须经 Nginx/Caddy 反代终止 TLS。容器内绑 `0.0.0.0` 是端口映射的技术前提，不代表直接暴露；无 TLS 绑非回环地址时服务启动日志会打印显著安全警告。
+- **Discord bot**：服务块以注释保留在 compose 文件中，按需启用（token 走环境变量，勿写入文件）。
+- **镜像卫生**：`.dockerignore` 已排除全部密钥/数据/本地配置文件；`docker history ai-vault:latest` 可随时抽查镜像层。
 
 ---
 
