@@ -378,6 +378,14 @@ cat /var/lib/ai-vault/.vault-token # 首次启动生成的 admin token（数据�
 
 注意：unit 中的 `@VAULT_ROOT@` 等占位符由安装器渲染；手改 `deploy/ai-vault.service` 后需重跑安装器。
 
+### 10.1 会话自动桥接（auto-bridge）在 Linux 上的行为
+
+`scripts/auto-bridge.js` 扫描本机 Codex CLI / Trae CN / Hermes Desktop 的会话目录并同步到 `session-inbox/`。在 Linux VPS 上：
+
+- **Codex**（`~/.codex/sessions`）和 **Trae memory**（`~/.trae-cn/memory`）使用 dotfile 路径，跨平台可用。
+- **Hermes** 和 **Trae SOLO DB** 使用 Windows `AppData` 路径，Linux 上不存在 → `existsSync` 守卫使其静默返回空结果，不崩溃。
+- VPS 上通常不运行这些桌面工具，零结果是正确行为，无需额外配置。
+
 ---
 
 ## 11. 故障排查
