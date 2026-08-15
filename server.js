@@ -1076,9 +1076,7 @@ function workspaceFilePriority(file) {
   return 5;
 }
 
-function projectScan(folderName) {
-  const rootPath = workspaceProjectPath(folderName);
-  if (!rootPath || !fs.existsSync(rootPath) || !fs.statSync(rootPath).isDirectory()) return null;
+function projectScanAt(rootPath, folderName) {
   const files = walkWorkspaceProject(rootPath);
   const byName = new Map(files.map(file => [file.relativePath.toLowerCase(), file]));
   const readme = files.find(file => /^readme(\.[^.]+)?$/i.test(path.basename(file.relativePath)));
@@ -1097,27 +1095,47 @@ function projectScan(folderName) {
   return { folderName, rootPath, scannedAt: new Date().toISOString(), fingerprint: workspaceProjectFingerprint(files), fileCount: files.length, extensions, readme: readme ? readme.relativePath : '', packageInfo, runtimeHint: requirementsFile ? requirementsFile.relativePath : '', candidates: candidates.map(({ relativePath, extension, bytes, modifiedAt }) => ({ relativePath, extension, bytes, modifiedAt })) };
 }
 
+function projectScan(folderName) {
+  const rootPath = workspaceProjectPath(folderName);
+  if (!rootPath) return null;
+  try { if (!fs.statSync(rootPath).isDirectory()) return null; } catch { return null; }
+  return projectScanAt(rootPath, folderName);
+}
+
 function listWorkspaceProjects() {
-  let folders = [];
-  try { folders = fs.readdirSync(PROJECTS_ROOT, { withFileTypes: true }).filter(entry => entry.isDirectory() && !entry.isSymbolicLink()).map(entry => entry.name); } catch {}
-  return folders.map(projectScan).filter(Boolean);
+  let entries;
+  try { entries = fs.readdirSync(PROJECTS_ROOT, { withFileTypes: true }); } catch (error) {
+    if (error.code === 'ENOENT') return { projects: [], error: `项目根目录不存在：${PROJECTS_ROOT}。请设置环境变量 AI_VAULT_PROJECTS_ROOT 指向项目库目录并确保服务进程可读，或创建该目录后重试。` };
+    if (error.code === 'EACCES' || error.code === 'EPERM') return { projects: [], error: `无权限读取目录 ${PROJECTS_ROOT}，请检查文件权限或 AI_VAULT_PROJECTS_ROOT 配置。` };
+    return { projects: [], error: `无法读取项目根目录 ${PROJECTS_ROOT}：${error.message}` };
+  }
+  const folders = entries.filter(entry => entry.isDirectory() && !entry.isSymbolicLink()).map(entry => entry.name);
+  return { projects: folders.map(projectScan).filter(Boolean), error: null };
 }
 
 function archiveWorkspaceProject(data, folderName) {
   const scan = projectScan(folderName);
-  if (!scan) throw new Error('Project folder is unavailable');
-  const expectedProjectId = `workspace-${contentHash(scan.rootPath)}`;
-  const existing = data.projects.find(project => workspaceProjectRoot(project) === scan.rootPath || project.id === expectedProjectId);
+  if (!scan) throw new Error(`无法访问项目文件夹 ${folderName}：目录不存在、无权限，或不在项目根目录 ${PROJECTS_ROOT} 内`);
+  return archiveScannedProject(data, scan);
+}
+
+function archiveScannedProject(data, scan, options = {}) {
+  const sourceRoot = options.sourceRoot || scan.rootPath;
+  const sourceLabel = options.sourceLabel || scan.rootPath;
+  const fileLabel = candidate => options.fileLabelBase ? `${options.fileLabelBase}/${candidate.relativePath}` : path.join(scan.rootPath, candidate.relativePath);
+  const expectedProjectId = `${options.projectIdPrefix || 'workspace'}-${contentHash(sourceRoot)}`;
+  const existing = data.projects.find(project => workspaceProjectRoot(project) === sourceRoot || project.id === expectedProjectId);
   const projectId = existing?.id || expectedProjectId;
   const now = new Date().toISOString();
   const descriptionParts = [scan.packageInfo?.description, `本地项目：${scan.folderName}，已扫描 ${scan.fileCount} 个安全文本文件。`, scan.packageInfo?.scripts?.length ? `可用脚本：${scan.packageInfo.scripts.join(', ')}` : '', scan.runtimeHint ? `运行线索：${scan.runtimeHint}` : ''].filter(Boolean);
-  const project = { ...(existing || {}), id: projectId, name: scan.packageInfo?.name || scan.folderName, description: descriptionParts.join('\n'), color: existing?.color || '#69d8e2', settings: { ...(existing?.settings || {}), projectRoot: scan.rootPath, workspaceArchiveFingerprint: scan.fingerprint, workspaceArchivedAt: now }, sourceRoot: scan.rootPath, brainEnabled: true, continuousArchive: true, modelPreference: existing?.modelPreference || '默认', createdAt: existing?.createdAt || now, lastScannedAt: now, scan: { fileCount: scan.fileCount, extensions: scan.extensions, readme: scan.readme, packageInfo: scan.packageInfo, runtimeHint: scan.runtimeHint } };
+  const projectRoot = options.projectRoot !== undefined ? options.projectRoot : scan.rootPath;
+  const project = { ...(existing || {}), id: projectId, name: options.projectName || scan.packageInfo?.name || scan.folderName, description: descriptionParts.join('\n'), color: existing?.color || '#69d8e2', settings: { ...(existing?.settings || {}), projectRoot, workspaceArchiveFingerprint: scan.fingerprint, workspaceArchivedAt: now, ...(options.extraSettings || {}) }, sourceRoot, brainEnabled: true, continuousArchive: true, modelPreference: existing?.modelPreference || '默认', createdAt: existing?.createdAt || now, lastScannedAt: now, scan: { fileCount: scan.fileCount, extensions: scan.extensions, readme: scan.readme, packageInfo: scan.packageInfo, runtimeHint: scan.runtimeHint } };
   if (existing) data.projects[data.projects.indexOf(existing)] = project; else data.projects.push(project);
   data.notes = data.notes.filter(note => !(note.projectId === projectId && normalizeTags(note.tags).includes('自动归档')));
   const summary = [
     `# 项目档案：${project.name}`,
     '',
-    `> 来源：${scan.rootPath}`,
+    `> 来源：${sourceLabel}`,
     '',
     '## 识别结果',
     `- 扫描范围：${scan.fileCount} 个安全文本文件`,
@@ -1137,11 +1155,89 @@ function archiveWorkspaceProject(data, folderName) {
     const text = readWorkspaceText(file);
     if (!text.trim()) return;
     const kind = /^readme/i.test(path.basename(candidate.relativePath)) ? '项目背景' : /(^|\/)(docs?|decision|architecture|design|plan|roadmap)/i.test(candidate.relativePath) ? '研究' : '知识';
-    archiveNotes.push({ id: `archive-${Date.now()}-${index + 1}`, title: `${scan.folderName} · ${candidate.relativePath}`, kind, category: kind === '项目背景' ? '项目档案' : '项目来源', projectId, tags: ['自动归档', `项目:${scan.folderName}`, `类型:${candidate.extension.slice(1) || 'text'}`], content: `# ${candidate.relativePath}\n\n> 来源：${path.join(scan.rootPath, candidate.relativePath)}\n\n关联档案：[[项目档案 · ${project.name}]]\n\n## 来源摘录\n${text}`, createdAt: now, updatedAt: now });
+    archiveNotes.push({ id: `archive-${Date.now()}-${index + 1}`, title: `${scan.folderName} · ${candidate.relativePath}`, kind, category: kind === '项目背景' ? '项目档案' : '项目来源', projectId, tags: ['自动归档', `项目:${scan.folderName}`, `类型:${candidate.extension.slice(1) || 'text'}`], content: `# ${candidate.relativePath}\n\n> 来源：${fileLabel(candidate)}\n\n关联档案：[[项目档案 · ${project.name}]]\n\n## 来源摘录\n${text}`, createdAt: now, updatedAt: now });
   });
   data.notes.unshift(...archiveNotes);
   archiveNotes.forEach(note => { if (!data.categories.includes(note.category)) data.categories.push(note.category); });
   return { project, scan, imported: archiveNotes.length };
+}
+
+const GITHUB_REPO_URL_PATTERN = /^https:\/\/github\.com\/([A-Za-z0-9][A-Za-z0-9._-]{0,100})\/([A-Za-z0-9][A-Za-z0-9._-]{0,100})(?:\.git)?\/?$/;
+const GITHUB_CLONE_TIMEOUT_MS = 60000;
+const GITHUB_MAX_CLONE_BYTES = 500 * 1024 * 1024;
+const GITHUB_RATE_WINDOW_MS = 60000;
+const GITHUB_RATE_MAX_PER_WINDOW = 6;
+const githubCloneLocks = new Set();
+const githubCloneRateLog = [];
+
+function githubRepoInfo(repoUrl) {
+  const match = GITHUB_REPO_URL_PATTERN.exec(String(repoUrl || '').trim());
+  if (!match) return null;
+  return { url: `https://github.com/${match[1]}/${match[2]}`, owner: match[1], repo: match[2] };
+}
+
+function githubProjectName(value) {
+  const name = String(value || '').trim();
+  return /^[a-zA-Z0-9][a-zA-Z0-9._ -]{0,60}$/.test(name) ? name : '';
+}
+
+function githubDirectorySizeBytes(directory) {
+  let total = 0;
+  const visit = dir => {
+    if (total > GITHUB_MAX_CLONE_BYTES) return;
+    let entries = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      if (total > GITHUB_MAX_CLONE_BYTES) return;
+      if (entry.isSymbolicLink()) continue;
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) { visit(fullPath); continue; }
+      if (!entry.isFile()) continue;
+      try { total += fs.statSync(fullPath).size; } catch {}
+    }
+  };
+  visit(directory);
+  return total;
+}
+
+function githubCloneShallow(repoUrl, targetDir) {
+  const { execFile } = require('child_process');
+  return new Promise((resolve, reject) => {
+    execFile('git', ['clone', '--depth', '1', '--no-tags', repoUrl, targetDir], { timeout: GITHUB_CLONE_TIMEOUT_MS, maxBuffer: 1024 * 1024, windowsHide: true, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } }, (error, stdout, stderr) => {
+      if (error) {
+        const detail = String(stderr || error.message || '').trim();
+        if (error.killed || /timed? ?out/i.test(detail)) return reject(Object.assign(new Error('克隆超时（60 秒），仓库可能过大或网络受限'), { status: 504 }));
+        if (/Repository not found|not found|does not exist/i.test(detail)) return reject(Object.assign(new Error('仓库不存在或为私有仓库，目前仅支持公开仓库'), { status: 404 }));
+        if (/Authentication|credentials|403|Permission denied/i.test(detail)) return reject(Object.assign(new Error('仓库需要认证（私有仓库），目前仅支持公开仓库'), { status: 404 }));
+        if (/Could not resolve|Connection|network|unreachable/i.test(detail)) return reject(Object.assign(new Error('无法连接 GitHub：' + detail.slice(0, 180)), { status: 502 }));
+        return reject(Object.assign(new Error('克隆失败：' + (detail.slice(0, 200) || error.message)), { status: 502 }));
+      }
+      resolve(true);
+    });
+  });
+}
+
+async function withGithubClone(repoUrl, task) {
+  const info = githubRepoInfo(repoUrl);
+  if (!info) throw Object.assign(new Error('仅支持 GitHub 公开仓库 URL，格式：https://github.com/用户名/仓库名'), { status: 400 });
+  if (githubCloneLocks.has(info.url)) throw Object.assign(new Error('该仓库正在克隆中，请稍后再试'), { status: 429 });
+  const now = Date.now();
+  while (githubCloneRateLog.length && now - githubCloneRateLog[0] > GITHUB_RATE_WINDOW_MS) githubCloneRateLog.shift();
+  if (githubCloneRateLog.length >= GITHUB_RATE_MAX_PER_WINDOW) throw Object.assign(new Error('GitHub 克隆请求过于频繁，请 1 分钟后重试'), { status: 429 });
+  githubCloneRateLog.push(now);
+  githubCloneLocks.add(info.url);
+  const cloneParent = path.join(store.DATA_DIR, 'temp', 'github-clones');
+  fs.mkdirSync(cloneParent, { recursive: true });
+  const cloneDir = fs.mkdtempSync(path.join(cloneParent, `${info.owner}-${info.repo}-`));
+  try {
+    await githubCloneShallow(info.url, cloneDir);
+    const sizeBytes = githubDirectorySizeBytes(cloneDir);
+    if (sizeBytes > GITHUB_MAX_CLONE_BYTES) throw Object.assign(new Error(`仓库过大（约 ${(sizeBytes / 1048576).toFixed(0)}MB），超过 500MB 限制`), { status: 413 });
+    return await task(cloneDir, info);
+  } finally {
+    githubCloneLocks.delete(info.url);
+    fs.rmSync(cloneDir, { recursive: true, force: true });
+  }
 }
 
 function noteLinks(note) {

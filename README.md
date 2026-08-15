@@ -4,7 +4,7 @@
 
 ## 核心能力
 
-- **项目归档**：扫描工作区中的项目目录，只读取可读的文本与代码文件；自动跳过 `node_modules`、构建产物、密钥文件和二进制文件。
+- **项目归档**：扫描工作区中的项目目录，只读取可读的文本与代码文件；自动跳过 `node_modules`、构建产物、密钥文件和二进制文件。Linux 下通过 `AI_VAULT_PROJECTS_ROOT` 环境变量指定项目根目录。
 - **结构化记忆**：将项目背景、决策、SOP、研究和知识笔记放入独立项目，并通过标签与 `[[双向链接]]` 建立关系。
 - **三阶段索引检索**：先查本地索引，再锁定少量候选，最后只返回相关段落，提供已避免读取字节数的 A/B 证明。
 - **Live Map**：以中心 Vault、彩色分类节点、按类型/环形/放射/力导向布局展示知识网络；悬停节点时展示相关连线。
@@ -166,7 +166,10 @@ npm run sync            # CLI 入口
 
 ## 部署
 
-详见 [DEPLOY.md](DEPLOY.md)：TLS 证书生成、Discord 应用创建与权限、git 同步仓库配置、防火墙建议、Docker 部署。
+- **通用部署手册**：[DEPLOY.md](DEPLOY.md) — TLS 证书生成、Discord 应用创建与权限、git 同步仓库配置、防火墙建议、Docker 部署
+- **VPS 部署指南**：[DEPLOY-VPS.md](DEPLOY-VPS.md) — Linux VPS 完整部署流程（systemd 裸机部署 / Docker 部署），含 Caddy 反向代理、日志轮转、自动备份
+- **部署检查清单**：[DEPLOY-CHECKLIST.md](DEPLOY-CHECKLIST.md) — 部署前后逐项检查，确保不遗漏关键步骤
+- **部署经验记录**：[docs/deployment-notes.md](docs/deployment-notes.md) — 部署过程中的坑点、解决方案和经验教训
 
 ## 未来工作
 
