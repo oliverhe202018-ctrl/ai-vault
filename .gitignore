@@ -51,3 +51,13 @@ tests/test-evidence/
 
 # Runtime artifacts
 server.pid
+
+# Machine-local tool configs (absolute paths / tokens — never commit)
+.codex/*
+!.codex/config.toml.example
+
+# Task scratch, runtime state/logs, one-off audit & perf evidence
+artifacts/
+logs/
+reports/perf-*.json
+scripts/_*.js
