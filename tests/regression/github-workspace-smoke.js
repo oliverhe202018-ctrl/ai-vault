@@ -5,6 +5,14 @@ const fs = require('fs');
 const path = require('path');
 
 const PROJECT_ROOT = path.resolve(__dirname, '..', '..');
+// 前置守卫：本测试拉起真实 server，依赖 better-sqlite3 原生模块；ABI 不匹配时提前终止，避免误导性失败
+try {
+  new (require('better-sqlite3'))(':memory:').close();
+} catch (err) {
+  console.error(`[ABORT] better-sqlite3 无法在 node ${process.version} 下加载：${err.message}`);
+  console.error('请改用与编译目标匹配的 node v22.x 运行本测试（详见 docs/deployment-notes.md）。');
+  process.exit(2);
+}
 const BASE = 'http://127.0.0.1:3999';
 const DATA_DIR = path.join(__dirname, '.smoke-data');
 const PROJECTS_ROOT = path.join(__dirname, '.smoke-projects');

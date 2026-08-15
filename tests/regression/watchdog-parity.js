@@ -16,6 +16,15 @@ const os = require('os');
 const path = require('path');
 
 const ROOT = path.resolve(__dirname, '..', '..');
+// 前置守卫：current 分支的 watchdog-core.js 依赖 better-sqlite3 原生模块；
+// 用 ABI 不匹配的 node 运行会让 current 整体失败（如 missing CONTRACT_ONCE 假回归）而 legacy（纯 PowerShell）通过
+try {
+  new (require('better-sqlite3'))(':memory:').close();
+} catch (err) {
+  console.error(`[ABORT] better-sqlite3 无法在 node ${process.version} 下加载：${err.message}`);
+  console.error('请改用与编译目标匹配的 node v22.x 运行本测试（详见 docs/deployment-notes.md）。');
+  process.exit(2);
+}
 const LEGACY_PS1 = path.join(ROOT, 'tests', 'regression', 'fixtures', 'vault-watchdog-legacy.ps1');
 const CURRENT_PS1 = path.join(ROOT, 'scripts', 'vault-watchdog.ps1');
 const CURRENT_CORE = path.join(ROOT, 'scripts', 'watchdog-core.js');
