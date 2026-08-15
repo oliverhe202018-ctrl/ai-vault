@@ -8,33 +8,37 @@ param(
     [string]$ExpectedVersion = '',
     [int]$ExpectedApiContractVersion = 1,
     [string]$TokenPath = '',
+    [string]$NodePath = '',
+    [string]$ServerPath = '',
+    [string]$LogsPath = '',
     [switch]$Once,
     [switch]$SkipRestart
 )
 
 $ErrorActionPreference = 'Stop'
 $vaultRoot = Split-Path -Parent $PSScriptRoot
-$serverPath = Join-Path $vaultRoot 'server.js'
-$logsPath = Join-Path $vaultRoot 'logs'
+$serverPath = if ($ServerPath) { $ServerPath } else { Join-Path $vaultRoot 'server.js' }
+$logsPath = if ($LogsPath) { $LogsPath } else { Join-Path $vaultRoot 'logs' }
 $pidPath = Join-Path $vaultRoot 'server.pid'
 $ownerPath = Join-Path $logsPath 'watchdog-owner.json'
 $watchdogLog = Join-Path $logsPath 'server-watchdog.log'
 $stdoutLog = Join-Path $logsPath 'server-current.stdout.log'
 $stderrLog = Join-Path $logsPath 'server-current.stderr.log'
-$preferredNode = 'C:\Users\a2515\AppData\Local\hermes\node\node.exe'
-$nodePath = if (Test-Path -LiteralPath $preferredNode) { $preferredNode } else { (Get-Command node.exe -ErrorAction Stop).Source }
 $tokenPath = if ($TokenPath) { $TokenPath } else { Join-Path $vaultRoot '.vault-token' }
 
 New-Item -ItemType Directory -Force -Path $logsPath | Out-Null
 
 if (-not $ExpectedVersion) {
-    try { $ExpectedVersion = ((& git -C $vaultRoot rev-parse --short HEAD 2>$null) | Select-Object -First 1).Trim() } catch { $ExpectedVersion = 'unknown' }
+    try { $ExpectedVersion = ((& git -C $vaultRoot rev-parse --short HEAD 2>$null) | Select-Object -First 1).Trim() } catch { $ExpectedVersion = '' }
+    if (-not $ExpectedVersion) {
+        $ExpectedVersion = 'unknown'
+        Add-Content -LiteralPath $watchdogLog -Value "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] VERSION_CHECK_DEGRADED reason=git_unavailable" -Encoding UTF8
+    }
 }
-if (-not $ExpectedVersion) { $ExpectedVersion = 'unknown' }
 
 if (-not $Once) {
     $createdNew = $false
-    $watchdogMutex = New-Object System.Threading.Mutex($false, 'Local\AI-Vault-Watchdog', [ref]$createdNew)
+    $watchdogMutex = New-Object System.Threading.Mutex($false, "Local\AI-Vault-Watchdog-$Port", [ref]$createdNew)
     $hasWatchdogMutex = $false
     try { $hasWatchdogMutex = $watchdogMutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $hasWatchdogMutex = $true }
     if (-not $hasWatchdogMutex) {
@@ -45,6 +49,52 @@ if (-not $Once) {
 
 function Write-WatchdogLog([string]$Message) {
     Add-Content -LiteralPath $watchdogLog -Value "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $Message" -Encoding UTF8
+}
+
+function Test-NodeUsable([string]$FilePath) {
+    try {
+        $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
+        $startInfo.FileName = $FilePath
+        $startInfo.Arguments = '-e "process.exit(+process.versions.node.split(''.'')[0]>=18?0:1)"'
+        $startInfo.UseShellExecute = $false
+        $startInfo.CreateNoWindow = $true
+        $probe = [System.Diagnostics.Process]::Start($startInfo)
+        if (-not $probe.WaitForExit(5000)) {
+            try { $probe.Kill() } catch {}
+            return $false
+        }
+        return $probe.ExitCode -eq 0
+    } catch { return $false }
+}
+
+function Resolve-NodePath {
+    if ($NodePath) {
+        if ((Test-Path -LiteralPath $NodePath) -and (Test-NodeUsable $NodePath)) { return $NodePath }
+        Write-WatchdogLog "NODE_REJECTED candidate=$NodePath reason=explicit_override_unusable"
+        return $null
+    }
+    $candidates = @()
+    if ($env:AI_VAULT_NODE) { $candidates += $env:AI_VAULT_NODE }
+    $candidates += 'C:\Users\a2515\AppData\Local\hermes\node\node.exe'
+    $pathNode = (Get-Command node.exe -ErrorAction SilentlyContinue).Source
+    if ($pathNode) { $candidates += $pathNode }
+    foreach ($candidate in $candidates) {
+        if (-not (Test-Path -LiteralPath $candidate)) { continue }
+        if (Test-NodeUsable $candidate) { return $candidate }
+        Write-WatchdogLog "NODE_REJECTED candidate=$candidate reason=probe_failed"
+    }
+    return $null
+}
+
+function Get-LogTail([string]$Path, [int]$MaxChars = 400) {
+    if (-not (Test-Path -LiteralPath $Path)) { return '' }
+    try {
+        $text = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop
+        if ($null -eq $text) { return '' }
+        $text = $text.Trim()
+        if ($text.Length -gt $MaxChars) { $text = $text.Substring($text.Length - $MaxChars) }
+        return ($text -replace "\r?\n", ' | ')
+    } catch { return '' }
 }
 
 function Get-VaultListener {
@@ -133,32 +183,42 @@ function Test-VaultRouteContract {
 function Wait-VaultReadiness([int]$ProcessId) {
     $delaySeconds = 1
     for ($attempt = 1; $attempt -le $ReadinessAttempts; $attempt++) {
+        if (-not (Get-Process -Id $ProcessId -ErrorAction SilentlyContinue)) {
+            Write-WatchdogLog "CHILD_EXITED pid=$ProcessId attempt=$attempt stderr_tail=$(Get-LogTail $stderrLog)"
+            return 'child_exited'
+        }
         $contract = Test-VaultRouteContract
         if ($contract.ok) {
             Save-OwnerRecord $ProcessId
             Write-WatchdogLog "READY pid=$ProcessId version=$ExpectedVersion contract=$ExpectedApiContractVersion"
-            return $true
+            return 'ready'
         }
         Write-WatchdogLog "NOT_READY pid=$ProcessId attempt=$attempt/$ReadinessAttempts reason=$($contract.reason)"
         Start-Sleep -Seconds $delaySeconds
         $delaySeconds = [Math]::Min($delaySeconds * 2, 15)
     }
-    return $false
+    return 'readiness_timeout'
 }
 
 function Start-VaultServer {
     $env:PORT = [string]$Port
     $env:NODE_ENV = 'production'
     Remove-Item -LiteralPath $stdoutLog,$stderrLog -Force -ErrorAction SilentlyContinue
-    $process = Start-Process -FilePath $nodePath -ArgumentList @($serverPath) -WorkingDirectory $vaultRoot -WindowStyle Hidden -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
+    try {
+        $process = Start-Process -FilePath $nodePath -ArgumentList @($serverPath) -WorkingDirectory $vaultRoot -WindowStyle Hidden -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru -ErrorAction Stop
+    } catch {
+        Write-WatchdogLog "START_SPAWN_ERROR node=$nodePath error=$($_.Exception.Message)"
+        return 'spawn_error'
+    }
     Write-WatchdogLog "START pid=$($process.Id) node=$nodePath port=$Port version=$ExpectedVersion"
-    if (-not (Wait-VaultReadiness $process.Id)) {
-        Write-WatchdogLog "START_FAILED pid=$($process.Id) reason=readiness_timeout"
+    $readiness = Wait-VaultReadiness $process.Id
+    if ($readiness -ne 'ready') {
+        Write-WatchdogLog "START_FAILED pid=$($process.Id) reason=$readiness"
         Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
         Remove-OwnerRecord
-        return $false
+        return $readiness
     }
-    return $true
+    return 'ready'
 }
 
 function Restart-OwnedServer($Owner, [int]$ListenerPid, [string]$Reason) {
@@ -176,6 +236,7 @@ function Restart-OwnedServer($Owner, [int]$ListenerPid, [string]$Reason) {
 function Invoke-WatchdogCycle {
     $listener = Get-VaultListener
     if ($null -eq $listener) {
+        $script:lastForeignListenerPid = $null
         $owner = Get-OwnerRecord
         if ($owner) {
             $ownedProcess = Get-Process -Id $owner.serverPid -ErrorAction SilentlyContinue
@@ -191,14 +252,26 @@ function Invoke-WatchdogCycle {
             Remove-OwnerRecord
         }
         if ($SkipRestart) { return [pscustomobject]@{ ok = $false; reason = 'listener_missing' } }
-        Start-VaultServer | Out-Null
-        return [pscustomobject]@{ ok = $false; reason = 'server_started' }
+        $startResult = Start-VaultServer
+        if ($startResult -eq 'ready') {
+            return [pscustomobject]@{ ok = $false; reason = 'server_started' }
+        }
+        return [pscustomobject]@{ ok = $false; reason = "start_failed_$startResult" }
     }
 
     $listenerPid = [int]$listener.OwningProcess
     $owner = Get-OwnerRecord
     if (-not (Test-OwnedServer $owner $listenerPid)) {
-        Write-WatchdogLog "FOREIGN_LISTENER pid=$listenerPid port=$Port action=leave_running"
+        if ($script:lastForeignListenerPid -ne $listenerPid) {
+            Write-WatchdogLog "FOREIGN_LISTENER pid=$listenerPid port=$Port action=leave_running"
+            $script:lastForeignListenerPid = $listenerPid
+            $script:foreignListenerCycles = 0
+        } else {
+            $script:foreignListenerCycles++
+            if (($script:foreignListenerCycles % 240) -eq 0) {
+                Write-WatchdogLog "FOREIGN_LISTENER_HEARTBEAT pid=$listenerPid port=$Port cycles=$($script:foreignListenerCycles)"
+            }
+        }
         return [pscustomobject]@{ ok = $false; reason = 'foreign_listener' }
     }
 
@@ -219,6 +292,15 @@ if ($Once) {
     exit 1
 }
 
+$nodePath = Resolve-NodePath
+if (-not $nodePath) {
+    Write-WatchdogLog "LAUNCH_IMPOSSIBLE reason=no_valid_node port=$Port"
+    exit 1
+}
+Write-WatchdogLog "NODE_SELECTED node=$nodePath"
+
+$script:lastForeignListenerPid = $null
+$script:foreignListenerCycles = 0
 $consecutiveFailures = 0
 while ($true) {
     try {
