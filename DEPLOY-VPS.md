@@ -119,7 +119,7 @@ sudo -u avault nano .env
 ```bash
 AI_VAULT_DATA_DIR=/opt/ai-vault/data
 AI_VAULT_HOST=127.0.0.1
-AI_VAULT_PORT=3000
+PORT=3000
 NODE_ENV=production
 # 项目库扫描根目录（“扫描项目库”按钮扫描该目录下的子文件夹）；不设置时默认为代码目录的父目录
 AI_VAULT_PROJECTS_ROOT=/opt/ai-vault-projects
@@ -397,7 +397,7 @@ sqlite3 /opt/ai-vault/data/vault.db "SELECT id, name, scope, revoked FROM tokens
 # 查看占用进程
 sudo ss -tlnp | grep :3000
 
-# 杀死进程或修改 .env 中的 AI_VAULT_PORT
+# 杀死进程或修改 .env 中的 PORT
 ```
 
 ---

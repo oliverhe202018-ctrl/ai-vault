@@ -1,0 +1,66 @@
+# AI Vault 日志轮转配置
+# 用法：
+#   1. 复制为 /etc/logrotate.d/ai-vault
+#   2. sudo chmod 644 /etc/logrotate.d/ai-vault
+#   3. 测试：sudo logrotate -d /etc/logrotate.d/ai-vault
+
+/opt/ai-vault/logs/ai-vault.log /opt/ai-vault/logs/ai-vault-error.log {
+    # 每天轮转一次
+    daily
+
+    # 保留 7 天的日志
+    rotate 7
+
+    # 压缩旧日志
+    compress
+
+    # 延迟压缩（避免压缩正在写入的日志）
+    delaycompress
+
+    # 日志文件不存在时不报错
+    missingok
+
+    # 空日志不轮转
+    notifempty
+
+    # 轮转时不截断当前日志（先复制再清空）
+    # 避免服务重启丢失日志
+    copytruncate
+
+    # 指定日志文件所有者（与 systemd 服务用户一致）
+    su avault avault
+
+    # 轮转后创建新日志的权限
+    create 0644 avault avault
+}
+
+# ========== 配置说明 ==========
+#
+# daily      - 每天轮转（可选：weekly, monthly, yearly）
+# rotate 7   - 保留 7 个历史日志文件
+# compress   - 使用 gzip 压缩旧日志
+# delaycompress - 延迟一次压缩（避免压缩正在写入的日志）
+# missingok  - 日志文件不存在时不报错
+# notifempty - 空日志不轮转
+# copytruncate - 复制日志内容后清空原文件（避免服务重启）
+# su user group - 以指定用户身份执行轮转（避免权限问题）
+# create mode user group - 新日志文件的权限和所有者
+#
+# ========== 手动测试 ==========
+#
+# 干跑测试（不实际轮转）：
+#   sudo logrotate -d /etc/logrotate.d/ai-vault
+#
+# 强制执行轮转：
+#   sudo logrotate -f /etc/logrotate.d/ai-vault
+#
+# ========== 验证轮转 ==========
+#
+# 查看轮转状态：
+#   ls -lh /opt/ai-vault/logs/
+#
+# 应该看到：
+#   ai-vault.log           - 当前日志
+#   ai-vault.log.1         - 昨天的日志（未压缩）
+#   ai-vault.log.2.gz      - 前天的日志（已压缩）
+#   ...

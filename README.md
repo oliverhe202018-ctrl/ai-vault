@@ -167,7 +167,10 @@ npm run sync            # CLI 入口
 
 ## 部署
 
-详见 [DEPLOY.md](DEPLOY.md)：TLS 证书生成、Discord 应用创建与权限、git 同步仓库配置、防火墙建议、Docker 部署。
+- **通用部署手册**：[DEPLOY.md](DEPLOY.md) — TLS 证书生成、Discord 应用创建与权限、git 同步仓库配置、防火墙建议、Docker 部署
+- **VPS 部署指南**：[DEPLOY-VPS.md](DEPLOY-VPS.md) — Linux VPS 完整部署流程（systemd 裸机部署 / Docker 部署），含 Caddy 反向代理、日志轮转、自动备份
+- **部署检查清单**：[DEPLOY-CHECKLIST.md](DEPLOY-CHECKLIST.md) — 部署前后逐项检查，确保不遗漏关键步骤
+- **部署经验记录**：[docs/deployment-notes.md](docs/deployment-notes.md) — 部署过程中的坑点、解决方案和经验教训
 
 ## 未来工作
 

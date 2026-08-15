@@ -1,0 +1,75 @@
+# AI Vault Caddy 反向代理配置模板
+# 用法：
+#   1. 复制为 /etc/caddy/Caddyfile
+#   2. 修改域名（如果有）
+#   3. sudo systemctl reload caddy
+
+# ========== HTTP 模式（无域名）==========
+# 适用于：内网部署、测试环境、IP 直接访问
+:80 {
+    # 反向代理到 AI Vault 服务
+    reverse_proxy 127.0.0.1:3000 {
+        # 传递真实客户端 IP
+        header_up X-Real-IP {remote_host}
+        header_up X-Forwarded-For {remote_host}
+    }
+
+    # 安全响应头
+    header {
+        # 防止 MIME 类型嗅探
+        X-Content-Type-Options nosniff
+        # 防止点击劫持
+        X-Frame-Options DENY
+        # 限制 Referrer 信息泄露
+        Referrer-Policy strict-origin-when-cross-origin
+        # 内容安全策略（根据实际需求调整）
+        # Content-Security-Policy "default-src 'self'"
+    }
+
+    # 日志（可选）
+    # log {
+    #     output file /var/log/caddy/access.log
+    #     format json
+    # }
+}
+
+# ========== HTTPS 模式（有域名）==========
+# 适用于：生产环境、公网访问
+# 取消下面的注释并替换 your-domain.com
+#
+# your-domain.com {
+#     reverse_proxy 127.0.0.1:3000 {
+#         header_up X-Real-IP {remote_host}
+#         header_up X-Forwarded-For {remote_host}
+#     }
+#
+#     header {
+#         X-Content-Type-Options nosniff
+#         X-Frame-Options DENY
+#         Referrer-Policy strict-origin-when-cross-origin
+#         # HSTS（强制 HTTPS）
+#         Strict-Transport-Security "max-age=31536000; includeSubDomains"
+#     }
+#
+#     # Caddy 自动申请和续期 Let's Encrypt 证书
+#     # 无需手动配置
+# }
+
+# ========== 高级配置示例 ==========
+# 如果需要限制请求大小、超时等
+#
+# :80 {
+#     # 限制请求体大小（防止大文件上传攻击）
+#     request_body {
+#         max_size 10MB
+#     }
+#
+#     # 超时设置
+#     timeouts {
+#         read 30s
+#         write 30s
+#         idle 60s
+#     }
+#
+#     reverse_proxy 127.0.0.1:3000
+# }
