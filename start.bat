@@ -1,4 +1,8 @@
 @echo off
-cd /d D:\project\ai-vault
-node server.js
+cd /d "%~dp0"
+if defined AI_VAULT_NODE (
+    "%AI_VAULT_NODE%" server.js
+) else (
+    node server.js
+)
 pause

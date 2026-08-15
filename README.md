@@ -54,15 +54,22 @@ Discord Bot (discord-bot.js)       # 独立进程，slash 命令
 
 ### 1. 启动
 
-要求：Node.js 18 或更高版本。
+要求：Node.js 18 或更高版本（better-sqlite3 需原生编译，Windows 需 Visual Studio Build Tools）。
 
-```powershell
-cd D:\project\ai-vault
+```bash
+cd ai-vault
 npm install
 npm start
 ```
 
-打开 `http://localhost:3000`。Windows 也可以直接运行 `start.bat`。
+打开 `http://localhost:3000`。Windows 也可以直接运行 `start.bat`（支持 `AI_VAULT_NODE` 环境变量指定解释器）。
+
+**Linux 守护进程**：使用 systemd 替代看门狗轮询，安装方式见 [DEPLOY.md §10](DEPLOY.md#10-linux-systemd-守护接入)：
+
+```bash
+bash scripts/install-systemd.sh
+systemctl enable --now ai-vault
+```
 
 **首次从 Phase 1/2 升级**：先跑 `npm run migrate`（dry-run 校验）→ `npm run migrate:apply`（写入 SQLite 并备份原 JSON）→ `npm start`（控制台打印一次性 admin token）。
 
@@ -83,7 +90,7 @@ npm start
 
 ### 4. 接入 Agent（MCP）
 
-将项目中的 `.mcp.json` 配置导入支持 MCP 的客户端，或手动以 `node D:\project\ai-vault\mcp-server.js` 启动。建议的 Agent 流程：
+将项目中的 `.mcp.json` 配置导入支持 MCP 的客户端，或手动以 `node mcp-server.js` 启动（跨平台配置可运行 `AI_VAULT_TOKEN=<token> node scripts/setup-mcp.js`，自动解析 node 路径并写入各工具配置）。建议的 Agent 流程：
 
 1. 先调用 `retrieve_evidence`，检查索引并取得最相关的段落与节省量。
 2. 仅依据返回证据完成任务；资料不足时明确说明 Vault 没有该信息。

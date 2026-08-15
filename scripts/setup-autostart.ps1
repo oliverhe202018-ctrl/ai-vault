@@ -1,11 +1,14 @@
-﻿# AI Vault auto-start setup script (Windows Task Scheduler)
+# AI Vault auto-start setup script (Windows Task Scheduler)
 # Run as Administrator
+# Node 解析委托 watchdog-core.js resolve-node --probe-module better-sqlite3
+# （与 install-systemd.sh / setup-mcp.js 同一权威源，候选优先级与任务B一致）
 
+$vaultRoot = Split-Path -Parent $PSScriptRoot
 $taskName = "AI Vault Server"
-$nodePath = "C:\Program Files\nodejs\node.exe"
-$scriptPath = "D:\project\ai-vault\server.js"
-$workingDir = "D:\project\ai-vault"
-$logFile = "D:\project\ai-vault\logs\server.log"
+$serverPath = Join-Path $vaultRoot 'server.js'
+$workingDir = $vaultRoot
+$logFile = Join-Path $vaultRoot 'logs\server.log'
+$corePath = Join-Path $PSScriptRoot 'watchdog-core.js'
 
 # Ensure log directory exists
 $logDir = Split-Path $logFile
@@ -16,6 +19,43 @@ if (-not (Test-Path $logDir)) {
 Write-Host "=== AI Vault Auto-Start Setup ===" -ForegroundColor Cyan
 Write-Host ""
 
+# Bootstrap node: 找任一可用 node 来运行 resolve-node
+# （优先级: AI_VAULT_NODE > PATH > C:\Program Files\nodejs\node.exe）
+$bootNode = $null
+if ($env:AI_VAULT_NODE -and (Test-Path -LiteralPath $env:AI_VAULT_NODE)) {
+    $bootNode = $env:AI_VAULT_NODE
+}
+if (-not $bootNode) {
+    $pathNode = (Get-Command node.exe -ErrorAction SilentlyContinue).Source
+    if ($pathNode) { $bootNode = $pathNode }
+}
+if (-not $bootNode -and (Test-Path 'C:\Program Files\nodejs\node.exe')) {
+    $bootNode = 'C:\Program Files\nodejs\node.exe'
+}
+if (-not $bootNode) {
+    Write-Host "[ERROR] 未找到可用 node 解释器（用于运行 resolve-node）" -ForegroundColor Red
+    exit 1
+}
+
+# 权威解析：resolve-node --probe-module better-sqlite3
+$resolveOut = & $bootNode $corePath 'resolve-node' '--vault-root' $vaultRoot '--probe-module' 'better-sqlite3' 2>&1 | Out-String
+try {
+    $resolved = $resolveOut.Trim() | ConvertFrom-Json
+} catch {
+    Write-Host "[ERROR] resolve-node 输出无法解析: $resolveOut" -ForegroundColor Red
+    exit 1
+}
+if (-not $resolved.ok) {
+    Write-Host "[ERROR] 未找到满足条件的 node（要求 >=18 且 better-sqlite3 可加载）：" -ForegroundColor Red
+    foreach ($t in $resolved.attempts) {
+        $tag = if ($t.ok) { 'PASS' } else { 'FAIL' }
+        Write-Host "  $tag [$($t.source)] $($t.node)"
+    }
+    exit 1
+}
+$nodePath = $resolved.node
+Write-Host "[INFO] node: $nodePath (来源: $($resolved.source), better-sqlite3 探针通过)" -ForegroundColor Green
+
 # Check if task already exists
 $existingTask = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
 if ($existingTask) {
@@ -23,22 +63,10 @@ if ($existingTask) {
     Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
 }
 
-# Validate Node.js path
-if (-not (Test-Path $nodePath)) {
-    Write-Host "[ERROR] Node.js not found: $nodePath" -ForegroundColor Red
-    exit 1
-}
-
-# Validate server.js path
-if (-not (Test-Path $scriptPath)) {
-    Write-Host "[ERROR] server.js not found: $scriptPath" -ForegroundColor Red
-    exit 1
-}
-
 # Create task action
 $action = New-ScheduledTaskAction `
     -Execute $nodePath `
-    -Argument $scriptPath `
+    -Argument $serverPath `
     -WorkingDirectory $workingDir
 
 # Create triggers (at startup + at logon)
@@ -83,7 +111,7 @@ $taskInfo = Get-ScheduledTaskInfo -TaskName $taskName
 Write-Host "=== Configuration Summary ===" -ForegroundColor Cyan
 Write-Host "Task Name: $taskName"
 Write-Host "Node Path: $nodePath"
-Write-Host "Script Path: $scriptPath"
+Write-Host "Script Path: $serverPath"
 Write-Host "Working Dir: $workingDir"
 Write-Host "Task State: $($task.State)"
 Write-Host "Last Run: $($taskInfo.LastRunTime)"
