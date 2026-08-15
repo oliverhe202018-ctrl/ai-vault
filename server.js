@@ -2232,8 +2232,10 @@ const server = http.createServer(async (req, res) => {
     } catch (error) { return sendJson(res, 400, { error: error.message }); }
   }
   if (pathname === '/api/workspace-projects' && method === 'GET') {
+    const listing = listWorkspaceProjects();
+    if (listing.error) return sendJson(res, 200, { root: PROJECTS_ROOT, error: listing.error, projects: [] });
     const archivedProjects = new Map(data.projects.map(project => [workspaceProjectRoot(project), project]).filter(([root]) => root));
-    return sendJson(res, 200, { root: PROJECTS_ROOT, projects: listWorkspaceProjects().map(scan => {
+    return sendJson(res, 200, { root: PROJECTS_ROOT, projects: listing.projects.map(scan => {
       const project = archivedProjects.get(scan.rootPath);
       const archived = Boolean(project && project.settings?.workspaceArchiveFingerprint === scan.fingerprint);
       return { ...scan, archived, archiveState: archived ? 'archived' : project ? 'changed' : 'pending' };
@@ -2255,6 +2257,48 @@ const server = http.createServer(async (req, res) => {
     } catch (error) {
       store.recordUsageEvent({ eventType: 'workspace_archive', source: '/api/workspace-projects/archive', success: 0, durationMs: Date.now() - t0, resultCount: 0, errorCode: classifyGeneralError(error) });
       return sendJson(res, 400, { error: error.message || '项目归档失败' });
+    }
+  }
+  if (pathname === '/api/github/scan' && method === 'POST') {
+    const t0 = Date.now();
+    try {
+      const body = await parseJsonBody(req);
+      const info = githubRepoInfo(body?.repoUrl);
+      if (!info) {
+        store.recordUsageEvent({ eventType: 'github_scan', source: '/api/github/scan', success: 0, durationMs: Date.now() - t0, resultCount: 0, errorCode: 'validation' });
+        return sendJson(res, 400, { error: '仅支持 GitHub 公开仓库 URL，格式：https://github.com/用户名/仓库名' });
+      }
+      const preview = await withGithubClone(info.url, (cloneDir, repoInfo) => {
+        const scan = projectScanAt(cloneDir, repoInfo.repo);
+        return { repoUrl: repoInfo.url, projectName: githubProjectName(body.projectName) || repoInfo.repo, fileCount: scan.fileCount, extensions: scan.extensions, readme: scan.readme, packageInfo: scan.packageInfo, runtimeHint: scan.runtimeHint, candidates: scan.candidates.slice(0, 10) };
+      });
+      store.recordUsageEvent({ eventType: 'github_scan', source: '/api/github/scan', success: 1, durationMs: Date.now() - t0, resultCount: preview.fileCount });
+      return sendJson(res, 200, preview);
+    } catch (error) {
+      store.recordUsageEvent({ eventType: 'github_scan', source: '/api/github/scan', success: 0, durationMs: Date.now() - t0, resultCount: 0, errorCode: classifyGeneralError(error) });
+      return sendJson(res, error.status || 400, { error: error.message || 'GitHub 仓库扫描失败' });
+    }
+  }
+  if (pathname === '/api/github/archive' && method === 'POST') {
+    const t0 = Date.now();
+    try {
+      const body = await parseJsonBody(req);
+      const info = githubRepoInfo(body?.repoUrl);
+      if (!info) {
+        store.recordUsageEvent({ eventType: 'github_archive', source: '/api/github/archive', success: 0, durationMs: Date.now() - t0, resultCount: 0, errorCode: 'validation' });
+        return sendJson(res, 400, { error: '仅支持 GitHub 公开仓库 URL，格式：https://github.com/用户名/仓库名' });
+      }
+      const projectName = githubProjectName(body.projectName) || undefined;
+      const results = [await withGithubClone(info.url, (cloneDir, repoInfo) => {
+        const scan = projectScanAt(cloneDir, repoInfo.repo);
+        return archiveScannedProject(data, scan, { projectIdPrefix: 'github', sourceRoot: repoInfo.url, sourceLabel: repoInfo.url, fileLabelBase: `${repoInfo.url}#HEAD`, projectName, extraSettings: { githubRepoUrl: repoInfo.url } });
+      })];
+      saveData(data);
+      store.recordUsageEvent({ eventType: 'github_archive', source: '/api/github/archive', success: 1, durationMs: Date.now() - t0, resultCount: results.length });
+      return sendJson(res, 201, { success: true, results });
+    } catch (error) {
+      store.recordUsageEvent({ eventType: 'github_archive', source: '/api/github/archive', success: 0, durationMs: Date.now() - t0, resultCount: 0, errorCode: classifyGeneralError(error) });
+      return sendJson(res, error.status || 400, { error: error.message || 'GitHub 仓库入库失败' });
     }
   }
   if (pathname === '/api/import' && method === 'POST') {

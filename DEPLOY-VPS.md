@@ -1,0 +1,587 @@
+# AI Vault VPS 部署指南
+
+本指南覆盖在 Linux VPS 上部署 AI Vault 的完整流程，包括 systemd 裸机部署和 Docker 部署两种方式。
+
+---
+
+## 0. 前置要求
+
+### 硬件要求
+
+| 配置 | 最低要求 | 推荐配置 |
+|------|---------|---------|
+| CPU | 1 核 | 2 核+ |
+| 内存 | 2 GB | 4 GB+ |
+| 磁盘 | 20 GB | 40 GB+ |
+| 网络 | 1 Mbps | 5 Mbps+ |
+
+### 软件要求
+
+- **操作系统**：Ubuntu 22.04/24.04 LTS（推荐）或 Debian 11/12
+- **Node.js**：≥ 18（推荐 22 LTS）
+- **Git**：任意版本
+- **SQLite**：3.35+（系统自带）
+
+### 网络要求
+
+- 公网 IP 地址
+- 开放端口：22（SSH）、80（HTTP）、443（HTTPS，可选）
+- 域名（可选，用于 HTTPS）
+
+---
+
+## 1. 部署方式选择
+
+### 方式对比
+
+| 特性 | systemd 裸机部署 | Docker 部署 |
+|------|-----------------|-------------|
+| **复杂度** | 中等 | 低 |
+| **性能** | 原生性能 | 略有开销（<5%） |
+| **隔离性** | 低（共享系统） | 高（容器隔离） |
+| **更新方式** | git pull + restart | docker pull + restart |
+| **备份方式** | 直接复制文件 | docker exec 或挂载卷 |
+| **适用场景** | 单实例、性能优先 | 多实例、快速部署 |
+
+**推荐**：
+- 单实例生产环境 → **systemd 裸机部署**
+- 快速测试/多环境 → **Docker 部署**
+
+---
+
+## 2. systemd 裸机部署（推荐）
+
+### 2.1 系统准备
+
+```bash
+# 1. 更新系统
+sudo apt update && sudo apt upgrade -y
+
+# 2. 安装必要依赖
+sudo apt install -y curl git build-essential sqlite3
+
+# 3. 安装 Node.js 22 LTS
+curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+sudo apt install -y nodejs
+
+# 4. 验证安装
+node --version  # 应显示 v22.x.x
+npm --version   # 应显示 10.x.x
+```
+
+### 2.2 创建专用用户和目录
+
+```bash
+# 创建低权限用户（无登录权限）
+sudo adduser --system --group --no-create-home avault
+
+# 创建目录结构
+sudo mkdir -p /opt/ai-vault/{app,data,logs,backups,scripts}
+
+# 设置权限
+sudo chown -R avault:avault /opt/ai-vault
+sudo chmod 755 /opt/ai-vault
+```
+
+### 2.3 部署代码
+
+```bash
+# 克隆代码
+cd /opt/ai-vault/app
+sudo -u avault git clone https://github.com/your-repo/ai-vault.git .
+
+# 安装依赖（跳过原生编译脚本）
+sudo -u avault npm install --ignore-scripts
+
+# 编译原生模块（better-sqlite3）
+sudo -u avault npm rebuild better-sqlite3
+
+# 验证 better-sqlite3
+sudo -u avault node -e 'const M=require("better-sqlite3");const db=new M(":memory:");db.close();console.log("better-sqlite3: OK")'
+
+# （可选）编译 sharp（如果需要图像嵌入）
+sudo apt install -y libvips-dev
+sudo -u avault npm rebuild sharp
+sudo -u avault npm rebuild sharp --prefix node_modules/@xenova/transformers
+```
+
+### 2.4 配置环境变量
+
+```bash
+# 复制模板
+sudo -u avault cp .env.example .env
+
+# 编辑配置
+sudo -u avault nano .env
+```
+
+**.env 内容**：
+```bash
+AI_VAULT_DATA_DIR=/opt/ai-vault/data
+AI_VAULT_HOST=127.0.0.1
+AI_VAULT_PORT=3000
+NODE_ENV=production
+# 项目库扫描根目录（“扫描项目库”按钮扫描该目录下的子文件夹）；不设置时默认为代码目录的父目录
+AI_VAULT_PROJECTS_ROOT=/opt/ai-vault-projects
+```
+
+**AI_VAULT_PROJECTS_ROOT（项目库扫描）说明**：
+
+- 推荐路径：`/opt/ai-vault-projects` 或 `~/projects`；目录需存在且 avault 用户可读：`sudo mkdir -p /opt/ai-vault-projects && sudo chown avault:avault /opt/ai-vault-projects`
+- systemd 部署时需在 unit 中通过 `EnvironmentFile=` 或 `Environment=` 显式传入 `AI_VAULT_PROJECTS_ROOT`（Node 不会自动读取 `.env`）
+- 目录不存在或不可读时，`GET /api/workspace-projects` 会返回明确的错误提示（含路径与修复建议），不会静默失败
+- 符号链接：扫描会跳过 symlink（避免循环引用），这是预期行为
+- 路径边界：只能扫描 `AI_VAULT_PROJECTS_ROOT` 下的直接子目录，任何越界路径（`../`、绝对路径）都会被拒绝
+
+### 2.5 配置 systemd 服务
+
+```bash
+# 使用安装器（推荐）
+sudo bash scripts/install-systemd.sh --port 3000 --data-dir /opt/ai-vault/data
+
+# 启用并启动服务
+sudo systemctl enable --now ai-vault
+
+# 检查状态
+sudo systemctl status ai-vault
+```
+
+**首次启动后**，admin token 会生成在 `/opt/ai-vault/data/.vault-token`：
+```bash
+sudo cat /opt/ai-vault/data/.vault-token
+```
+
+### 2.6 配置 Caddy 反向代理
+
+```bash
+# 安装 Caddy
+sudo apt install -y debian-keyring debian-archive-keyring apt-transport-https curl
+curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | sudo gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | sudo tee /etc/apt/sources.list.d/caddy-stable.list
+sudo apt update
+sudo apt install -y caddy
+
+# 配置 Caddy
+sudo cp deploy/caddy/Caddyfile /etc/caddy/Caddyfile
+sudo systemctl reload caddy
+
+# 验证
+curl http://localhost:80/api/health
+```
+
+### 2.7 配置防火墙
+
+```bash
+# 启用 UFW
+sudo ufw enable
+
+# 开放必要端口
+sudo ufw allow 22/tcp   # SSH
+sudo ufw allow 80/tcp   # HTTP
+sudo ufw allow 443/tcp  # HTTPS（可选）
+
+# 查看状态
+sudo ufw status
+```
+
+**注意**：如果使用腾讯云/阿里云等云服务商，还需要在**云控制台的安全组**中开放 80/443 端口。
+
+### 2.8 配置日志轮转
+
+```bash
+# 复制配置
+sudo cp deploy/logrotate/ai-vault /etc/logrotate.d/ai-vault
+sudo chmod 644 /etc/logrotate.d/ai-vault
+
+# 测试
+sudo logrotate -d /etc/logrotate.d/ai-vault
+```
+
+### 2.9 配置自动备份
+
+```bash
+# 复制备份脚本
+sudo cp scripts/backup-vault.sh /opt/ai-vault/scripts/
+sudo chmod 755 /opt/ai-vault/scripts/backup-vault.sh
+sudo chown avault:avault /opt/ai-vault/scripts/backup-vault.sh
+
+# 添加 cron 任务（每天凌晨 3 点）
+(sudo crontab -u avault -l 2>/dev/null; echo "0 3 * * * /opt/ai-vault/scripts/backup-vault.sh") | sudo crontab -u avault -
+
+# 手动测试备份
+sudo -u avault /opt/ai-vault/scripts/backup-vault.sh
+ls -lh /opt/ai-vault/backups/
+```
+
+### 2.10 迁移模型缓存（可选但推荐）
+
+如果 VPS 无法访问 HuggingFace（网络限制），需要手动上传模型缓存：
+
+```bash
+# 本地打包
+cd /path/to/ai-vault
+tar -czf transformers-cache.tar.gz .cache/transformers
+
+# 上传到 VPS
+scp transformers-cache.tar.gz ubuntu@your-vps-ip:/tmp/
+
+# VPS 上解压
+ssh ubuntu@your-vps-ip
+sudo mkdir -p /opt/ai-vault/app/.cache
+sudo tar -xzf /tmp/transformers-cache.tar.gz -C /opt/ai-vault/app/.cache
+sudo chown -R avault:avault /opt/ai-vault/app/.cache
+rm /tmp/transformers-cache.tar.gz
+
+# 重启服务
+sudo systemctl restart ai-vault
+```
+
+---
+
+## 3. Docker 部署
+
+### 3.1 安装 Docker
+
+```bash
+# 安装 Docker
+curl -fsSL https://get.docker.com | sudo sh
+
+# 将当前用户加入 docker 组（免 sudo）
+sudo usermod -aG docker $USER
+newgrp docker
+
+# 验证
+docker --version
+docker compose version
+```
+
+### 3.2 部署
+
+```bash
+# 克隆代码
+git clone https://github.com/your-repo/ai-vault.git
+cd ai-vault
+
+# 创建数据目录
+mkdir -p data
+
+# 构建并启动
+docker compose up -d --build
+
+# 查看日志
+docker compose logs -f
+
+# 获取 admin token
+cat data/.vault-token
+```
+
+**挂载项目库目录（使用“扫描项目库”功能时必需）**：
+
+在 `docker-compose.yml` 的服务下添加卷挂载与环境变量，把宿主机项目目录映射进容器：
+
+```yaml
+services:
+  ai-vault:
+    volumes:
+      - ./data:/app/data
+      - /host/path/to/projects:/projects:ro   # 建议只读挂载
+    environment:
+      AI_VAULT_PROJECTS_ROOT: /projects
+```
+
+容器内路径与宿主机路径无关，`AI_VAULT_PROJECTS_ROOT` 必须指向**容器内**的挂载点（如 `/projects`）。只读挂载（`:ro`）即可满足扫描需求；GitHub 导入的临时克隆目录在 `AI_VAULT_DATA_DIR/temp/` 下，不受影响。
+
+### 3.3 配置反向代理
+
+参考 [2.6 配置 Caddy 反向代理](#26-配置-caddy-反向代理)。
+
+---
+
+## 4. 验证部署
+
+### 4.1 健康检查
+
+```bash
+# 通过 Caddy（端口 80）
+curl http://your-vps-ip/api/health
+
+# 直接访问（端口 3000，仅本机）
+curl http://127.0.0.1:3000/api/health
+
+# 应返回：
+# {"ok":true,"version":"<commit-hash>","db":{"ok":true}}
+```
+
+### 4.2 查看日志
+
+```bash
+# systemd 日志
+sudo journalctl -u ai-vault -f
+
+# 应用日志
+sudo tail -f /opt/ai-vault/logs/ai-vault.log
+sudo tail -f /opt/ai-vault/logs/ai-vault-error.log
+```
+
+### 4.3 测试 API
+
+```bash
+# 获取 token
+TOKEN=$(sudo cat /opt/ai-vault/data/.vault-token)
+
+# 列出项目
+curl -H "x-vault-token: $TOKEN" http://your-vps-ip/api/projects
+
+# 搜索笔记
+curl -H "x-vault-token: $TOKEN" "http://your-vps-ip/api/retrieve?q=test&project_id=personal-vault"
+```
+
+---
+
+## 5. 常见问题 FAQ
+
+### Q1: npm install 失败，报 sharp 编译错误
+
+**原因**：缺少 libvips 系统依赖。
+
+**解决**：
+```bash
+sudo apt install -y libvips-dev
+npm rebuild sharp
+npm rebuild sharp --prefix node_modules/@xenova/transformers
+```
+
+### Q2: embedder 显示 unavailable
+
+**原因**：模型缓存未迁移或 VPS 无法访问 HuggingFace。
+
+**解决**：参考 [2.10 迁移模型缓存](#210-迁移模型缓存可选但推荐)。
+
+### Q3: 80 端口无法访问
+
+**原因**：云服务商安全组未开放端口。
+
+**解决**：在云控制台的安全组中添加入站规则：
+- 协议：TCP
+- 端口：80
+- 来源：0.0.0.0/0
+
+### Q4: Token 认证失败（401）
+
+**原因**：Token 格式错误或已吊销。
+
+**解决**：
+```bash
+# 检查 token 是否存在
+sudo cat /opt/ai-vault/data/.vault-token
+
+# 检查数据库中 token 状态
+sqlite3 /opt/ai-vault/data/vault.db "SELECT id, name, scope, revoked FROM tokens"
+```
+
+### Q5: 服务启动失败，报端口占用
+
+**原因**：端口 3000 被其他进程占用。
+
+**解决**：
+```bash
+# 查看占用进程
+sudo ss -tlnp | grep :3000
+
+# 杀死进程或修改 .env 中的 AI_VAULT_PORT
+```
+
+---
+
+## 6. 性能调优
+
+### 6.1 SQLite 优化
+
+```bash
+# 启用 WAL 模式（已在代码中自动启用）
+sqlite3 /opt/ai-vault/data/vault.db "PRAGMA journal_mode=WAL"
+
+# 调整缓存大小（默认 2000 页）
+sqlite3 /opt/ai-vault/data/vault.db "PRAGMA cache_size=10000"
+```
+
+### 6.2 Node.js 优化
+
+在 `.env` 中添加：
+```bash
+NODE_OPTIONS="--max-old-space-size=2048"
+```
+
+### 6.3 系统优化
+
+```bash
+# 增加文件描述符限制
+echo "* soft nofile 65536" | sudo tee -a /etc/security/limits.conf
+echo "* hard nofile 65536" | sudo tee -a /etc/security/limits.conf
+
+# 重新登录生效
+```
+
+---
+
+## 7. 备份与恢复
+
+### 7.1 手动备份
+
+```bash
+# 在线备份（推荐）
+sqlite3 /opt/ai-vault/data/vault.db ".backup '/opt/ai-vault/backups/vault_backup.db'"
+
+# 压缩
+gzip /opt/ai-vault/backups/vault_backup.db
+```
+
+### 7.2 恢复
+
+```bash
+# 停止服务
+sudo systemctl stop ai-vault
+
+# 解压备份
+gunzip /opt/ai-vault/backups/vault_20260815_191433.db.gz
+
+# 替换数据库
+sudo cp /opt/ai-vault/backups/vault_20260815_191433.db /opt/ai-vault/data/vault.db
+sudo chown avault:avault /opt/ai-vault/data/vault.db
+
+# 启动服务
+sudo systemctl start ai-vault
+```
+
+---
+
+## 8. 更新部署
+
+### 8.1 systemd 部署
+
+```bash
+# 备份当前版本
+cd /opt/ai-vault/app
+sudo -u avault git log --oneline -1 > /tmp/current_version.txt
+
+# 拉取最新代码
+sudo -u avault git pull
+
+# 更新依赖（如有）
+sudo -u avault npm install --ignore-scripts
+sudo -u avault npm rebuild better-sqlite3
+
+# 重启服务
+sudo systemctl restart ai-vault
+
+# 验证
+sudo systemctl status ai-vault
+curl http://localhost:80/api/health
+```
+
+### 8.2 Docker 部署
+
+```bash
+# 拉取最新镜像
+docker compose pull
+
+# 重启服务
+docker compose up -d
+
+# 清理旧镜像
+docker image prune -f
+```
+
+---
+
+## 9. 监控与告警
+
+### 9.1 健康检查脚本
+
+参考 `scripts/health-check.sh`。
+
+### 9.2 日志监控
+
+```bash
+# 实时查看错误日志
+sudo tail -f /opt/ai-vault/logs/ai-vault-error.log
+
+# 搜索错误
+sudo grep -i "error\|fail" /opt/ai-vault/logs/ai-vault-error.log
+```
+
+### 9.3 资源监控
+
+```bash
+# 查看内存使用
+free -h
+
+# 查看磁盘使用
+df -h /opt/ai-vault
+
+# 查看进程状态
+ps aux | grep ai-vault
+```
+
+---
+
+## 10. 安全加固
+
+### 10.1 防火墙
+
+- 仅开放必要端口（22/80/443）
+- 使用 UFW 或 iptables 限制来源 IP
+
+### 10.2 SSH
+
+- 禁用密码登录，仅使用密钥
+- 修改默认端口（可选）
+- 使用 fail2ban 防止暴力破解
+
+### 10.3 应用
+
+- 定期更新 Token
+- 限制 API 访问频率
+- 启用 HTTPS（通过 Caddy 自动管理证书）
+
+---
+
+## 附录
+
+### A. 目录结构
+
+```
+/opt/ai-vault/
+├── app/              # 代码和 node_modules
+├── data/             # 数据库和配置
+│   ├── vault.db      # SQLite 数据库
+│   ├── vault.db-wal  # WAL 日志
+│   ├── vault.db-shm  # 共享内存
+│   ├── .vault-token  # Admin Token
+│   └── vault_secrets.json
+├── logs/             # 应用日志
+├── backups/          # 自动备份
+└── scripts/          # 运维脚本
+```
+
+### B. 端口说明
+
+| 端口 | 服务 | 说明 |
+|------|------|------|
+| 22 | SSH | 远程管理 |
+| 80 | Caddy | HTTP 反向代理 |
+| 443 | Caddy | HTTPS（可选） |
+| 3000 | AI Vault | 应用服务（仅本机访问） |
+
+### C. 用户说明
+
+| 用户 | 用途 |
+|------|------|
+| root | 系统管理 |
+| ubuntu | 登录用户（sudo 权限） |
+| avault | AI Vault 服务用户（低权限） |
+
+---
+
+**最后更新**：2026-08-15  
+**维护者**：AI Vault Team
