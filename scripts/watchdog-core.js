@@ -7,7 +7,8 @@
 //     cycle        一个完整巡检周期的判定（不含生命周期动作，由调用方执行）
 //     classify     仅端口归属判定（no_listener / foreign_listener / owned）
 //     contract     仅路由契约检查（与任务B Test-VaultRouteContract 逐条对齐）
-//     resolve-node node 可执行文件解析（显式参数 > AI_VAULT_NODE > 内置路径 > PATH > process.execPath）
+//     resolve-node node 可执行文件解析（显式参数 > AI_VAULT_NODE > 内置路径 > PATH > process.execPath；
+//              --probe-module <name> 时追加验证 <vault-root>/node_modules/<name> 可加载，防原生模块 ABI 错配）
 //     owner-check  复核 --pid 是否为受管 server（owner 记录 + 命令行双匹配；PS 重启防误杀用）
 //     prestart     systemd ExecStartPre：端口被占用即失败退出（不杀任何进程）
 //     verify       systemd ExecStartPost：就绪探测（指数退避，与 Wait-VaultReadiness 节奏一致）
@@ -233,11 +234,18 @@ async function cycle(opts) {
 
 // ── node 解析（任务B 候选顺序 + process.execPath 兜底） ──
 
-function probeNode(candidate) {
+// 探针：node 主版本 ≥18；指定 --probe-module 时还要求该模块实际可加载（捕获原生模块
+// ABI 不匹配等加载错误即判失败，换下一个候选——与任务B 候选降级同一模式，不做 ABI 对照表）。
+function probeNode(candidate, probeModuleDir) {
   try {
-    const out = execFileSync(candidate, ['-e', 'process.stdout.write(String(process.versions.node))'], { encoding: 'utf8', timeout: 5000, stdio: ['pipe', 'pipe', 'pipe'] });
-    const major = Number(String(out).trim().split('.')[0]);
-    return major >= 18;
+    // 注意：better-sqlite3 的原生绑定在 new Database() 时才加载（require 仅返回构造函数），
+    // 探针必须用 :memory: 实例化一次才能真正触发 ABI 加载错误。
+    const script = probeModuleDir
+      ? "const v=+process.versions.node.split('.')[0];if(v<18)process.exit(2);try{const M=require(process.argv[1]);new M(':memory:').close()}catch(e){process.exit(1)}process.exit(0)"
+      : "process.exit(+process.versions.node.split('.')[0]>=18?0:1)";
+    const args = probeModuleDir ? ['-e', script, probeModuleDir] : ['-e', script];
+    execFileSync(candidate, args, { encoding: 'utf8', timeout: 8000, stdio: ['pipe', 'pipe', 'pipe'] });
+    return true;
   } catch { return false; }
 }
 
@@ -255,10 +263,11 @@ function resolveNode(opts) {
   }
   candidates.push({ node: 'node', source: 'path' });
   candidates.push({ node: process.execPath, source: 'self' });
+  const probeModuleDir = opts.probeModule ? path.join(opts.vaultRoot, 'node_modules', opts.probeModule) : '';
   const strictOnly = candidates.some(c => c.strict);
   for (const c of candidates) {
     if (strictOnly && !c.strict) break;
-    const ok = probeNode(c.node);
+    const ok = probeNode(c.node, probeModuleDir);
     attempts.push({ node: c.node, source: c.source, ok });
     if (ok) return { ok: true, node: c.node, source: c.source, attempts };
   }
@@ -305,7 +314,8 @@ async function main() {
     graceSeconds: Number(args['grace-seconds']) || 300,
     skipRestart: Boolean(args['skip-restart']),
     attempts: Math.max(1, Number(args.attempts) || 8),
-    explicitNode: args['explicit-node'] || ''
+    explicitNode: args['explicit-node'] || '',
+    probeModule: args['probe-module'] || ''
   };
   // systemd 场景每次 verify 运行时解析版本钉（与 PS 启动时 git rev-parse 等价）
   if (opts.expectedVersion === 'git') {

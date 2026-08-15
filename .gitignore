@@ -61,3 +61,5 @@ artifacts/
 logs/
 reports/perf-*.json
 scripts/_*.js
+
+.mcp.json.backup.*

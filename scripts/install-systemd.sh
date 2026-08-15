@@ -44,7 +44,8 @@ for c in "${AI_VAULT_NODE:-}" node /usr/bin/node /usr/local/bin/node; do
 done
 [ -z "$BOOT_NODE" ] && { echo "ERROR: 未找到可用 node；请设置 AI_VAULT_NODE" >&2; exit 1; }
 
-NODE="$("$BOOT_NODE" "$VAULT_ROOT/scripts/watchdog-core.js" resolve-node | "$BOOT_NODE" -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const j=JSON.parse(s);if(!j.ok){console.error('resolve-node failed:',JSON.stringify(j.attempts));process.exit(1)}console.log(j.node)})")"
+# --probe-module better-sqlite3：server.js 依赖原生模块，钉入 unit 的解释器必须 ABI 匹配
+NODE="$("$BOOT_NODE" "$VAULT_ROOT/scripts/watchdog-core.js" resolve-node --probe-module better-sqlite3 | "$BOOT_NODE" -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const j=JSON.parse(s);if(!j.ok){console.error('resolve-node failed:',JSON.stringify(j.attempts));process.exit(1)}console.log(j.node)})")"
 
 mkdir -p "$DATA_DIR"
 
