@@ -2003,6 +2003,7 @@ const server = http.createServer(async (req, res) => {
     const id = decodeURIComponent(pathname.slice('/api/archive/proposals/'.length));
     const changes = deleteArchiveProposal(id);
     if (changes === 0) return sendJson(res, 404, { success: false, error: 'Proposal not found' });
+    store.writeAudit({ tokenId: authInfo.id, tokenName: authInfo.name, action: 'archive_proposal_delete', ip: req.socket.remoteAddress, detail: id });
     return sendJson(res, 200, { success: true, deleted: true });
   }
   // 批量接受：页面快照可能过期；已不再 pending 的项作为 skipped 返回，不能中断剩余入库。

@@ -1097,6 +1097,24 @@ function createOrReuseArchiveProposal(proposalData) {
     if (recentRejected) {
       return { created: false, reused: false, proposal: null, reason: 'recently-rejected-cooldown' };
     }
+    // [P0-followup] idle/no-save 提案防进水：LLM 生成的标题/摘要每次略异，fingerprint 精确匹配拦不住变体。
+    // 双重限流：同项目冷却窗内不新增 + 标题规范化幂等（去空格小写后与 pending 撞车则跳过）
+    if (proposalData.source === 'idle' || proposalData.source === 'no-save') {
+      const IDLE_COOLDOWN_MIN = Math.max(0, Number.parseInt(process.env.AI_VAULT_IDLE_PROPOSAL_COOLDOWN_MIN || '60', 10) || 0);
+      if (IDLE_COOLDOWN_MIN > 0) {
+        const lastIdle = conn.prepare("SELECT created_at FROM archive_queue WHERE project_id=? AND source IN ('idle','no-save') ORDER BY datetime(created_at) DESC LIMIT 1").get(pid);
+        if (lastIdle && (Date.now() - new Date(lastIdle.created_at).getTime()) < IDLE_COOLDOWN_MIN * 60 * 1000) {
+          return { created: false, reused: false, proposal: null, reason: 'idle-cooldown' };
+        }
+      }
+      const normTitle = String(proposalData.title || '').replace(/\s+/g, '').toLowerCase();
+      if (normTitle) {
+        const dupTitle = conn.prepare("SELECT id FROM archive_queue WHERE status='pending' AND project_id=? AND lower(replace(title,' ',''))=? LIMIT 1").get(pid, normTitle);
+        if (dupTitle) {
+          return { created: false, reused: true, changes: 0, reason: 'idle-duplicate-title', proposal: null };
+        }
+      }
+    }
   }
 
   const proposalStatus = ['pending', 'accepted', 'rejected', 'superseded'].includes(proposalData.status) ? proposalData.status : 'pending';
