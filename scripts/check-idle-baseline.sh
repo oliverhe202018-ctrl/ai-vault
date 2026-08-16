@@ -17,4 +17,14 @@ console.log("idle_24h_by_project:", JSON.stringify(all("SELECT project_id, COUNT
 console.log("recent_idle_5:", JSON.stringify(all("SELECT id, project_id, created_at, title FROM archive_queue WHERE source IN (?, ?) ORDER BY created_at DESC LIMIT 5", ["idle", "no-save"])));
 db.close();
 '
+# gap 容错：与上次实际执行间隔 >=4h 视为错过读数（派发层静默失败），等同一次不健康读数，streak 清零
+LASTF=/tmp/idle-watch-last-run.txt
+if [ -f "$LASTF" ]; then
+  LAST=$(cat "$LASTF")
+  AGE=$(( ( $(date -u +%s) - $(date -u -d "$LAST" +%s) ) / 3600 ))
+  if [ "$AGE" -ge 4 ]; then
+    echo "GAP_DETECTED: interval=${AGE}h since last run ($LAST) — treat as ONE unhealthy reading, health_streak=0, restart counting"
+  fi
+fi
+date -u +%Y-%m-%dT%H:%M:%SZ > "$LASTF"
 exit 0
