@@ -63,7 +63,7 @@ function scanFreshnessCandidates(options = {}) {
   };
 }
 
-function createFreshnessProposals(scan, now = new Date()) {
+function createFreshnessProposals(scan, now = new Date(), options = {}) {
   const grouped = new Map();
   scan.candidates.forEach(candidate => {
     if (!grouped.has(candidate.projectId)) grouped.set(candidate.projectId, []);
@@ -94,7 +94,7 @@ function createFreshnessProposals(scan, now = new Date()) {
       suggestedTags: ['新鲜度复核', '内容更新', `项目:${projectId}`],
       projectId,
       source: 'auto-freshness-scan',
-      triggerEvent: 'scheduled-freshness-scan',
+      triggerEvent: options.triggerEvent || 'scheduled-freshness-scan',
       queries: sorted.map(item => item.id),
       shouldArchive: false,
       fingerprint,
@@ -113,7 +113,7 @@ function createFreshnessProposals(scan, now = new Date()) {
 
 function runFreshnessScan(options = {}) {
   const scan = scanFreshnessCandidates(options);
-  const proposals = createFreshnessProposals(scan, options.now ? new Date(options.now) : new Date());
+  const proposals = createFreshnessProposals(scan, options.now ? new Date(options.now) : new Date(), options);
   return { ...scan, proposals };
 }
 

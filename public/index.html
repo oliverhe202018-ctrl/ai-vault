@@ -447,4 +447,50 @@ btn.onclick=async()=>{const title=titleInput.value.trim(),content=contentInput.v
 titleInput.addEventListener('input',refreshSuggestTags);contentInput.addEventListener('input',refreshSuggestTags);
 const origOpenEditor=window.openEditor;window.openEditor=function(note){origOpenEditor(note);checkEditorModelConnection()};
 })();
-</script><script>const renderBeforeLazyMap=window.render;window.render=function(){if(document.querySelector('[data-view="system"]')?.classList.contains('active'))return;if(document.querySelector('[data-view="brain"]')?.classList.contains('active'))return renderBeforeLazyMap();const deferredMap=window.renderMap;window.renderMap=()=>{};try{return renderBeforeLazyMap()}finally{window.renderMap=deferredMap}};document.querySelectorAll('.nav button:not([data-view="system"])').forEach(button=>button.addEventListener('click',()=>requestAnimationFrame(()=>window.render())));</script><script>const openEditorWithLazyContent=window.openEditor;window.openEditor=async function(note){if(note&&note.contentOmitted){try{const payload=await vaultJson('/api/notes/'+encodeURIComponent(note.id));const full=payload.note;if(!full)throw new Error('笔记详情响应无效');const index=state.notes.findIndex(item=>item.id===full.id);if(index>=0)state.notes[index]=full;if(state.data&&Array.isArray(state.data.notes)){const dataIndex=state.data.notes.findIndex(item=>item.id===full.id);if(dataIndex>=0)state.data.notes[dataIndex]=full}note=full}catch(error){toast('读取笔记详情失败：'+(error.message||'未知错误'));return}}return openEditorWithLazyContent(note)};</script><script>(function(){const expectedApiContractVersion=1,versionMismatchMessage='前端与后端版本不一致，请重启 AI Vault 服务';const originalLoadSystemOverview=window.loadSystemOverview;async function verifyApiContract(){const health=await apiJson('/api/health');if(!health||health.ok!==true||health.service!=='ai-vault'||health.apiContractVersion!==expectedApiContractVersion||!health.db||health.db.ok!==true)throw new Error(versionMismatchMessage);return health}function showVersionMismatch(message){['sysArchiveContent','sysModelContent','sysProjectsList','sysRecentList'].forEach(id=>{const element=$(id);if(element)element.innerHTML='<div class="empty">'+esc(message)+'</div>'});toast(message)}window.loadSystemOverview=async function(){try{await verifyApiContract();return await originalLoadSystemOverview()}catch(error){showVersionMismatch(error.message===versionMismatchMessage?versionMismatchMessage:(error.message||'系统总览加载失败'))}};window.loadSystemOverview()})();</script><script src="/usage-panel.js"></script></body></html>
+</script><script>const renderBeforeLazyMap=window.render;window.render=function(){if(document.querySelector('[data-view="system"]')?.classList.contains('active'))return;if(document.querySelector('[data-view="brain"]')?.classList.contains('active'))return renderBeforeLazyMap();const deferredMap=window.renderMap;window.renderMap=()=>{};try{return renderBeforeLazyMap()}finally{window.renderMap=deferredMap}};document.querySelectorAll('.nav button:not([data-view="system"])').forEach(button=>button.addEventListener('click',()=>requestAnimationFrame(()=>window.render())));</script><script>const openEditorWithLazyContent=window.openEditor;window.openEditor=async function(note){if(note&&note.contentOmitted){try{const payload=await vaultJson('/api/notes/'+encodeURIComponent(note.id));const full=payload.note;if(!full)throw new Error('笔记详情响应无效');const index=state.notes.findIndex(item=>item.id===full.id);if(index>=0)state.notes[index]=full;if(state.data&&Array.isArray(state.data.notes)){const dataIndex=state.data.notes.findIndex(item=>item.id===full.id);if(dataIndex>=0)state.data.notes[dataIndex]=full}note=full}catch(error){toast('读取笔记详情失败：'+(error.message||'未知错误'));return}}return openEditorWithLazyContent(note)};</script><script>(function(){const expectedApiContractVersion=1,versionMismatchMessage='前端与后端版本不一致，请重启 AI Vault 服务';const originalLoadSystemOverview=window.loadSystemOverview;async function verifyApiContract(){const health=await apiJson('/api/health');if(!health||health.ok!==true||health.service!=='ai-vault'||health.apiContractVersion!==expectedApiContractVersion||!health.db||health.db.ok!==true)throw new Error(versionMismatchMessage);return health}function showVersionMismatch(message){['sysArchiveContent','sysModelContent','sysProjectsList','sysRecentList'].forEach(id=>{const element=$(id);if(element)element.innerHTML='<div class="empty">'+esc(message)+'</div>'});toast(message)}window.loadSystemOverview=async function(){try{await verifyApiContract();return await originalLoadSystemOverview()}catch(error){showVersionMismatch(error.message===versionMismatchMessage?versionMismatchMessage:(error.message||'系统总览加载失败'))}};window.loadSystemOverview()})();</script><script>
+// [P0-5] 内容维护面板（标题簇折叠 dry-run/执行 + 自检）与笔记合并最小 UI（monkey-patch showInspector）
+(function(){
+  document.querySelector('#settings').insertAdjacentHTML('beforeend','<div class="card" style="margin-top:16px"><h3>内容维护（P0 治理）</h3><p class="muted">标题簇折叠默认 dry-run；执行仅对"会话 · "高置信快照簇做 supersedes_id 标记（原文不删、可回滚），其他同名簇只生成复核提案。</p><div class="foot" style="justify-content:flex-start"><button class="btn" id="p0ClusterDryRun">标题簇 dry-run</button><button class="btn" id="p0ClusterExec">执行折叠</button><button class="btn" id="p0SelfCheck">运行自检</button></div><div id="p0MaintOut" class="model-status" style="display:none"></div></div>');
+  const out=$('p0MaintOut');
+  const showOut=html=>{out.style.display='block';out.innerHTML=html};
+  async function collapse(dryRun){
+    const btn=$('p0ClusterDryRun'),exec=$('p0ClusterExec');
+    btn.disabled=exec.disabled=true;
+    try{
+      const r=await vaultJson('/api/maintenance/title-cluster-collapse',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({dryRun})});
+      const collapsed=dryRun?r.wouldCollapseCount:((r.executed&&r.executed.collapsedCount)||0);
+      showOut(`${dryRun?'<b>dry-run 计划</b>':'<b>已执行折叠</b>'}：簇 ${r.clusterCount}（高置信 ${r.confidentClusterCount} / 待复核 ${r.reviewOnlyClusterCount}），${dryRun?'将折叠':'已折叠'} ${collapsed} 条，新建提案 ${r.proposals.filter(p=>p.inserted).length} 条`+(r.plan||[]).slice(0,8).map(p=>`<br>· [${p.collapsedIds.length+1}条] ${esc(String(p.title).slice(0,64))} → 保留 ${esc(p.retainedId)}`).join(''));
+      if(!dryRun&&window.loadSelectedProject&&state.project)await loadSelectedProject(state.project.id);
+    }catch(e){showOut('失败：'+esc(e.message||String(e)))}
+    finally{btn.disabled=exec.disabled=false}
+  }
+  $('p0ClusterDryRun').onclick=()=>collapse(true);
+  $('p0ClusterExec').onclick=()=>{if(confirm('确认执行折叠？仅"会话 · "高置信簇会被标记，原文不删除，可回滚。'))collapse(false)};
+  $('p0SelfCheck').onclick=async()=>{
+    try{
+      const r=await vaultJson('/api/maintenance/self-check');
+      showOut(`<b>自检 ${new Date(r.ranAt).toLocaleString('zh-CN')}</b>：笔记 ${r.totalNotes} · 24h新增 ${r.notesLast24h} · 同名簇 ${r.duplicateTitleClusters} 组（占比 ${(r.duplicateTitleRatio*100).toFixed(1)}%）· pending 提案 ${r.pendingProposals}`+(r.alerts.length?'<br>'+r.alerts.map(a=>'⚠ '+esc(a.message)).join('<br>'):'<br>无告警'));
+    }catch(e){showOut('失败：'+esc(e.message||String(e)))}
+  };
+  const origInspector=window.showInspector;
+  if(origInspector){
+    window.showInspector=function(id){
+      origInspector(id);
+      const note=state.notes.find(item=>item.id===id);
+      if(!note||note.kindTier==='permanent')return;
+      const box=document.createElement('div');
+      box.style.marginTop='10px';
+      box.innerHTML=(note.warning?`<p class="muted">⚠ ${esc(note.warning)}</p>`:'')+'<label class="field">合并到 permanent 目标笔记ID<input id="p0MergeTarget" placeholder="目标笔记 id"></label><button class="btn" id="p0MergeBtn">合并此笔记到目标</button>';
+      $('mapInspector').appendChild(box);
+      $('p0MergeBtn').onclick=async()=>{
+        const target=$('p0MergeTarget').value.trim();
+        if(!target)return toast('请输入目标笔记ID');
+        try{
+          const r=await vaultJson('/api/notes/merge',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sourceId:id,targetId:target})});
+          toast(r.merged?'已合并到 '+target:'未合并：'+(r.reason||'目标必须是 permanent 笔记'));
+        }catch(e){toast(e.message||'合并失败')}
+      };
+    };
+  }
+})();
+</script><script src="/usage-panel.js"></script></body></html>

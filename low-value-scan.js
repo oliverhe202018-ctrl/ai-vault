@@ -36,7 +36,7 @@ function scanLowValueCandidates(options = {}) {
   return { cutoff, maxHitCount, retainedCount: retained.size, candidates };
 }
 
-function createLowValueProposals(scan, now = new Date()) {
+function createLowValueProposals(scan, now = new Date(), options = {}) {
   const grouped = new Map();
   scan.candidates.forEach(candidate => {
     if (!grouped.has(candidate.projectId)) grouped.set(candidate.projectId, []);
@@ -44,12 +44,15 @@ function createLowValueProposals(scan, now = new Date()) {
   });
   const proposals = [];
   for (const [projectId, candidates] of grouped) {
-    const fingerprint = `low-value-scan:${projectId}:${scan.cutoff}:${candidates.map(item => item.id).join(',')}`;
+    const fingerprint = `low-value-scan:${projectId}:${String(scan.cutoff).slice(0, 10)}:${candidates.map(item => item.id).join(',')}`; // [P0-1] 按日粒度：同日重跑（含重启补跑）幂等复用，不再每秒生成新指纹
+    const summaryCap = Number.isFinite(Number(options.summaryCap)) ? Number(options.summaryCap) : Infinity;
+    const listed = candidates.slice(0, summaryCap);
     const summary = [
       `低价值候选共 ${candidates.length} 条（创建时间早于 ${scan.cutoff}，hit_count ≤ ${scan.maxHitCount}）。`,
       '扫描不会自动删除或修改笔记；请逐条选择：archive 归档、保留、或合并到某条 pin 核心背景笔记。',
       '',
-      ...candidates.map(item => `- ${item.title} | ${item.projectId} | created_at=${item.createdAt} | hit_count=${item.hitCount}\n  摘要：${item.summary}`)
+      ...listed.map(item => `- ${item.title} | ${item.projectId} | created_at=${item.createdAt} | hit_count=${item.hitCount}\n  摘要：${item.summary}`),
+      ...(candidates.length > listed.length ? [`（仅列出前 ${listed.length} 条，共 ${candidates.length} 条候选）`] : [])
     ].join('\n');
     const result = store.createArchiveProposalIfAbsent({
       id: `low-value-${Date.now()}-${projectId}`,
@@ -60,7 +63,7 @@ function createLowValueProposals(scan, now = new Date()) {
       suggestedTags: ['低价值候选', '人工复核', '可归档'],
       projectId,
       source: 'auto-low-value-scan',
-      triggerEvent: 'scheduled-scan',
+      triggerEvent: options.triggerEvent || 'scheduled-scan',
       queries: candidates.map(item => item.id),
       shouldArchive: false,
       fingerprint,
@@ -73,7 +76,7 @@ function createLowValueProposals(scan, now = new Date()) {
 
 function runLowValueScan(options = {}) {
   const scan = scanLowValueCandidates(options);
-  const proposals = createLowValueProposals(scan, options.now ? new Date(options.now) : new Date());
+  const proposals = createLowValueProposals(scan, options.now ? new Date(options.now) : new Date(), options);
   return { ...scan, proposals };
 }
 

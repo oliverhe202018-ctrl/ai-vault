@@ -505,6 +505,27 @@ docker image prune -f
 
 ## 9. 监控与告警
 
+### 每日维护调度与自检（P0 治理）
+
+- 服务自带每日维护定时器（默认本地时间 04:00 起，当天只跑一次，重启补跑）：低价值扫描、新鲜度扫描、三项自检告警（笔记增速 / 同名簇占比 / pending 积压），结果写 `audit_log`（action=`daily_maintenance_scan`）。
+- 手动自检：`curl -H "x-vault-token: <admin-token>" http://127.0.0.1:3000/api/maintenance/self-check`
+- 标题簇折叠（先 dry-run 确认再执行；仅"会话 · "高置信簇自动折叠，可回滚）：
+
+  ```bash
+  curl -X POST -H "x-vault-token: <admin-token>" -H "Content-Type: application/json" \
+    -d '{"dryRun":true}' http://127.0.0.1:3000/api/maintenance/title-cluster-collapse
+  ```
+
+- 阈值环境变量：`AI_VAULT_DAILY_SCAN_HOUR`（默认 4）、`AI_VAULT_ALERT_MAX_DAILY_NOTES`（默认 300）、`AI_VAULT_ALERT_DUP_TITLE_RATIO`（默认 0.6）、`AI_VAULT_ALERT_PENDING_BACKLOG`（默认 150）。
+
+### 存量 hash 回填（升级到含 P0-2 的版本后执行一次）
+
+```bash
+# 必须先重启服务到新代码，再回填；否则旧进程回写会把 hash 冲回空
+node scripts/backfill-content-hash.js --dry-run
+node scripts/backfill-content-hash.js
+```
+
 ### 9.1 健康检查脚本
 
 参考 `scripts/health-check.sh`。

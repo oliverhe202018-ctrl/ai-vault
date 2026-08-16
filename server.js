@@ -15,6 +15,7 @@ const reranker = require('./reranker');
 const onboarding = require('./onboarding');
 const lowValueScan = require('./low-value-scan');
 const freshnessScan = require('./freshness-scan');
+const titleClusterCollapse = require('./title-cluster-collapse');
 const graphCache = require('./graph-cache');
 
 const PORT = process.env.PORT || 3000;
@@ -1683,7 +1684,7 @@ const server = http.createServer(async (req, res) => {
     rateLimitMap.set(rlKey, hits);
     // [P3-T2] scope 拦截：write/admin 才能写，admin 才能删/管理 token
     const isWrite = method === 'POST' || method === 'PUT' || method === 'DELETE';
-    const isAdminOnly = pathname.startsWith('/api/tokens') || pathname.startsWith('/api/audit') || pathname.startsWith('/api/health/vectors') || pathname === '/api/sync/git' || pathname === '/api/maintenance/low-value-scan' || pathname === '/api/maintenance/freshness-scan' || pathname === '/api/maintenance/archive-queue' || pathname.startsWith('/api/archive/proposals') && method === 'DELETE';
+    const isAdminOnly = pathname.startsWith('/api/tokens') || pathname.startsWith('/api/audit') || pathname.startsWith('/api/health/vectors') || pathname === '/api/sync/git' || pathname === '/api/maintenance/low-value-scan' || pathname === '/api/maintenance/freshness-scan' || pathname === '/api/maintenance/archive-queue' || pathname === '/api/maintenance/title-cluster-collapse' || pathname === '/api/maintenance/self-check' || pathname.startsWith('/api/archive/proposals') && method === 'DELETE';
     if (isWrite && !['write', 'admin'].includes(authInfo.scope)) {
       store.writeAudit({ tokenId: authInfo.id, tokenName: authInfo.name, action: 'forbidden_write', ip: req.socket.remoteAddress, detail: pathname });
       return sendJson(res, 403, { error: 'Forbidden: write scope required' });
@@ -1787,6 +1788,8 @@ const server = http.createServer(async (req, res) => {
     const search = String(query.search || '').toLowerCase();
     const category = String(query.category || '');
     let notes = data.notes.filter(note => note.projectId === projectId)
+      // [P0-3] 默认隐藏已折叠笔记（supersedes_id 非空）；includeCollapsed=1 可查看
+      .filter(note => query.includeCollapsed === '1' || !note.supersedesId)
       .filter(note => !category || note.category === category)
       .filter(note => !search || [note.title, note.content, note.category, ...normalizeTags(note.tags)].join(' ').toLowerCase().includes(search));
     if (search && notes.length) store.recordRetrievalHits({ noteIds: notes.slice(0, 12).map(note => note.id) });
@@ -2366,6 +2369,27 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, result);
     } catch (error) { return sendJson(res, 400, { error: error.message || 'Freshness scan failed' }); }
   }
+  // [P0-4] 自检：体量增速 / 同名簇重复率 / pending 积压（admin，可手动触发，与每日调度共用实现）
+  if (pathname === '/api/maintenance/self-check' && method === 'GET') {
+    const result = runDailySelfCheck();
+    lastSelfCheckResult = result;
+    return sendJson(res, 200, result);
+  }
+  // [P0-3] 标题簇分级折叠：默认 dry-run；仅高置信"会话 · "快照簇自动 supersedes_id 标记（原文不删、可回滚），其他同名簇仅生成复核提案
+  if (pathname === '/api/maintenance/title-cluster-collapse' && method === 'POST') {
+    try {
+      const body = await parseJsonBody(req);
+      const dryRun = body.dryRun !== false;
+      const result = titleClusterCollapse.runTitleClusterCollapse({ dryRun, autoConfident: body.autoConfident !== false, minClusterSize: body.minClusterSize, proposalCap: body.proposalCap });
+      if (!dryRun && result.executed) {
+        const collapsed = new Map((result.executed.collapsedNotes || []).map(item => [item.noteId, item.retainedId]));
+        // 直写 DB 后同步内存快照，防止后续 saveData 全量回写把 supersedes_id 冲回 NULL
+        data.notes.forEach(note => { if (collapsed.has(note.id)) note.supersedesId = collapsed.get(note.id); });
+        store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'title_cluster_collapse', ip: req.socket.remoteAddress, detail: JSON.stringify({ clusters: result.executed.clusters, collapsed: result.executed.collapsedCount }) });
+      }
+      return sendJson(res, 200, result);
+    } catch (error) { return sendJson(res, 400, { error: error.message || 'Title cluster collapse failed' }); }
+  }
   if (pathname === '/api/maintenance/archive-queue' && method === 'POST') {
     try {
       const result = store.runArchiveQueueMaintenance({ executeExactDedupe: true });
@@ -2498,6 +2522,15 @@ const server = http.createServer(async (req, res) => {
       if (!content.trim()) return sendJson(res, 400, { error: 'content is required' });
       const now = new Date().toISOString();
       const note = sanitizeNoteInput({ title: input.title, kind: input.kind, category: input.category || '导入内容', projectId, tags: input.tags, content }, 0, data, projectId, now);
+      // [P0-2] 单条导入幂等：同 project+contentHash 已存在则复用现有笔记，不再新增精确重复
+      const existingByHash = store.findNoteIdByHash(projectId, store.computeContentHash(note.content));
+      if (existingByHash) {
+        const existing = store.getNote(existingByHash);
+        if (existing) {
+          store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'note_import_dedup', resource_id: existingByHash, ip: req.socket.remoteAddress, detail: `project=${projectId} reused=true` });
+          return sendJson(res, 200, { success: true, note: existing, reused: true });
+        }
+      }
       data.notes.unshift(note);
       if (!data.categories.includes(note.category)) data.categories.push(note.category);
       saveData(data);
@@ -2515,11 +2548,25 @@ const server = http.createServer(async (req, res) => {
       if (body.notes.length > 150) return sendJson(res, 400, { error: '单次最多导入 150 条笔记' });
       const projectId = resolveCompatProjectId(data, body.projectId, '/api/notes/batch', req);
       const now = new Date().toISOString();
-      const imported = body.notes.map((item, index) => sanitizeNoteInput(item, index, data, projectId, now)); // [P1-T1] 复用字段白名单
-      data.notes.unshift(...imported);
-      imported.forEach(note => { if (!data.categories.includes(note.category)) data.categories.push(note.category); });
-      saveData(data);
-      return sendJson(res, 201, { success: true, imported: imported.length, notes: imported });
+      const sanitized = body.notes.map((item, index) => sanitizeNoteInput(item, index, data, projectId, now)); // [P1-T1] 复用字段白名单
+      // [P0-2] batch 幂等：按 project_id+contentHash 精确查重（库内已有与本批内重复均跳过），阻断精确重复噪音增量
+      const imported = []; const skipped = []; const seenHashes = new Set();
+      sanitized.forEach((note, index) => {
+        const hash = store.computeContentHash(note.content);
+        if (seenHashes.has(hash)) { skipped.push({ index, title: note.title, reason: 'duplicate-in-payload' }); return; }
+        const existingId = store.findNoteIdByHash(projectId, hash);
+        if (existingId) { skipped.push({ index, title: note.title, reason: 'duplicate-hash', existingId }); return; }
+        seenHashes.add(hash);
+        imported.push(note);
+      });
+      if (imported.length) {
+        data.notes.unshift(...imported);
+        imported.forEach(note => { if (!data.categories.includes(note.category)) data.categories.push(note.category); });
+        saveData(data);
+      }
+      store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'note_batch', ip: req.socket.remoteAddress, detail: `imported=${imported.length} skipped=${skipped.length}` });
+      if (!imported.length && skipped.length) return sendJson(res, 200, { success: true, imported: 0, skipped, notes: [] });
+      return sendJson(res, 201, { success: true, imported: imported.length, skipped, notes: imported });
     } catch { return sendJson(res, 400, { error: 'Invalid JSON' }); }
   }
   // [P3-T4] 跨项目实体共现分析
@@ -2542,6 +2589,11 @@ const server = http.createServer(async (req, res) => {
       if (!sourceId || !targetId) return sendJson(res, 400, { error: 'sourceId and targetId are required' });
       if (sourceId === targetId) return sendJson(res, 400, { error: 'Cannot merge a note into itself' });
       const result = store.mergeNote(sourceId, targetId);
+      if (result.merged) {
+        // 直写 DB 后同步内存快照，防止后续 saveData 全量回写把 merged_to/source 冲回旧值（既有隐患，随 P0 一并修复）
+        const memSource = data.notes.find(item => item.id === sourceId);
+        if (memSource) { memSource.mergedTo = targetId; memSource.source = `merged:${new Date().toISOString().slice(0, 10)}`; }
+      }
       store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'note_merge', resource_id: sourceId, details: JSON.stringify({ targetId, merged: result.merged }), ip: req.socket.remoteAddress });
       return sendJson(res, 200, { success: true, ...result });
     } catch (error) { return sendJson(res, 400, { error: error.message || 'Merge failed' }); }
@@ -2954,6 +3006,54 @@ if (ARCHIVE_TRIGGER_ENABLED) {
 // [P2-T5-fix] jobs worker 启动：先回收一次超时 running job，再 5s 轮询（unref，不阻碍进程退出）
 store.recoverStaleJobs();
 setInterval(() => { jobWorkerTick().catch(e => console.warn('[AI Vault] job worker failed:', e.message)); }, 5000).unref();
+
+// ── [P0-4] 每日自检：体量增速 / 同名簇重复率 / pending 积压三项告警（只读查询，结果写审计）──
+const ALERT_MAX_DAILY_NOTES = Number(process.env.AI_VAULT_ALERT_MAX_DAILY_NOTES) || 300;
+const ALERT_DUP_TITLE_RATIO = Number(process.env.AI_VAULT_ALERT_DUP_TITLE_RATIO) || 0.6;
+const ALERT_PENDING_BACKLOG = Number(process.env.AI_VAULT_ALERT_PENDING_BACKLOG) || 150;
+let lastSelfCheckResult = null;
+function runDailySelfCheck() {
+  const db = store.getDb();
+  const total = db.prepare('SELECT COUNT(*) c FROM notes').get().c;
+  const last24h = db.prepare("SELECT COUNT(*) c FROM notes WHERE datetime(created_at) >= datetime('now','-1 day')").get().c;
+  const clusterAgg = db.prepare(`
+    SELECT COUNT(*) AS clusters, COALESCE(SUM(size),0) AS clustered
+    FROM (SELECT COUNT(*) AS size FROM notes
+          WHERE COALESCE(merged_to,'')='' AND COALESCE(supersedes_id,'')=''
+          GROUP BY project_id, title HAVING COUNT(*)>=2)`).get();
+  const pending = db.prepare("SELECT COUNT(*) c FROM archive_queue WHERE status='pending'").get().c;
+  const dupRatio = total ? Number(clusterAgg.clustered) / total : 0;
+  const alerts = [];
+  if (last24h > ALERT_MAX_DAILY_NOTES) alerts.push({ type: 'note-influx', message: `近24h新增笔记 ${last24h} 条，超过阈值 ${ALERT_MAX_DAILY_NOTES}，疑似批量噪音写入`, value: last24h, threshold: ALERT_MAX_DAILY_NOTES });
+  if (dupRatio > ALERT_DUP_TITLE_RATIO) alerts.push({ type: 'duplicate-title-ratio', message: `同名标题簇笔记占比 ${(dupRatio * 100).toFixed(1)}%（${clusterAgg.clusters} 组 / ${clusterAgg.clustered} 条），超过阈值 ${(ALERT_DUP_TITLE_RATIO * 100).toFixed(0)}%`, value: Number(dupRatio.toFixed(3)), threshold: ALERT_DUP_TITLE_RATIO });
+  if (pending > ALERT_PENDING_BACKLOG) alerts.push({ type: 'pending-backlog', message: `pending 归档提案积压 ${pending} 条，超过阈值 ${ALERT_PENDING_BACKLOG}`, value: pending, threshold: ALERT_PENDING_BACKLOG });
+  alerts.forEach(alert => console.warn(`[AI Vault][self-check][${alert.type}] ${alert.message}`));
+  return { ranAt: new Date().toISOString(), totalNotes: total, notesLast24h: last24h, duplicateTitleClusters: clusterAgg.clusters, duplicateTitleRatio: Number(dupRatio.toFixed(3)), pendingProposals: pending, alerts };
+}
+
+// ── [P0-1] 每日维护扫描调度：低价值 + 新鲜度扫描首次接入真实定时器（此前从未被任何调度器执行）──
+const DAILY_SCAN_HOUR = Math.min(Math.max(Number(process.env.AI_VAULT_DAILY_SCAN_HOUR) || 4, 0), 23);
+let dailyScanDoneDate = '';
+function maybeRunDailyMaintenanceScans() {
+  const now = new Date();
+  const today = now.toISOString().slice(0, 10);
+  if (dailyScanDoneDate === today || now.getHours() < DAILY_SCAN_HOUR) return;
+  dailyScanDoneDate = today; // 当天只执行一次（含失败）；提案侧另有按日指纹幂等兜底
+  try {
+    const triggerEvent = 'daily-timer';
+    const low = lowValueScan.runLowValueScan({ triggerEvent, summaryCap: 80 });
+    const fresh = freshnessScan.runFreshnessScan({ triggerEvent });
+    lastSelfCheckResult = runDailySelfCheck();
+    const detail = { lowValueCandidates: low.candidates.length, lowValueProposals: low.proposals.filter(p => p.inserted).length, freshnessCandidates: fresh.candidateCount, freshnessProposals: fresh.proposals.filter(p => p.inserted).length, alerts: lastSelfCheckResult.alerts.map(a => a.type) };
+    store.writeAudit({ tokenId: null, tokenName: 'system', action: 'daily_maintenance_scan', ip: '127.0.0.1', detail: JSON.stringify(detail) });
+    console.log(`[AI Vault] daily maintenance scan done: ${JSON.stringify(detail)}`);
+  } catch (error) {
+    console.warn('[AI Vault] daily maintenance scan failed:', error.message);
+    store.writeAudit({ tokenId: null, tokenName: 'system', action: 'daily_maintenance_scan', ip: '127.0.0.1', detail: JSON.stringify({ error: error.message }) });
+  }
+}
+setInterval(maybeRunDailyMaintenanceScans, 10 * 60 * 1000).unref();
+maybeRunDailyMaintenanceScans(); // 启动补跑：当天已过调度窗口且尚未执行时立即跑一次
 
 module.exports = {
   server,

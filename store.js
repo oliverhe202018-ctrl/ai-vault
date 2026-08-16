@@ -162,6 +162,7 @@ function migrateSchema(conn = getDb()) {
     execWithRetry("CREATE INDEX IF NOT EXISTS idx_notes_kind_tier ON notes(kind_tier)", 'idx_notes_kind_tier');
     conn.exec(`
     CREATE INDEX IF NOT EXISTS idx_notes_project ON notes(project_id);
+    CREATE INDEX IF NOT EXISTS idx_notes_project_hash ON notes(project_id, hash);
     CREATE INDEX IF NOT EXISTS idx_notes_updated ON notes(updated_at DESC);
     CREATE TABLE IF NOT EXISTS chunks (
       id TEXT PRIMARY KEY,
@@ -549,7 +550,7 @@ function getNotesSummary(requestedProjectId) {
            pin, hit_count, last_hit_at, created_at, updated_at, valid_from, valid_until,
            supersedes_id, kind_tier, merged_to
     FROM notes
-    WHERE project_id=? AND merged_to IS NULL
+    WHERE project_id=? AND merged_to IS NULL AND COALESCE(supersedes_id,'')=''
     ORDER BY datetime(updated_at) DESC
   `).all(projectId).map(row => ({
     id: row.id,
@@ -703,7 +704,7 @@ function saveData(data) {
           id: n.id, project_id: n.projectId || 'personal-vault', title: n.title || '无标题', kind: n.kind || '知识',
           category: n.category || '未分类', content: n.content || '', tags_json: stringifyJson(n.tags || []),
           source: n.source || '', bytes: n.bytes || Buffer.byteLength(String(n.content || ''), 'utf8'),
-          hash: n.hash || '', pin: n.pin === true ? 1 : 0, hit_count: Number(n.hitCount || 0), last_hit_at: n.lastHitAt || null, created_at: n.createdAt || new Date().toISOString(), updated_at: n.updatedAt || new Date().toISOString(),
+          hash: n.hash || computeContentHash(n.content), pin: n.pin === true ? 1 : 0, hit_count: Number(n.hitCount || 0), last_hit_at: n.lastHitAt || null, created_at: n.createdAt || new Date().toISOString(), updated_at: n.updatedAt || new Date().toISOString(),
           valid_from: n.validFrom || null, valid_until: n.validUntil || null, supersedes_id: n.supersedesId || null,
           kind_tier: n.kindTier || 'literature', merged_to: n.mergedTo || null
         });
@@ -747,7 +748,7 @@ function saveNote(note) {
       id: note.id, project_id: note.projectId || 'personal-vault', title: note.title || '无标题', kind: note.kind || '知识',
       category: note.category || '未分类', content: note.content || '', tags_json: stringifyJson(note.tags || []),
       source: note.source || '', bytes: note.bytes || Buffer.byteLength(String(note.content || ''), 'utf8'),
-      hash: note.hash || '', pin: note.pin === true ? 1 : 0, hit_count: Number(note.hitCount || 0), last_hit_at: note.lastHitAt || null, created_at: note.createdAt || new Date().toISOString(), updated_at: note.updatedAt || new Date().toISOString(),
+      hash: note.hash || computeContentHash(note.content), pin: note.pin === true ? 1 : 0, hit_count: Number(note.hitCount || 0), last_hit_at: note.lastHitAt || null, created_at: note.createdAt || new Date().toISOString(), updated_at: note.updatedAt || new Date().toISOString(),
       valid_from: note.validFrom || null, valid_until: note.validUntil || null, supersedes_id: note.supersedesId || null,
       kind_tier: note.kindTier || 'literature', merged_to: note.mergedTo || null
     });
@@ -1918,6 +1919,17 @@ function listHandoffs(projectId, limit = 10) {
     .map(r => ({ id: r.id, projectId: r.project_id, content: r.content, supersedesId: r.supersedes_id, createdAt: r.created_at }));
 }
 
+// ── [P0-2] 内容 hash：所有写入路径统一兜底计算（saveData/saveNote），batch/import 幂等查重依据 ──
+function computeContentHash(content) {
+  return crypto.createHash('sha256').update(String(content == null ? '' : content), 'utf8').digest('hex');
+}
+
+function findNoteIdByHash(projectId, hash) {
+  if (!hash) return null;
+  const row = getDb().prepare('SELECT id FROM notes WHERE project_id=? AND hash=? LIMIT 1').get(projectId || 'personal-vault', hash);
+  return row ? row.id : null;
+}
+
 // ── [P2-T1] 时间感知辅助 ──
 function markNoteSuperseded(noteId, supersededBy) {
   getDb().prepare('UPDATE notes SET valid_until=?, supersedes_id=? WHERE id=?')
@@ -2319,6 +2331,6 @@ module.exports = {
   writeAudit, listAudit, countAudit,
   saveEntity, listEntities, saveEntityLink, getEntityLinks, getNoteEntities, getCrossProjectEntities,
   saveHandoff, getLatestHandoff, listHandoffs,
-  markNoteSuperseded, getCurrentNotes,
+  markNoteSuperseded, getCurrentNotes, computeContentHash, findNoteIdByHash,
   recordUsageEvent, getUsageSummary, getUsageTimeseries, getUsageBreakdown, getRecentUsageEvents
 };

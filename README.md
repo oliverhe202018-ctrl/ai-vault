@@ -172,6 +172,24 @@ npm run sync            # CLI 入口
 - **部署检查清单**：[DEPLOY-CHECKLIST.md](DEPLOY-CHECKLIST.md) — 部署前后逐项检查，确保不遗漏关键步骤
 - **部署经验记录**：[docs/deployment-notes.md](docs/deployment-notes.md) — 部署过程中的坑点、解决方案和经验教训
 
+## 每日维护与自检（P0 治理）
+
+服务内置每日维护调度（默认本地时间 04:00 起，每 10 分钟检查，当天只执行一次，重启后自动补跑）：
+
+- **低价值扫描 + 新鲜度扫描**：自动执行并生成按日指纹幂等的复核提案（此前两个扫描脚本从未被任何调度器执行）。
+- **每日自检告警**：近 24h 新增笔记数、同名标题簇占比、pending 提案积压三项阈值告警，写入 `audit_log`（action=`daily_maintenance_scan`），也可通过 `GET /api/maintenance/self-check`（admin）手动触发。
+- **写入幂等**：`POST /api/notes/batch` 与 `POST /api/notes/import` 按 `project_id + contentHash` 精确去重，重复内容跳过或复用；所有写入路径强制计算 `notes.hash`。
+- **标题簇折叠**：`POST /api/maintenance/title-cluster-collapse`（admin，默认 dry-run）对"会话 · "高置信快照簇自动标记 `supersedes_id`（原文不删、可回滚），其他同名簇仅生成复核提案；`GET /api/notes` 默认隐藏已折叠笔记（`includeCollapsed=1` 查看）。
+
+相关环境变量（见 `.env.example`）：`AI_VAULT_DAILY_SCAN_HOUR`、`AI_VAULT_ALERT_MAX_DAILY_NOTES`、`AI_VAULT_ALERT_DUP_TITLE_RATIO`、`AI_VAULT_ALERT_PENDING_BACKLOG`。
+
+存量库升级到本版本后执行一次 hash 回填（**必须先重启服务到新代码**，否则旧进程的内存快照回写会把 hash 冲回空）：
+
+```bash
+node scripts/backfill-content-hash.js --dry-run  # 预览待回填数量
+node scripts/backfill-content-hash.js            # 执行回填
+```
+
 ## 未来工作
 
 更多平台连接器（Codex/Cursor/Windsurf 原生集成）、移动端友好界面、加密备份，详见 [ROADMAP.md](ROADMAP.md)。
