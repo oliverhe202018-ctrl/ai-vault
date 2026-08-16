@@ -1019,7 +1019,11 @@ async function runSessionSync(data, options = {}) {
   }
   state.lastRunAt = new Date().toISOString();
   state.lastResult = { created: created.length, skipped: skipped.length, files: files.length };
-  if (created.length) saveData(data);
+  if (created.length) {
+    saveData(data);
+    // [规则6] 旁路批量写入必须留审计：daily maintenance 每日触发，此前 189 条/次无声写入
+    store.writeAudit({ tokenId: null, tokenName: 'system', action: 'session_sync_notes', ip: '127.0.0.1', detail: JSON.stringify({ created: created.length, skipped: skipped.length, bySource: created.reduce((m, c) => (m[c.source] = (m[c.source] || 0) + 1, m), {}), projects: [...new Set(created.map(c => c.projectId))] }) });
+  }
   saveSyncState(state);
   return { inbox: SESSION_INBOX_DIR, created, skipped: skipped.length, scanned: files.length, lastRunAt: state.lastRunAt };
 }
