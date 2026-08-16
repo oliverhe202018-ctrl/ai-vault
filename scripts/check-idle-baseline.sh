@@ -1,0 +1,20 @@
+#!/bin/bash
+# AI Vault idle 提案增长巡检（在 VPS 上执行，输出供基线对比，只读不写）
+# 本地调用（PowerShell；ubuntu 免密 sudo，app 目录 ubuntu 无直接读权限）：
+#   (Get-Content scripts\check-idle-baseline.sh -Raw) -replace "`r","" | ssh ubuntu@175.178.172.254 'sudo bash -s'
+set -e
+cd /opt/ai-vault/app
+node -e '
+const db = require("better-sqlite3")("/opt/ai-vault/data/vault.db", { readonly: true });
+const all = (sql, p) => db.prepare(sql).all(p || []);
+const get = (sql, p) => db.prepare(sql).get(p || []);
+const cutoff = (h) => new Date(Date.now() - h * 3600 * 1000).toISOString();
+console.log("now_utc:", new Date().toISOString());
+console.log("pending_total:", get("SELECT COUNT(*) c FROM archive_queue WHERE status = ?", ["pending"]).c);
+console.log("pending_idle_nosave:", get("SELECT COUNT(*) c FROM archive_queue WHERE status = ? AND source IN (?, ?)", ["pending", "idle", "no-save"]).c);
+console.log("idle_6h_by_project:", JSON.stringify(all("SELECT project_id, COUNT(*) c FROM archive_queue WHERE source IN (?, ?) AND created_at > ? GROUP BY project_id ORDER BY c DESC", ["idle", "no-save", cutoff(6)])));
+console.log("idle_24h_by_project:", JSON.stringify(all("SELECT project_id, COUNT(*) c FROM archive_queue WHERE source IN (?, ?) AND created_at > ? GROUP BY project_id ORDER BY c DESC", ["idle", "no-save", cutoff(24)])));
+console.log("recent_idle_5:", JSON.stringify(all("SELECT id, project_id, created_at, title FROM archive_queue WHERE source IN (?, ?) ORDER BY created_at DESC LIMIT 5", ["idle", "no-save"])));
+db.close();
+'
+exit 0
