@@ -97,7 +97,7 @@ do_backup() {
   if [ -d "$VAULT_ROOT/.git" ]; then
     cd "$VAULT_ROOT"
     local current_version
-    current_version=$(git rev-parse HEAD)
+    current_version=$(sudo -u "$SERVICE_USER" git rev-parse HEAD)
     echo "$current_version" > "$BACKUP_DIR/version_pre_update_$ts.txt"
     log "当前版本: $current_version"
   fi
@@ -142,7 +142,7 @@ do_deps() {
   # 检查 package.json 是否变化
   if [ -d ".git" ]; then
     local pkg_changed
-    pkg_changed=$(git diff HEAD~1 --name-only | grep -c "package.json" || true)
+    pkg_changed=$(sudo -u "$SERVICE_USER" git diff HEAD~1 --name-only | grep -c "package.json" || true)
     if [ "$pkg_changed" -eq 0 ]; then
       log "package.json 未变化，跳过依赖更新"
       return
