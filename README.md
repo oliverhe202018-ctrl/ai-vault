@@ -188,6 +188,8 @@ npm run sync            # CLI 入口
 ```bash
 node scripts/backfill-content-hash.js --dry-run  # 预览待回填数量
 node scripts/backfill-content-hash.js            # 执行回填
+# 数据目录分离的部署（如 VPS 的 /opt/ai-vault/data）需带前缀，否则误写代码目录默认库：
+# AI_VAULT_DATA_DIR=/opt/ai-vault/data node scripts/backfill-content-hash.js
 ```
 
 ## 未来工作

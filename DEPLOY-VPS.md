@@ -522,8 +522,10 @@ docker image prune -f
 
 ```bash
 # 必须先重启服务到新代码，再回填；否则旧进程回写会把 hash 冲回空
-node scripts/backfill-content-hash.js --dry-run
-node scripts/backfill-content-hash.js
+# 数据目录与代码目录分离的部署（本文档默认 /opt/ai-vault/data）必须带 AI_VAULT_DATA_DIR 前缀，
+# 否则脚本会误写代码目录下的默认库（--dry-run 显示 0 条是典型误判信号）
+AI_VAULT_DATA_DIR=/opt/ai-vault/data node scripts/backfill-content-hash.js --dry-run
+AI_VAULT_DATA_DIR=/opt/ai-vault/data node scripts/backfill-content-hash.js
 ```
 
 ### 9.1 健康检查脚本
