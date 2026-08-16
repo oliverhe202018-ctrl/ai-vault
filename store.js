@@ -985,6 +985,14 @@ function calculateArchiveProposalFingerprint(proposal) {
   if (!proposal) return null;
   const norm = str => String(str || '').trim().replace(/\r\n|\r/g, '\n').replace(/[ \t]+/g, ' ');
   const pid = norm(proposal.projectId || proposal.project_id || 'personal-vault');
+  // [P0-followup-2] idle/no-save 指纹与 LLM 措辞解耦：标题/摘要每次重述导致跨小时慢速重复（同 queries 不同指纹），
+  // 改为仅基于稳定输入（trim+小写+排序后的 queries）；queries 为空时退回全量指纹防误拦
+  if (proposal.source === 'idle' || proposal.source === 'no-save') {
+    const parsedQueries = Array.isArray(proposal.queries) ? proposal.queries : parseJson(proposal.queries_json, []);
+    const rawQueries = Array.isArray(parsedQueries) && parsedQueries.length ? parsedQueries : [String(proposal.query || '')];
+    const qn = rawQueries.map(q => norm(q).toLocaleLowerCase('zh-CN')).filter(Boolean).sort();
+    if (qn.length) return crypto.createHash('sha256').update(`${pid}\nQ:${qn.join('|')}`).digest('hex');
+  }
   const t = norm(proposal.title);
   const s = norm(proposal.summary || proposal.content);
   let q = '';
