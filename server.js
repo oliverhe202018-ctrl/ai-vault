@@ -999,18 +999,32 @@ async function runSessionSync(data, options = {}) {
   const state = loadSyncState();
   const files = listSessionFiles();
   const created = [];
+  const updated = [];
   const skipped = [];
   for (const filePath of files) {
     const relativePath = path.relative(SESSION_INBOX_DIR, filePath).replace(/\\/g, '/');
     let content = '';
     try { content = fs.readFileSync(filePath, 'utf8').replace(/\0/g, '').slice(0, 120000); } catch { continue; }
     const hash = contentHash(content);
-    if (!options.force && state.files[relativePath]?.hash === hash) { skipped.push(relativePath); continue; }
+    const prior = state.files[relativePath];
+    if (!options.force && prior?.hash === hash) { skipped.push(relativePath); continue; }
     const { source, projectHint } = sessionSourceAndProject(relativePath);
     const projectId = matchingProjectId(data, projectHint);
     const title = sessionTitle(relativePath, content);
     const summary = await refineSessionSummary(data, source, title, content);
     const now = new Date().toISOString();
+    // [P0-fix] 去重键从内容 hash 改为相对路径（稳定会话标识）：活跃会话文件持续追加 → hash 必然漂移，
+    // 旧逻辑每次漂移都新建笔记（"会话·"标题簇 189 条/次重复导入的根因）。同文件变化时按 state 记录的
+    // noteId 原地更新；已被归并的旧笔记不复用，视同新建，避免复活已折叠条目。
+    let priorNote = prior?.noteId ? data.notes.find(n => n.id === prior.noteId && !n.mergedTo && !n.merged_to) : null;
+    if (priorNote) {
+      priorNote.title = `会话 · ${source} · ${title}`;
+      priorNote.content = `# 会话：${title}\n\n> 来源：session-inbox/${relativePath}\n\n> 最近同步：${now}\n\n${summary ? `## AI 提炼\n${summary}\n\n` : ''}## 原始会话\n${content}`;
+      priorNote.updatedAt = now;
+      updated.push({ id: priorNote.id, title: priorNote.title, source, projectId });
+      state.files[relativePath] = { hash, importedAt: now, noteId: priorNote.id };
+      continue;
+    }
     const note = { id: `session-${Date.now()}-${created.length}`, title: `会话 · ${source} · ${title}`, kind: '研究', category: '会话归档', projectId, tags: ['会话同步', '自动归档', `来源:${source}`], content: `# 会话：${title}\n\n> 来源：session-inbox/${relativePath}\n\n> 同步时间：${now}\n\n${summary ? `## AI 提炼\n${summary}\n\n` : ''}## 原始会话\n${content}`, source: `session-sync:${source}`, kindTier: 'literature', createdAt: now, updatedAt: now };
     data.notes.unshift(note);
     if (!data.categories.includes(note.category)) data.categories.push(note.category);
@@ -1018,14 +1032,14 @@ async function runSessionSync(data, options = {}) {
     state.files[relativePath] = { hash, importedAt: now, noteId: note.id };
   }
   state.lastRunAt = new Date().toISOString();
-  state.lastResult = { created: created.length, skipped: skipped.length, files: files.length };
-  if (created.length) {
+  state.lastResult = { created: created.length, updated: updated.length, skipped: skipped.length, files: files.length };
+  if (created.length || updated.length) {
     saveData(data);
-    // [规则6] 旁路批量写入必须留审计：daily maintenance 每日触发，此前 189 条/次无声写入
-    store.writeAudit({ tokenId: null, tokenName: 'system', action: 'session_sync_notes', ip: '127.0.0.1', detail: JSON.stringify({ created: created.length, skipped: skipped.length, bySource: created.reduce((m, c) => (m[c.source] = (m[c.source] || 0) + 1, m), {}), projects: [...new Set(created.map(c => c.projectId))] }) });
+    // [规则6] 旁路批量写入必须留审计：daily maintenance 每日触发；updated=原地更新的既有会话笔记数
+    store.writeAudit({ tokenId: null, tokenName: 'system', action: 'session_sync_notes', ip: '127.0.0.1', detail: JSON.stringify({ created: created.length, updated: updated.length, skipped: skipped.length, bySource: created.concat(updated).reduce((m, c) => (m[c.source] = (m[c.source] || 0) + 1, m), {}), projects: [...new Set(created.concat(updated).map(c => c.projectId))] }) });
   }
   saveSyncState(state);
-  return { inbox: SESSION_INBOX_DIR, created, skipped: skipped.length, scanned: files.length, lastRunAt: state.lastRunAt };
+  return { inbox: SESSION_INBOX_DIR, created, updated, skipped: skipped.length, scanned: files.length, lastRunAt: state.lastRunAt };
 }
 
 function walkWorkspaceProject(rootPath) {
