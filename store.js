@@ -686,8 +686,7 @@ function saveData(data) {
       const upsertProject = conn.prepare(`INSERT INTO projects (id,name,description,color,brain_enabled,continuous_archive,model_preference,settings_json,created_at)
         VALUES (@id,@name,@description,@color,@brain_enabled,@continuous_archive,@model_preference,@settings_json,@created_at)
         ON CONFLICT(id) DO UPDATE SET name=@name,description=@description,color=@color,brain_enabled=@brain_enabled,continuous_archive=@continuous_archive,model_preference=@model_preference,settings_json=@settings_json`);
-      const ids = new Set(data.projects.map(p => p.id));
-      conn.prepare('DELETE FROM projects WHERE id NOT IN (' + [...ids].map(() => '?').join(',') + ')').run(...ids);
+      // [P0-fix] 移除 projects 差集 DELETE：无删除项目 API，该语句唯一作用是过时快照回写时吞掉新建项目行
       data.projects.forEach(p => {
         upsertProject.run({
           id: p.id, name: p.name || '未命名', description: p.description || '', color: p.color || '#55b8ff',
@@ -716,7 +715,7 @@ function saveData(data) {
       });
     }
     if (data.categories) {
-      conn.prepare('DELETE FROM categories').run();
+      // [P0-fix] 移除整表清空重写（旧快照会吞掉期间新增分类）；只增不删，孤儿分类由维护任务清理
       const ins = conn.prepare('INSERT OR IGNORE INTO categories (project_id,name) VALUES (?,?)');
       data.categories.forEach(name => ins.run('personal-vault', name));
     }
@@ -735,9 +734,11 @@ function saveData(data) {
              data.syncSettings.enabled ? 1 : 0, data.syncSettings.aiRefinement ? 1 : 0, new Date().toISOString());
     }
     if (data.rejectedLinks) {
-      conn.prepare('DELETE FROM rejected_links').run();
+      // [P0-fix] 移除整表清空重写（旧快照吞掉期间新增否决记录会使已否决推荐复活）。
+      // 环形保留窗口 200 条（规则4 例外）：INSERT 后按 created_at 显式修剪至最新 200 条
       const ins = conn.prepare('INSERT OR IGNORE INTO rejected_links (source_id,target_id,created_at) VALUES (?,?,?)');
       data.rejectedLinks.forEach(r => ins.run(r.from, r.to, r.createdAt || new Date().toISOString()));
+      conn.prepare('DELETE FROM rejected_links WHERE rowid NOT IN (SELECT rowid FROM rejected_links ORDER BY created_at DESC LIMIT 200)').run();
     }
   });
   tx();
