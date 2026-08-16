@@ -16,7 +16,8 @@ Environment=AI_VAULT_DATA_DIR=@DATA_DIR@
 # Environment=AI_VAULT_PROJECTS_ROOT=/opt/ai-vault-projects
 # 端口占用预检：任何占用（外来进程或残留）都阻断启动，unit 标记失败并在 journal 留痕；不杀任何进程
 ExecStartPre=@NODE@ @VAULT_ROOT@/scripts/watchdog-core.js prestart --port @PORT@ --vault-root @VAULT_ROOT@ --server-path @VAULT_ROOT@/server.js
-ExecStart=@NODE@ @VAULT_ROOT@/server.js
+# [OOM 缓解] 2026-08-16 17:37Z V8 堆 OOM 后从默认(2048)调高；物理内存 3723MB，峰值 RSS 约 2.9GB
+ExecStart=@NODE@ --max-old-space-size=2560 @VAULT_ROOT@/server.js
 # 就绪探测：与 Windows 看门狗同一份路由契约 + 版本钉判定（git = 每次运行时解析 HEAD，等价任务B版本钉死）
 ExecStartPost=@NODE@ @VAULT_ROOT@/scripts/watchdog-core.js verify --port @PORT@ --vault-root @VAULT_ROOT@ --expected-version git --expected-contract 1 --token-file @DATA_DIR@/.vault-token --server-path @VAULT_ROOT@/server.js
 Restart=on-failure

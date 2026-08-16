@@ -26,5 +26,13 @@ if [ -f "$LASTF" ]; then
     echo "GAP_DETECTED: interval=${AGE}h since last run ($LAST) — treat as ONE unhealthy reading, health_streak=0, restart counting"
   fi
 fi
+# [OOM 预警] 堆使用量采样：17:37Z V8 堆 OOM 事故后新增，崩溃前预警替代崩溃后取证（依赖 /api/health 的 memory 字段）
+HEALTH_JSON=$(curl -s -m 5 http://127.0.0.1:3000/api/health || true)
+if echo "$HEALTH_JSON" | grep -q heapUsedMb; then
+  echo "node_heap_mb: $(echo "$HEALTH_JSON" | grep -o '"heapUsedMb":[0-9]*' | cut -d: -f2)"
+  echo "node_rss_mb: $(echo "$HEALTH_JSON" | grep -o '"rssMb":[0-9]*' | cut -d: -f2)"
+else
+  echo "node_heap_mb: field_missing_or_unreachable"
+fi
 date -u +%Y-%m-%dT%H:%M:%SZ > "$LASTF"
 exit 0

@@ -1660,6 +1660,9 @@ const server = http.createServer(async (req, res) => {
   // Keep this payload free of paths, tokens, and database contents.
   if (pathname === '/api/health' && method === 'GET') {
     const db = getDatabaseHealth();
+    // [OOM 预警] 2026-08-16 17:37Z V8 堆 OOM 崩溃（better-sqlite3 .all() 大结果集物化）后新增：
+    // 崩溃前趋势预警替代崩溃后取证；数值摘要不含路径/token/库内容，保持本端点既有安全约束。
+    const mem = process.memoryUsage();
     return sendJson(res, db.ok ? 200 : 503, {
       ok: db.ok,
       service: 'ai-vault',
@@ -1667,6 +1670,7 @@ const server = http.createServer(async (req, res) => {
       pid: process.pid,
       startedAt: SERVER_STARTED_AT,
       apiContractVersion: API_CONTRACT_VERSION,
+      memory: { heapUsedMb: Math.round(mem.heapUsed / 1048576), heapTotalMb: Math.round(mem.heapTotal / 1048576), rssMb: Math.round(mem.rss / 1048576) },
       db
     });
   }

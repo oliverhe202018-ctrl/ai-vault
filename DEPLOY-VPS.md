@@ -418,7 +418,7 @@ sqlite3 /opt/ai-vault/data/vault.db "PRAGMA cache_size=10000"
 
 在 `.env` 中添加：
 ```bash
-NODE_OPTIONS="--max-old-space-size=2048"
+NODE_OPTIONS="--max-old-space-size=2560"
 ```
 
 ### 6.3 系统优化
