@@ -466,6 +466,29 @@ sudo systemctl start ai-vault
 
 ## 8. 更新部署
 
+### 8.0 配置 GitHub Deploy Key（更新链路前置，一次性）
+
+私有仓库部署后 `git pull` 无法匿名拉取，且 `scripts/update-vps.sh` 的自动更新依赖 VPS 具备只读拉取能力。用只读 deploy key（单仓库、无过期轮换、泄漏影响面最小）：
+
+```bash
+# 1. VPS 上生成专用密钥（avault 是无 home 的系统用户，密钥放数据目录旁）
+sudo mkdir -p /opt/ai-vault/.ssh
+sudo ssh-keygen -t ed25519 -f /opt/ai-vault/.ssh/deploy_key -N '' -C 'ai-vault-vps-deploy-readonly'
+sudo chown -R avault:avault /opt/ai-vault/.ssh
+sudo chmod 700 /opt/ai-vault/.ssh && sudo chmod 600 /opt/ai-vault/.ssh/deploy_key
+sudo cat /opt/ai-vault/.ssh/deploy_key.pub   # 复制公钥
+
+# 2. GitHub 仓库 → Settings → Deploy keys → Add deploy key：粘贴公钥，不勾选 write access（只读）
+
+# 3. VPS 上配置 git 走该密钥并指回 GitHub
+sudo -u avault git -C /opt/ai-vault/app config core.sshCommand \
+  "ssh -i /opt/ai-vault/.ssh/deploy_key -o UserKnownHostsFile=/opt/ai-vault/.ssh/known_hosts -o StrictHostKeyChecking=accept-new"
+sudo -u avault git -C /opt/ai-vault/app remote set-url origin git@github.com:<user>/ai-vault.git
+
+# 4. 验证（应返回 main 的 commit hash，不提示认证失败）
+sudo -u avault git -C /opt/ai-vault/app ls-remote origin main
+```
+
 ### 8.1 systemd 部署
 
 ```bash
