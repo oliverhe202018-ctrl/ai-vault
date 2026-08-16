@@ -700,10 +700,9 @@ function saveData(data) {
       const upsertNote = conn.prepare(`INSERT INTO notes (id,project_id,title,kind,category,content,tags_json,source,bytes,hash,pin,hit_count,last_hit_at,created_at,updated_at,valid_from,valid_until,supersedes_id,kind_tier,merged_to,auto_generated,derived_from)
         VALUES (@id,@project_id,@title,@kind,@category,@content,@tags_json,@source,@bytes,@hash,@pin,@hit_count,@last_hit_at,@created_at,@updated_at,@valid_from,@valid_until,@supersedes_id,@kind_tier,@merged_to,@auto_generated,@derived_from)
         ON CONFLICT(id) DO UPDATE SET project_id=@project_id,title=@title,kind=@kind,category=@category,content=@content,tags_json=@tags_json,source=@source,bytes=@bytes,hash=@hash,pin=@pin,hit_count=@hit_count,last_hit_at=@last_hit_at,updated_at=@updated_at,valid_from=@valid_from,valid_until=@valid_until,supersedes_id=@supersedes_id,kind_tier=@kind_tier,merged_to=@merged_to,auto_generated=@auto_generated,derived_from=@derived_from`);
-      const ids = new Set(data.notes.map(n => n.id));
-      const placeholders = [...ids].map(() => '?').join(',');
-      conn.prepare('DELETE FROM notes WHERE id NOT IN (' + placeholders + ')').run(...ids);
-      conn.prepare('DELETE FROM chunks WHERE note_id NOT IN (' + placeholders + ')').run(...ids);
+      // [P0-fix] 移除差集 DELETE：async 长任务持有过时快照时全量回写会物理吞掉快照外新写入的行
+      // （首例受害者 moc-msvo487a，见 audit 2026-08-16）。saveData 仅做 UPSERT；
+      // 行删除必须走显式 deleteNote（带 note_delete 审计），孤儿 chunks 由 chunk 重建/维护任务清理。
       data.notes.forEach(n => {
         upsertNote.run({
           id: n.id, project_id: n.projectId || 'personal-vault', title: n.title || '无标题', kind: n.kind || '知识',
@@ -761,7 +760,10 @@ function saveNote(note) {
     });
 }
 function deleteNote(id) {
-  getDb().prepare('DELETE FROM notes WHERE id=?').run(id);
+  // [P0-fix] 显式删除唯一入口：连带清理 chunks，调用方负责写审计（note_delete）
+  const conn = getDb();
+  conn.prepare('DELETE FROM chunks WHERE note_id=?').run(id);
+  conn.prepare('DELETE FROM notes WHERE id=?').run(id);
 }
 // [P2] 向量相似度检索：写入 permanent 笔记时检查同一 project 下的高度相似现有笔记
 async function findSimilarPermanent(content, projectId, excludeNoteId, options = {}) {

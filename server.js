@@ -2709,10 +2709,11 @@ const server = http.createServer(async (req, res) => {
   }
   if (pathname.startsWith('/api/notes/') && method === 'DELETE') {
     const id = decodeURIComponent(pathname.slice('/api/notes/'.length));
-    const before = data.notes.length;
+    // [P0-fix] 改为显式 deleteNote（连带清 chunks），不再依赖 saveData 差集删除（已移除，防过时快照吞行）
+    const existed = data.notes.some(note => note.id === id);
+    if (!existed) return sendJson(res, 404, { error: 'Note not found' });
+    store.deleteNote(id);
     data.notes = data.notes.filter(note => note.id !== id);
-    if (data.notes.length === before) return sendJson(res, 404, { error: 'Note not found' });
-    saveData(data);
     store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'note_delete', resource_id: id, ip: req.socket.remoteAddress }); // [P3-T2]
     return sendJson(res, 200, { success: true });
   }
