@@ -450,7 +450,7 @@ const origOpenEditor=window.openEditor;window.openEditor=function(note){origOpen
 </script><script>const renderBeforeLazyMap=window.render;window.render=function(){if(document.querySelector('[data-view="system"]')?.classList.contains('active'))return;if(document.querySelector('[data-view="brain"]')?.classList.contains('active'))return renderBeforeLazyMap();const deferredMap=window.renderMap;window.renderMap=()=>{};try{return renderBeforeLazyMap()}finally{window.renderMap=deferredMap}};document.querySelectorAll('.nav button:not([data-view="system"])').forEach(button=>button.addEventListener('click',()=>requestAnimationFrame(()=>window.render())));</script><script>const openEditorWithLazyContent=window.openEditor;window.openEditor=async function(note){if(note&&note.contentOmitted){try{const payload=await vaultJson('/api/notes/'+encodeURIComponent(note.id));const full=payload.note;if(!full)throw new Error('笔记详情响应无效');const index=state.notes.findIndex(item=>item.id===full.id);if(index>=0)state.notes[index]=full;if(state.data&&Array.isArray(state.data.notes)){const dataIndex=state.data.notes.findIndex(item=>item.id===full.id);if(dataIndex>=0)state.data.notes[dataIndex]=full}note=full}catch(error){toast('读取笔记详情失败：'+(error.message||'未知错误'));return}}return openEditorWithLazyContent(note)};</script><script>(function(){const expectedApiContractVersion=1,versionMismatchMessage='前端与后端版本不一致，请重启 AI Vault 服务';const originalLoadSystemOverview=window.loadSystemOverview;async function verifyApiContract(){const health=await apiJson('/api/health');if(!health||health.ok!==true||health.service!=='ai-vault'||health.apiContractVersion!==expectedApiContractVersion||!health.db||health.db.ok!==true)throw new Error(versionMismatchMessage);return health}function showVersionMismatch(message){['sysArchiveContent','sysModelContent','sysProjectsList','sysRecentList'].forEach(id=>{const element=$(id);if(element)element.innerHTML='<div class="empty">'+esc(message)+'</div>'});toast(message)}window.loadSystemOverview=async function(){try{await verifyApiContract();return await originalLoadSystemOverview()}catch(error){showVersionMismatch(error.message===versionMismatchMessage?versionMismatchMessage:(error.message||'系统总览加载失败'))}};window.loadSystemOverview()})();</script><script>
 // [P0-5] 内容维护面板（标题簇折叠 dry-run/执行 + 自检）与笔记合并最小 UI（monkey-patch showInspector）
 (function(){
-  document.querySelector('#settings').insertAdjacentHTML('beforeend','<div class="card" style="margin-top:16px"><h3>内容维护（P0 治理）</h3><p class="muted">标题簇折叠默认 dry-run；执行仅对"会话 · "高置信快照簇做 supersedes_id 标记（原文不删、可回滚），其他同名簇只生成复核提案。</p><div class="foot" style="justify-content:flex-start"><button class="btn" id="p0ClusterDryRun">标题簇 dry-run</button><button class="btn" id="p0ClusterExec">执行折叠</button><button class="btn" id="p0SelfCheck">运行自检</button></div><div id="p0MaintOut" class="model-status" style="display:none"></div></div>');
+  document.querySelector('#settings').insertAdjacentHTML('beforeend','<div class="card" style="margin-top:16px"><h3>内容维护（P0 治理）</h3><p class="muted">标题簇折叠默认 dry-run；执行仅对"会话 · "高置信快照簇做 supersedes_id 标记（原文不删、可回滚），其他同名簇只生成复核提案。</p><div class="foot" style="justify-content:flex-start"><button class="btn" id="p0ClusterDryRun">标题簇 dry-run</button><button class="btn" id="p0ClusterExec">执行折叠</button><button class="btn" id="p0SelfCheck">运行自检</button><button class="btn" id="p1MocGen">生成 MOC</button></div><div id="p0MaintOut" class="model-status" style="display:none"></div></div>');
   const out=$('p0MaintOut');
   const showOut=html=>{out.style.display='block';out.innerHTML=html};
   async function collapse(dryRun){
@@ -466,6 +466,14 @@ const origOpenEditor=window.openEditor;window.openEditor=function(note){origOpen
   }
   $('p0ClusterDryRun').onclick=()=>collapse(true);
   $('p0ClusterExec').onclick=()=>{if(confirm('确认执行折叠？仅"会话 · "高置信簇会被标记，原文不删除，可回滚。'))collapse(false)};
+  $('p1MocGen').onclick=async()=>{
+    try{
+      showOut('生成中…（首次可能需要 10-30 秒）');
+      const r=await vaultJson('/api/moc/generate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({projectId:state.project?state.project.id:'personal-vault'})});
+      showOut(r.generated?`<b>MOC 已生成</b>：${esc(r.title)}（基于 ${r.baseCount} 条笔记，setHash ${r.setHash}${r.updatedExistingId?'，更新已有 MOC':''}）`:`<b>已有相同内容的 MOC</b>：${esc(r.title||'')}（基线未变化，未重复生成）`);
+      if(window.loadSelectedProject&&state.project)await loadSelectedProject(state.project.id);
+    }catch(e){showOut('失败：'+esc(e.message||String(e)))}
+  };
   $('p0SelfCheck').onclick=async()=>{
     try{
       const r=await vaultJson('/api/maintenance/self-check');

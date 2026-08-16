@@ -2391,6 +2391,47 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, result);
     } catch (error) { return sendJson(res, 400, { error: error.message || 'Title cluster collapse failed' }); }
   }
+  // [P1] MOC 手动生成：基线笔记 → setHash 幂等检查 → LLM 生成导航笔记 → saveMocNote → 回读同步内存快照（防 saveData 全量回写丢行）
+  if (pathname === '/api/moc/generate' && method === 'POST') {
+    try {
+      const body = await parseJsonBody(req);
+      const projectId = String(body.projectId || 'personal-vault').trim();
+      const kind = body.kind ? String(body.kind) : null;
+      const tag = body.tag ? String(body.tag) : null;
+      const force = body.force === true;
+      const baseNotes = store.getMocBaseNotes(projectId, { kind, tag });
+      if (baseNotes.length < 5) return sendJson(res, 400, { error: `基线笔记仅 ${baseNotes.length} 条（需 ≥5），不足以生成 MOC` });
+      const scopeKey = `moc:${projectId}${kind ? ':kind=' + kind : ''}${tag ? ':tag=' + tag : ''}`;
+      const raw = baseNotes.map(n => `${n.id}:${n.hash || ''}`).join('\n');
+      let h = 5381; for (let i = 0; i < raw.length; i++) h = ((h << 5) + h + raw.charCodeAt(i)) >>> 0;
+      const setHash = h.toString(16).padStart(8, '0');
+      const existing = store.findActiveMoc(projectId, scopeKey);
+      if (existing && existing.derivedFrom && existing.derivedFrom.setHash === setHash && !force) {
+        return sendJson(res, 200, { generated: false, reason: 'unchanged', mocId: existing.id, title: existing.title, baseCount: baseNotes.length, setHash });
+      }
+      const cap = 40;
+      const digest = baseNotes.slice(0, cap).map(n => `- ${n.title}（${n.kind}${(n.tags || []).length ? ' · ' + (n.tags || []).slice(0, 4).join('/') : ''}）`).join('\n');
+      const result = await callConfiguredModel(data, body.connectionId, [
+        { role: 'system', content: '你是本地知识库的内容策展助手，负责把散落笔记组织成结构清晰的 MOC 导航页。只使用用户提供的笔记清单，不得虚构条目。' },
+        { role: 'user', content: `项目「${projectId}」共 ${baseNotes.length} 条核心笔记（按置顶/命中/更新时间排序，以下展示前 ${Math.min(cap, baseNotes.length)} 条）：\n${digest}\n\n请生成中文 MOC 导航笔记：1) 开头一段话概括该知识域的主题与结构；2) 按主题分 3-6 个小节，每节列出相关笔记标题并用一句话说明关联；3) 结尾给出 3 条推荐阅读路径。输出 Markdown 正文，不要额外说明。` }
+      ], { source: '/api/moc/generate', projectId, maxTokens: 1600, temperature: 0.3 });
+      const content = String(result.content || '').trim();
+      if (!content) throw new Error('模型返回内容为空');
+      const mocNote = {
+        id: existing ? existing.id : ('moc-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8)),
+        projectId, title: `MOC · ${projectId}${kind ? ' · ' + kind : ''}${tag ? ' · #' + tag : ''}`,
+        kind: kind || '知识', category: 'MOC', content,
+        tags: ['MOC', 'auto-generated'].concat(tag ? [tag] : []), kindTier: 'permanent',
+        derivedFrom: { scopeKey, setHash, baseIds: baseNotes.slice(0, cap).map(n => n.id), baseCount: baseNotes.length, model: result.connection ? result.connection.model : null, generatedAt: new Date().toISOString() }
+      };
+      store.saveMocNote(mocNote);
+      const saved = store.findActiveMoc(projectId, scopeKey) || mocNote;
+      const idx = data.notes.findIndex(n => n.id === saved.id);
+      if (idx >= 0) data.notes[idx] = saved; else data.notes.push(saved);
+      store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'moc_generate', resourceId: saved.id, ip: req.socket.remoteAddress, detail: JSON.stringify({ projectId, scopeKey, setHash, baseCount: baseNotes.length, updatedExisting: existing ? existing.id : null }) });
+      return sendJson(res, 200, { generated: true, mocId: saved.id, title: mocNote.title, baseCount: baseNotes.length, setHash, updatedExistingId: existing ? existing.id : null });
+    } catch (error) { return sendJson(res, 400, { error: error.message || 'MOC generation failed' }); }
+  }
   if (pathname === '/api/maintenance/archive-queue' && method === 'POST') {
     try {
       const result = store.runArchiveQueueMaintenance({ executeExactDedupe: true });
