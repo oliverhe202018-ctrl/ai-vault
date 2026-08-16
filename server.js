@@ -1684,7 +1684,7 @@ const server = http.createServer(async (req, res) => {
     rateLimitMap.set(rlKey, hits);
     // [P3-T2] scope 拦截：write/admin 才能写，admin 才能删/管理 token
     const isWrite = method === 'POST' || method === 'PUT' || method === 'DELETE';
-    const isAdminOnly = pathname.startsWith('/api/tokens') || pathname.startsWith('/api/audit') || pathname.startsWith('/api/health/vectors') || pathname === '/api/sync/git' || pathname === '/api/maintenance/low-value-scan' || pathname === '/api/maintenance/freshness-scan' || pathname === '/api/maintenance/archive-queue' || pathname === '/api/maintenance/title-cluster-collapse' || pathname === '/api/maintenance/self-check' || pathname.startsWith('/api/archive/proposals') && method === 'DELETE';
+    const isAdminOnly = pathname.startsWith('/api/tokens') || pathname.startsWith('/api/audit') || pathname.startsWith('/api/health/vectors') || pathname === '/api/sync/git' || pathname === '/api/maintenance/low-value-scan' || pathname === '/api/maintenance/freshness-scan' || pathname === '/api/maintenance/archive-queue' || pathname.startsWith('/api/archive/proposals') && method === 'DELETE';
     if (isWrite && !['write', 'admin'].includes(authInfo.scope)) {
       store.writeAudit({ tokenId: authInfo.id, tokenName: authInfo.name, action: 'forbidden_write', ip: req.socket.remoteAddress, detail: pathname });
       return sendJson(res, 403, { error: 'Forbidden: write scope required' });
