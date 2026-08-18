@@ -51,6 +51,7 @@ tests/test-evidence/
 
 # Runtime artifacts
 server.pid
+.trae-html-share-packages/
 
 # Machine-local tool configs (absolute paths / tokens — never commit)
 .codex/*
@@ -60,6 +61,8 @@ server.pid
 artifacts/
 logs/
 reports/perf-*.json
+reports/idle-watch/
 scripts/_*.js
+scripts/_*.sh
 
 .mcp.json.backup.*
