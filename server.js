@@ -921,13 +921,14 @@ function ensureSessionInbox() {
 }
 
 function loadSyncState() {
-  // [P3-T1] 委托 store.js；保留 files 字段兼容（旧 sync_state.json 的 files 已废弃）
+  // [P0] files（每文件 hash/noteId 追踪）此前在 P3-T1 迁移时被整表丢弃 → prior 恒空 → 每轮全量重处理；
+  // 2026-08-19 回归测试 S10 暴露，store.js 已补 files_json 持久化
   const state = store.loadSyncState();
-  return { files: {}, lastRunAt: state.lastRunAt || '', lastResult: state.lastResult || null };
+  return { files: state.files || {}, lastRunAt: state.lastRunAt || '', lastResult: state.lastResult || null };
 }
 
 function saveSyncState(state) {
-  store.saveSyncState({ lastRunAt: state.lastRunAt, lastResult: state.lastResult });
+  store.saveSyncState({ files: state.files || {}, lastRunAt: state.lastRunAt, lastResult: state.lastResult });
 }
 
 function listSessionFiles(directory = SESSION_INBOX_DIR, output = []) {
@@ -994,7 +995,24 @@ async function refineSessionSummary(data, source, title, content) {
   } catch { return ''; }
 }
 
+// [P0-竞态] 互斥锁：2026-08-16 17:35Z maintenance 双发（37s 间隔两轮各 created=189，合计 378 条大笔记
+// 物化直接引爆 V8 堆 OOM）的直接触发因子——与"过时快照回写吞行"同属旧状态被并发绕过的 bug 家族。
+// 单进程架构下内存标志位即可互斥；被拒绝的并发请求留 session_sync_blocked 审计，用于观察双发是否复发。
+let sessionSyncRunning = false;
 async function runSessionSync(data, options = {}) {
+  if (sessionSyncRunning) {
+    store.writeAudit({ tokenId: null, tokenName: 'system', action: 'session_sync_blocked', ip: '127.0.0.1', detail: JSON.stringify({ reason: 'concurrent_sync_rejected', at: new Date().toISOString() }) });
+    return { blocked: true, created: [], updated: [], skipped: 0, scanned: 0 };
+  }
+  sessionSyncRunning = true;
+  try {
+    return await runSessionSyncInner(data, options);
+  } finally {
+    sessionSyncRunning = false;
+  }
+}
+
+async function runSessionSyncInner(data, options = {}) {
   ensureSessionInbox();
   const state = loadSyncState();
   const files = listSessionFiles();
@@ -1016,7 +1034,15 @@ async function runSessionSync(data, options = {}) {
     // [P0-fix] 去重键从内容 hash 改为相对路径（稳定会话标识）：活跃会话文件持续追加 → hash 必然漂移，
     // 旧逻辑每次漂移都新建笔记（"会话·"标题簇 189 条/次重复导入的根因）。同文件变化时按 state 记录的
     // noteId 原地更新；已被归并的旧笔记不复用，视同新建，避免复活已折叠条目。
+    // [P0-v2] noteId 失效回退：8-17 部署后首轮 created=189/updated=0 的根因是 state.noteId 指向的笔记
+    // 已被标题簇折叠（mergedTo 非空），而折叠幸存者是更早批次 → 189 条全部误判为新建，折叠↔重导
+    // 循环未闭合。回退锚点=正文头部「> 来源：session-inbox/<相对路径>」+ source 前缀 + 未折叠三重
+    // 条件，只复用当前幸存者，不会召回已折叠副本（与"避免复活已折叠条目"约束兼容）。
     let priorNote = prior?.noteId ? data.notes.find(n => n.id === prior.noteId && !n.mergedTo && !n.merged_to) : null;
+    if (!priorNote) {
+      const pathMarker = `session-inbox/${relativePath}\n`;
+      priorNote = data.notes.find(n => !n.mergedTo && !n.merged_to && typeof n.source === 'string' && n.source.startsWith('session-sync:') && typeof n.content === 'string' && n.content.includes(`> 来源：${pathMarker}`)) || null;
+    }
     if (priorNote) {
       priorNote.title = `会话 · ${source} · ${title}`;
       priorNote.content = `# 会话：${title}\n\n> 来源：session-inbox/${relativePath}\n\n> 最近同步：${now}\n\n${summary ? `## AI 提炼\n${summary}\n\n` : ''}## 原始会话\n${content}`;
@@ -3125,5 +3151,6 @@ module.exports = {
   maybeTriggerArchiveProposal,
   archiveTriggerCheck,
   runScheduledArchiveQueueMaintenance,
+  runSessionSync,
   getVectorInitializationState: () => ({ ...vectorInitializationState })
 };

@@ -1,6 +1,13 @@
-process.env.AI_VAULT_DATA_DIR = require('node:path').join(__dirname, '..', '.tmp-savedata-test');
-require('node:fs').rmSync(process.env.AI_VAULT_DATA_DIR, { recursive: true, force: true });
-require('node:fs').mkdirSync(process.env.AI_VAULT_DATA_DIR, { recursive: true });
+const path = require('node:path');
+const fs = require('node:fs');
+// [环境坑] rmSync 对旧测试目录静默失败（2026-08-19 实证残留 8-16 数据导致 S0 误判），改用 pid 唯一目录
+const TEST_ROOT = path.join(__dirname, '..', `.tmp-savedata-test-${process.pid}`);
+process.env.AI_VAULT_DATA_DIR = TEST_ROOT;
+const PROJECT_ROOT = path.join(__dirname, '..');
+for (const e of fs.readdirSync(PROJECT_ROOT, { withFileTypes: true })) {
+  if (e.isDirectory() && e.name.startsWith('.tmp-savedata-test')) { try { fs.rmSync(path.join(PROJECT_ROOT, e.name), { recursive: true, force: true }); } catch {} }
+}
+fs.mkdirSync(TEST_ROOT, { recursive: true });
 const store = require('../store');
 let pass = 0, fail = 0;
 const check = (name, ok, detail) => { console.log(`${ok ? 'PASS' : 'FAIL'} ${name}${detail ? ' | ' + detail : ''}`); ok ? pass++ : fail++; };

@@ -162,6 +162,11 @@ function migrateSchema(conn = getDb()) {
     // [P1] MOC 数据模型：auto_generated 标记生成物；derived_from 存 JSON {scopeKey,setHash,baseIds,baseCount,generatedAt,llm}
     if (!notesSchemaCols.includes('auto_generated')) execWithRetry('ALTER TABLE notes ADD COLUMN auto_generated INTEGER DEFAULT 0', 'notes.auto_generated');
     if (!notesSchemaCols.includes('derived_from')) execWithRetry('ALTER TABLE notes ADD COLUMN derived_from TEXT', 'notes.derived_from');
+    // [P0] sync_state.files_json：P3-T1 迁移时每文件 hash/noteId 追踪被整表丢弃（server 侧 files 恒空），
+    // 导致每轮 session-sync 全量重处理全部会话文件——2026-08-19 回归测试 S10 暴露的真正根因。
+    // 全新库走 CREATE TABLE 自带 files_json；旧库（建表早于本改动）走下方 ALTER 补列
+    const syncStateCols = getDb().prepare('PRAGMA table_info(sync_state)').all().map(c => c.name);
+    if (syncStateCols.length > 0 && !syncStateCols.includes('files_json')) execWithRetry('ALTER TABLE sync_state ADD COLUMN files_json TEXT', 'sync_state.files_json');
     execWithRetry("CREATE INDEX IF NOT EXISTS idx_notes_kind_tier ON notes(kind_tier)", 'idx_notes_kind_tier');
     conn.exec(`
     CREATE INDEX IF NOT EXISTS idx_notes_project ON notes(project_id);
@@ -243,7 +248,8 @@ function migrateSchema(conn = getDb()) {
     CREATE TABLE IF NOT EXISTS sync_state (
       id INTEGER PRIMARY KEY CHECK(id=1),
       last_run_at TEXT,
-      last_result_json TEXT
+      last_result_json TEXT,
+      files_json TEXT
     );
     CREATE TABLE IF NOT EXISTS sync_config (
       id INTEGER PRIMARY KEY CHECK(id=1),
@@ -1617,11 +1623,11 @@ function recordMcpEvent(event) {
 // [P3-T1] sync_state（替代 sync_state.json）
 function loadSyncState() {
   const row = getDb().prepare('SELECT * FROM sync_state WHERE id=1').get();
-  return row ? { lastRunAt: row.last_run_at, lastResult: parseJson(row.last_result_json, null) } : { lastRunAt: null, lastResult: null };
+  return row ? { files: parseJson(row.files_json, {}) || {}, lastRunAt: row.last_run_at, lastResult: parseJson(row.last_result_json, null) } : { files: {}, lastRunAt: null, lastResult: null };
 }
 function saveSyncState(state) {
-  getDb().prepare('INSERT INTO sync_state (id,last_run_at,last_result_json) VALUES (1,?,?) ON CONFLICT(id) DO UPDATE SET last_run_at=?,last_result_json=?')
-    .run(state.lastRunAt, stringifyJson(state.lastResult), state.lastRunAt, stringifyJson(state.lastResult));
+  getDb().prepare('INSERT INTO sync_state (id,last_run_at,last_result_json,files_json) VALUES (1,?,?,?) ON CONFLICT(id) DO UPDATE SET last_run_at=?,last_result_json=?,files_json=?')
+    .run(state.lastRunAt, stringifyJson(state.lastResult), stringifyJson(state.files || {}), state.lastRunAt, stringifyJson(state.lastResult), stringifyJson(state.files || {}));
 }
 
 // [P3-T1] sync_config（git 同步配置，新表）
