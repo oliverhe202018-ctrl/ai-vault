@@ -696,13 +696,12 @@ async function vectorRank(query, projectId, topK = 20) {
   const queryVec = vectors[0];
   let hits = [];
   // [P1-T1] 优先 sqlite-vec 持久化检索
+  // [P1-OOM] searchVecKnn 已直接返回 note_id；此前 listChunks 全量物化 17 万行 chunks 仅为建 chunkId→docId 映射，是高频检索路径的堆压力主源（2026-08-17 堆 OOM），禁止回退
   if (store.hasVecSupport()) {
     const vecHits = store.searchVecKnn(queryVec, topK * 2, projectId);
-    const projectChunks = store.listChunks(projectId);
-    const chunkToDoc = new Map(projectChunks.map(c => [c.chunkId, c.docId]));
     const docMap = new Map();
     vecHits.forEach(h => {
-      const docId = chunkToDoc.get(h.chunkId);
+      const docId = h.docId;
       if (!docId) return;
       const existing = docMap.get(docId);
       if (!existing || h.similarity > existing.similarity) docMap.set(docId, { docId, similarity: h.similarity });
@@ -711,7 +710,8 @@ async function vectorRank(query, projectId, topK = 20) {
   }
   // 降级到内存 vectorStore
   if (!hits.length) {
-    const allowedDocIds = new Set(store.listChunks(projectId).map(chunk => chunk.docId));
+    // [P1-OOM] DISTINCT note_id 查询取代 listChunks 全量物化
+    const allowedDocIds = store.listNoteIdsWithChunks(projectId);
     hits = vectorStore.searchKnn(queryVec, topK, docId => allowedDocIds.has(docId));
   }
   return { hits, available: true, queryVec };

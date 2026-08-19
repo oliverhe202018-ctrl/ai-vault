@@ -946,6 +946,13 @@ function listChunksBatch(limit = 250, offset = 0) {
   return getDb().prepare('SELECT id, note_id, project_id, heading, text, hash, seq, embedding FROM chunks ORDER BY rowid LIMIT ? OFFSET ?')
     .all(Math.max(1, limit), Math.max(0, offset)).map(rowToChunk);
 }
+// [P1-OOM] 检索路径的项目 chunk 归属判定走 DISTINCT note_id，禁止用 listChunks 全量物化（17 万行级 chunks 表的堆 OOM 主源）
+function listNoteIdsWithChunks(projectId) {
+  const sql = projectId
+    ? 'SELECT DISTINCT note_id FROM chunks WHERE project_id=?'
+    : 'SELECT DISTINCT note_id FROM chunks';
+  return new Set(getDb().prepare(sql).all(...(projectId ? [projectId] : [])).map(r => r.note_id));
+}
 function saveChunkEmbedding(chunkId, vec) {
   if (!vec || vec.length !== EMBEDDING_DIMENSION) {
     throw new RangeError(`Invalid embedding dimension for chunk ${chunkId}: expected ${EMBEDDING_DIMENSION}, received ${vec?.length ?? 0}`);
@@ -1863,14 +1870,14 @@ function searchVecKnn(queryVec, topK = 50, projectId) {
     const float32 = new Float32Array(queryVec);
     const buf = Buffer.from(float32.buffer);
     const rows = getDb().prepare(
-      `SELECT v.chunk_id, vec_distance_L2(v.embedding, ?) AS distance
+      `SELECT v.chunk_id, c.note_id, vec_distance_L2(v.embedding, ?) AS distance
        FROM chunk_embeddings v
        JOIN chunks c ON c.id = v.chunk_id
        WHERE c.project_id = ?
        ORDER BY distance
        LIMIT ?`
     ).all(buf, projectId, topK);
-    return rows.map(r => ({ chunkId: r.chunk_id, distance: r.distance, similarity: 1 - r.distance }));
+    return rows.map(r => ({ chunkId: r.chunk_id, docId: r.note_id, distance: r.distance, similarity: 1 - r.distance }));
   } catch (e) { console.warn('[AI Vault] vec search failed:', e.message); return []; }
 }
 
@@ -2388,7 +2395,7 @@ module.exports = {
   DATA_DIR, DB_FILE, SECRETS_FILE, TOKEN_FILE, getDb, migrateSchema, hasVecSupport,
   loadData, getIndexSummary, getNotesSummary, getNoteIssues, getOverviewNoteStats, saveData, saveNote, deleteNote, getNote, mergeNote, findSimilarPermanent, recordRetrievalHits,
   saveLink, clearLinks, deleteLinksForNotes, listLinks,
-  listChunks, listChunksBatch, saveChunkEmbedding, saveChunkEmbeddingVec, listVectorSyncFailures, checkVectorConsistency, searchVecKnn, deleteChunkEmbeddings, replaceChunks, getFirstChunkHashes,
+  listChunks, listChunksBatch, listNoteIdsWithChunks, saveChunkEmbedding, saveChunkEmbeddingVec, listVectorSyncFailures, checkVectorConsistency, searchVecKnn, deleteChunkEmbeddings, replaceChunks, getFirstChunkHashes,
   loadArchiveProposals, getArchiveProposal, getArchiveProposalByFingerprint, createArchiveProposal, saveArchiveProposal, saveArchiveProposals, deleteArchiveProposal, acceptArchiveProposal, acceptArchiveProposalWithNote,
   createArchiveProposalIfAbsent, createOrReuseArchiveProposal, calculateArchiveProposalFingerprint, canonicalizeArchiveProposalKind, archiveProposalMetadataSimilarity, dedupePendingProposals,
   refreshArchiveReviewCandidates, listArchiveReviewCandidates, resolveArchiveReviewCandidate, resolveArchiveReviewCandidateByKeeping, resolveArchiveReviewCandidatesByRecommendation, estimateArchiveProposalContextTokens, runArchiveQueueMaintenance, clearPendingAutoProposals,
