@@ -76,10 +76,14 @@ systemctl enable --now ai-vault
 
 ### 2. 建立项目知识库
 
-1. 在页面中点击 **扫描项目库**，选择要归档的项目。
-2. 确认扫描结果后点击归档；系统按项目文件夹建立项目，并只提取白名单中的文本/代码内容。
+1. 在页面中点击 **扫描项目库** 或 **导入项目**，先选择本地或已配置的远程位置，再逐级进入要归档的目录。
+2. 确认扫描结果后点击归档；系统按“机器/部署 + 绝对路径”建立项目，并只提取白名单中的文本/代码内容。
 3. 在 **索引** 页重建索引；在 **证据 A/B** 或“查询 Vault”中验证只读取候选段落的节省量。
 4. 在 **Brain · Live Map** 中按 `Rings`、`Force`、`Radial` 或 `By kind` 浏览关联关系。
+
+#### 远程项目扫描
+
+在 **设置 → 远程扫描位置** 添加 SSH 主机、显示名称和允许根目录。配置只保存在本机的 `vault-remote-hosts.json`，不会提交到 Git；远程命令固定通过 `ssh <target> sudo bash -s` 执行，且 UI/API 只能浏览配置过的根目录。目标主机需要可用的 `node`、免交互 SSH 和免密 `sudo`。每个实例首次启动会生成 `.ai-vault-instance-id`，同一路径位于不同机器时仍会得到不同项目身份。
 
 ### 3. 配置模型（可选）
 
@@ -157,7 +161,7 @@ npm run sync            # CLI 入口
 
 ## 数据与安全
 
-运行数据、索引、会话导入和 API 密钥均为本机文件，已被 `.gitignore` 排除。请不要将 `vault.db`、`vault_secrets.json`、`session-inbox/`、`vault-export/`、`certs/` 上传到公共仓库。
+运行数据、索引、会话导入、远程扫描配置和 API 密钥均为本机文件，已被 `.gitignore` 排除。请不要将 `vault.db`、`vault_secrets.json`、`vault-remote-hosts.json`、`.ai-vault-instance-id`、`session-inbox/`、`vault-export/`、`certs/` 上传到公共仓库。
 
 ### 审计与限流
 

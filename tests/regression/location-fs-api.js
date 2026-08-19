@@ -1,0 +1,121 @@
+const assert = require('assert');
+const fs = require('fs');
+const http = require('http');
+const os = require('os');
+const path = require('path');
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-vault-location-api-'));
+const localRoot = path.join(root, 'projects');
+const localProject = path.join(localRoot, 'sample');
+const dbFile = path.join(root, 'vault.db');
+const remoteHostsFile = path.join(root, 'remote-hosts.json');
+const instanceFile = path.join(root, 'instance-id');
+const sshMock = path.join(root, 'ssh-mock.js');
+const sshMockCommand = path.join(root, 'ssh-mock.cmd');
+const port = 3721;
+
+fs.mkdirSync(localProject, { recursive: true });
+fs.writeFileSync(path.join(localProject, 'README.md'), '# Local sample\n', 'utf8');
+fs.writeFileSync(path.join(localProject, '.env'), 'SECRET=never-archive', 'utf8');
+fs.writeFileSync(remoteHostsFile, JSON.stringify({ hosts: [
+  { id: 'remote-a', label: 'Remote A', sshTarget: 'ubuntu@mock-a', allowedRoots: ['/same'] },
+  { id: 'remote-b', label: 'Remote B', sshTarget: 'ubuntu@mock-b', allowedRoots: ['/same'] }
+] }), 'utf8');
+fs.writeFileSync(sshMock, `
+const fs=require('fs');
+const args=process.argv.slice(2); const target=args[2] || ''; const remotePath=args.at(-1);
+fs.readFileSync(0,'utf8');
+if(remotePath==='/same') process.stdout.write(JSON.stringify({directories:['sample']}));
+else process.stdout.write(JSON.stringify({files:[
+  {relativePath:'README.md',extension:'.md',bytes:16,modifiedAt:'2026-01-01T00:00:00.000Z',text:'# Remote sample\\n'},
+  {relativePath:'.env',extension:'',bytes:20,modifiedAt:'2026-01-01T00:00:00.000Z',text:'SECRET=blocked'},
+  {relativePath:'node_modules/x.js',extension:'.js',bytes:20,modifiedAt:'2026-01-01T00:00:00.000Z',text:'blocked'}
+]}));
+`, 'utf8');
+fs.writeFileSync(sshMockCommand, `@echo off\r\n"${process.execPath}" "${sshMock}" %*\r\n`, 'utf8');
+
+process.env.AI_VAULT_DB = dbFile;
+process.env.AI_VAULT_PROJECTS_ROOT = localRoot;
+process.env.AI_VAULT_REMOTE_HOSTS_FILE = remoteHostsFile;
+process.env.AI_VAULT_INSTANCE_ID_FILE = instanceFile;
+process.env.AI_VAULT_SSH_BIN = sshMockCommand;
+process.env.PORT = String(port);
+process.env.ARCHIVE_TRIGGER_ENABLED = 'false';
+
+const store = require('../../store');
+store.saveData({
+  projects: [
+    { id: 'legacy', name: 'Legacy', settings: { projectRoot: '/legacy-root' }, createdAt: '2026-01-01T00:00:00.000Z' },
+    { id: 'legacy-import', name: 'Legacy browser import', settings: { projectRoot: 'browser:old-folder' }, createdAt: '2026-01-01T00:00:00.000Z' }
+  ],
+  notes: [
+    { id: 'legacy-note', projectId: 'legacy', title: 'Legacy note', content: 'old', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' },
+    { id: 'legacy-import-note', projectId: 'legacy-import', title: 'Legacy import note', content: 'old', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' }
+  ],
+  categories: []
+});
+const token = store.createToken('location-fs-test', 'admin').plaintext;
+const app = require('../../server');
+
+function request(method, route, body) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ hostname: '127.0.0.1', port, method, path: route, headers: { 'x-vault-token': token, 'content-type': 'application/json' } }, response => {
+      let raw = '';
+      response.on('data', chunk => { raw += chunk; });
+      response.on('end', () => resolve({ status: response.statusCode, body: raw ? JSON.parse(raw) : {} }));
+    });
+    req.on('error', reject);
+    if (body) req.write(JSON.stringify(body));
+    req.end();
+  });
+}
+
+async function run() {
+  await new Promise(resolve => app.server.listening ? resolve() : app.server.once('listening', resolve));
+  const projects = store.loadData();
+  const legacy = projects.projects.find(project => project.id === 'legacy');
+  const legacyNote = projects.notes.find(note => note.id === 'legacy-note');
+  assert.equal(legacy.location.type, 'local');
+  assert.ok(legacy.location.hostId);
+  assert.deepEqual(legacyNote.sourceLocation, { hostId: legacy.location.hostId, type: 'local' });
+  const legacyImport = projects.projects.find(project => project.id === 'legacy-import');
+  const legacyImportNote = projects.notes.find(note => note.id === 'legacy-import-note');
+  assert.equal(legacyImport.location, null);
+  assert.equal(legacyImport.settings.locationMigration.status, 'unresolved');
+  assert.equal(legacyImportNote.sourceLocation, null);
+
+  let response = await request('GET', '/api/fs/roots');
+  assert.equal(response.status, 200, JSON.stringify(response.body));
+  assert.equal(response.body.roots.length, 3);
+  assert.equal(response.body.roots[1].type, 'remote');
+
+  response = await request('GET', '/api/fs/browse?rootId=remote%3Aremote-a%3A0&subPath=');
+  assert.equal(response.status, 200, JSON.stringify(response.body));
+  assert.deepEqual(response.body.directories, ['sample']);
+
+  response = await request('POST', '/api/fs/scan', { rootId: 'remote:remote-a:0', subPath: 'sample' });
+  assert.equal(response.status, 200);
+  assert.equal(response.body.scan.fileCount, 1);
+  assert.equal(response.body.scan.candidates[0].relativePath, 'README.md');
+
+  response = await request('POST', '/api/fs/archive', { rootId: 'remote:remote-a:0', subPath: 'sample' });
+  assert.equal(response.status, 201);
+  const remoteAId = response.body.project.id;
+  assert.equal(response.body.project.location.hostId, 'remote-a');
+  assert.equal(store.loadData().notes.filter(note => note.projectId === remoteAId).every(note => note.sourceLocation?.hostId === 'remote-a' && note.sourceLocation?.type === 'remote'), true);
+
+  response = await request('POST', '/api/fs/archive', { rootId: 'remote:remote-b:0', subPath: 'sample' });
+  assert.equal(response.status, 201);
+  assert.notEqual(response.body.project.id, remoteAId);
+
+  response = await request('GET', '/api/fs/browse?rootId=remote%3Aremote-a%3A0&subPath=..');
+  assert.equal(response.status, 400);
+  console.log('PASS location/fs API migration, remote filtering, whitelist and host identity');
+}
+
+run().catch(error => { console.error(error.stack || error); process.exitCode = 1; }).finally(() => {
+  app.server.close(() => {
+    for (const file of [dbFile, `${dbFile}-wal`, `${dbFile}-shm`]) { try { fs.rmSync(file, { force: true }); } catch {} }
+    try { fs.rmSync(root, { recursive: true, force: true }); } catch {}
+  });
+});

@@ -4,6 +4,8 @@ const fs = require('fs');
 const path = require('path');
 const url = require('url');
 const crypto = require('crypto');
+const os = require('os');
+const { spawnSync } = require('child_process');
 const zlib = require('zlib');
 // [P3-T1] 数据访问层迁移至 store.js（SQLite），server.js 只改 import 不改业务逻辑
 const store = require('./store');
@@ -75,6 +77,22 @@ const ARCHIVE_QUEUE_AUDIT_INTERVAL_MS = Math.max(60 * 60 * 1000, Number.parseInt
 // [P3-auto-bridge] codex 加入同步源，配合 auto-bridge 自动抓取本地会话
 const SYNC_SOURCES = new Set(['hermes', 'antigravity', 'trae', 'perplexity', 'codex']);
 const PROJECTS_ROOT = path.resolve(process.env.AI_VAULT_PROJECTS_ROOT || path.dirname(__dirname));
+const INSTANCE_ID_FILE = process.env.AI_VAULT_INSTANCE_ID_FILE || path.join(__dirname, '.ai-vault-instance-id');
+const REMOTE_HOSTS_FILE = process.env.AI_VAULT_REMOTE_HOSTS_FILE || path.join(__dirname, 'vault-remote-hosts.json');
+const REMOTE_SSH_BIN = process.env.AI_VAULT_SSH_BIN || 'ssh';
+
+function loadLocalHostId() {
+  try {
+    const existing = fs.readFileSync(INSTANCE_ID_FILE, 'utf8').trim();
+    if (/^[0-9a-f-]{36}$/i.test(existing)) return existing;
+  } catch {}
+  const hostId = crypto.randomUUID();
+  fs.writeFileSync(INSTANCE_ID_FILE, `${hostId}\n`, { encoding: 'utf8', mode: 0o600 });
+  return hostId;
+}
+
+const LOCAL_HOST_ID = loadLocalHostId();
+const LOCAL_HOST_LABEL = String(process.env.AI_VAULT_HOST_LABEL || os.hostname()).trim().slice(0, 120) || os.hostname();
 const ARCHIVE_ALLOWED_EXTENSIONS = new Set(['.md', '.txt', '.json', '.yaml', '.yml', '.js', '.jsx', '.ts', '.tsx', '.py', '.html', '.css', '.sql', '.java', '.go', '.rs', '.php', '.vue', '.svelte', '.sh', '.bat']);
 const ARCHIVE_IGNORED_DIRECTORIES = new Set(['node_modules', '.git', 'dist', 'build', '.next', 'coverage', 'vendor', 'target', '.venv', 'venv', '__pycache__']);
 const ARCHIVE_MAX_FILE_BYTES = 180000;
@@ -1095,7 +1113,16 @@ function walkWorkspaceProject(rootPath) {
 }
 
 function readWorkspaceText(file) {
+  if (typeof file.text === 'string') return file.text.replace(/\0/g, '').slice(0, 30000);
   try { return fs.readFileSync(file.fullPath, 'utf8').replace(/\0/g, '').slice(0, 30000); } catch { return ''; }
+}
+
+function isArchivableScannedFile(file) {
+  const relativePath = String(file?.relativePath || '').replace(/\\/g, '/');
+  const parts = relativePath.split('/');
+  const name = parts.at(-1) || '';
+  const extension = path.extname(name).toLowerCase();
+  return relativePath && !parts.some(part => ARCHIVE_IGNORED_DIRECTORIES.has(part.toLowerCase())) && ARCHIVE_ALLOWED_EXTENSIONS.has(extension) && !/(^|\.)env($|\.)|\.(pem|key|p12|pfx)$/i.test(name) && Number(file.bytes || 0) <= ARCHIVE_MAX_FILE_BYTES;
 }
 
 function workspaceProjectFingerprint(files) {
@@ -1103,14 +1130,14 @@ function workspaceProjectFingerprint(files) {
   files.slice().sort((left, right) => left.relativePath.localeCompare(right.relativePath)).forEach(file => {
     hash.update(file.relativePath, 'utf8');
     hash.update('\0');
-    try { hash.update(fs.readFileSync(file.fullPath)); } catch { hash.update('<unreadable>', 'utf8'); }
+    try { hash.update(typeof file.text === 'string' ? file.text : fs.readFileSync(file.fullPath)); } catch { hash.update('<unreadable>', 'utf8'); }
     hash.update('\0');
   });
   return hash.digest('hex');
 }
 
 function workspaceProjectRoot(project) {
-  return project?.settings?.projectRoot || project?.sourceRoot || '';
+  return project?.location?.rootPath || project?.settings?.projectRoot || project?.sourceRoot || '';
 }
 
 function workspaceFilePriority(file) {
@@ -1122,8 +1149,7 @@ function workspaceFilePriority(file) {
   return 5;
 }
 
-function projectScanAt(rootPath, folderName) {
-  const files = walkWorkspaceProject(rootPath);
+function projectScanFromFiles(rootPath, folderName, files) {
   const byName = new Map(files.map(file => [file.relativePath.toLowerCase(), file]));
   const readme = files.find(file => /^readme(\.[^.]+)?$/i.test(path.basename(file.relativePath)));
   const packageFile = byName.get('package.json');
@@ -1138,7 +1164,13 @@ function projectScanAt(rootPath, folderName) {
   const extensionMap = files.reduce((map, file) => map.set(file.extension || 'text', (map.get(file.extension || 'text') || 0) + 1), new Map());
   const extensions = [...extensionMap.entries()].sort((left, right) => right[1] - left[1]).slice(0, 8).map(([extension, count]) => ({ extension, count }));
   const candidates = files.slice().sort((left, right) => workspaceFilePriority(left) - workspaceFilePriority(right) || left.relativePath.localeCompare(right.relativePath)).slice(0, ARCHIVE_MAX_NOTES);
-  return { folderName, rootPath, scannedAt: new Date().toISOString(), fingerprint: workspaceProjectFingerprint(files), fileCount: files.length, extensions, readme: readme ? readme.relativePath : '', packageInfo, runtimeHint: requirementsFile ? requirementsFile.relativePath : '', candidates: candidates.map(({ relativePath, extension, bytes, modifiedAt }) => ({ relativePath, extension, bytes, modifiedAt })) };
+  const scan = { folderName, rootPath, scannedAt: new Date().toISOString(), fingerprint: workspaceProjectFingerprint(files), fileCount: files.length, extensions, readme: readme ? readme.relativePath : '', packageInfo, runtimeHint: requirementsFile ? requirementsFile.relativePath : '', candidates: candidates.map(({ relativePath, extension, bytes, modifiedAt }) => ({ relativePath, extension, bytes, modifiedAt })) };
+  Object.defineProperty(scan, 'fileContents', { value: new Map(files.map(file => [file.relativePath, readWorkspaceText(file)])), enumerable: false });
+  return scan;
+}
+
+function projectScanAt(rootPath, folderName) {
+  return projectScanFromFiles(rootPath, folderName, walkWorkspaceProject(rootPath));
 }
 
 function projectScan(folderName) {
@@ -1159,29 +1191,122 @@ function listWorkspaceProjects() {
   return { projects: folders.map(projectScan).filter(Boolean), error: null };
 }
 
+function normalizeRemoteHost(input) {
+  const id = String(input?.id || '').trim();
+  const label = String(input?.label || '').trim();
+  const sshTarget = String(input?.sshTarget || '').trim();
+  const allowedRoots = Array.isArray(input?.allowedRoots) ? input.allowedRoots.map(root => String(root || '').trim()).filter(Boolean) : [];
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(id)) throw new Error('远程主机 ID 只能包含字母、数字、连字符和下划线');
+  if (!label || label.length > 120) throw new Error('请填写不超过 120 个字符的远程主机名称');
+  if (!/^[a-zA-Z0-9._-]+@[a-zA-Z0-9._:-]+$/.test(sshTarget)) throw new Error('SSH 目标格式必须为 user@host');
+  if (!allowedRoots.length || allowedRoots.some(root => !path.posix.isAbsolute(root) || root.includes('\0') || root.split('/').includes('..'))) throw new Error('远程根目录必须是安全的绝对路径');
+  return { id, label, sshTarget, allowedRoots: [...new Set(allowedRoots.map(root => path.posix.normalize(root).replace(/\/$/, '') || '/'))] };
+}
+
+function loadRemoteHosts() {
+  try {
+    const payload = JSON.parse(fs.readFileSync(REMOTE_HOSTS_FILE, 'utf8'));
+    return (Array.isArray(payload?.hosts) ? payload.hosts : []).map(normalizeRemoteHost);
+  } catch (error) {
+    if (error.code === 'ENOENT') return [];
+    console.warn('[AI Vault] remote host configuration ignored:', error.message);
+    return [];
+  }
+}
+
+function saveRemoteHosts(hosts) {
+  writeAtomic(REMOTE_HOSTS_FILE, { hosts: hosts.map(normalizeRemoteHost) });
+}
+
+function listFsRoots() {
+  const roots = [{ id: 'local', type: 'local', hostId: LOCAL_HOST_ID, hostLabel: LOCAL_HOST_LABEL, label: `本地 · ${LOCAL_HOST_LABEL}`, rootPath: PROJECTS_ROOT }];
+  loadRemoteHosts().forEach(host => host.allowedRoots.forEach((rootPath, index) => roots.push({
+    id: `remote:${host.id}:${index}`, type: 'remote', hostId: host.id, hostLabel: host.label, label: `远程 · ${host.label}`, rootPath, sshTarget: host.sshTarget
+  })));
+  return roots;
+}
+
+function resolveFsRoot(rootId) {
+  const root = listFsRoots().find(item => item.id === String(rootId || ''));
+  if (!root) throw new Error('扫描位置不存在或已被移除');
+  return root;
+}
+
+function safeRelativePath(subPath) {
+  const normalized = String(subPath || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  if (!normalized) return '';
+  if (normalized.includes('\0') || normalized.split('/').some(part => !part || part === '.' || part === '..')) throw new Error('目录路径必须位于已配置根目录内');
+  return normalized;
+}
+
+function resolveFsSelection(root, subPath) {
+  const relativePath = safeRelativePath(subPath);
+  if (root.type === 'remote') return { root, relativePath, rootPath: relativePath ? path.posix.join(root.rootPath, relativePath) : root.rootPath };
+  const rootPath = path.resolve(root.rootPath, relativePath || '.');
+  if (rootPath !== root.rootPath && !rootPath.startsWith(`${root.rootPath}${path.sep}`)) throw new Error('目录路径必须位于本地项目根目录内');
+  return { root, relativePath, rootPath };
+}
+
+function remoteNode(host, remotePath, code) {
+  const script = `#!/usr/bin/env bash\nset -euo pipefail\nnode -e ${JSON.stringify(code)} "$1"\n`;
+  const result = spawnSync(REMOTE_SSH_BIN, ['-o', 'BatchMode=yes', host.sshTarget, 'sudo', 'bash', '-s', '--', remotePath], { input: script, encoding: 'utf8', timeout: 45000, maxBuffer: 6 * 1024 * 1024, windowsHide: true, shell: process.platform === 'win32' && /\.(cmd|bat)$/i.test(REMOTE_SSH_BIN) });
+  if (result.error) throw new Error(`远程 SSH 执行失败：${result.error.message}`);
+  if (result.status !== 0) throw new Error(`远程 SSH 执行失败：${String(result.stderr || result.stdout || '未知错误').trim().slice(0, 400)}`);
+  try { return JSON.parse(String(result.stdout || '').trim()); } catch { throw new Error('远程主机返回了无效的扫描结果'); }
+}
+
+const REMOTE_BROWSE_NODE = String.raw`const fs=require('fs');const root=process.argv[1];try{const dirs=fs.readdirSync(root,{withFileTypes:true}).filter(e=>e.isDirectory()&&!e.isSymbolicLink()).map(e=>e.name).sort((a,b)=>a.localeCompare(b));console.log(JSON.stringify({directories:dirs}));}catch(error){console.log(JSON.stringify({error:error.message}));process.exitCode=2;}`;
+const REMOTE_SCAN_NODE = String.raw`const fs=require('fs'),path=require('path'),crypto=require('crypto');const root=process.argv[1],allowed=new Set(${JSON.stringify([...ARCHIVE_ALLOWED_EXTENSIONS])}),ignored=new Set(${JSON.stringify([...ARCHIVE_IGNORED_DIRECTORIES])}),maxBytes=${ARCHIVE_MAX_FILE_BYTES},maxFiles=${ARCHIVE_MAX_SCANNED_FILES};const files=[];function visit(dir){if(files.length>=maxFiles)return;let entries=[];try{entries=fs.readdirSync(dir,{withFileTypes:true})}catch{return}for(const entry of entries){if(files.length>=maxFiles||entry.isSymbolicLink())continue;const full=path.join(dir,entry.name);if(entry.isDirectory()){if(!ignored.has(entry.name.toLowerCase()))visit(full);continue}if(!entry.isFile())continue;const ext=path.extname(entry.name).toLowerCase();if(!allowed.has(ext)||/(^|\\.)env($|\\.)|\\.(pem|key|p12|pfx)$/i.test(entry.name))continue;try{const stat=fs.statSync(full);if(stat.size<=maxBytes)files.push({relativePath:path.relative(root,full).replace(/\\\\/g,'/'),extension:ext,bytes:stat.size,modifiedAt:stat.mtime.toISOString(),text:fs.readFileSync(full,'utf8').replace(/\\0/g,'').slice(0,30000)})}catch{}}}try{visit(root);console.log(JSON.stringify({files}))}catch(error){console.log(JSON.stringify({error:error.message}));process.exitCode=2}`;
+
+function browseFsSelection(rootId, subPath) {
+  const selection = resolveFsSelection(resolveFsRoot(rootId), subPath);
+  if (selection.root.type === 'local') {
+    let entries;
+    try { entries = fs.readdirSync(selection.rootPath, { withFileTypes: true }); } catch (error) { throw new Error(`无法读取目录：${error.message}`); }
+    return { ...selection, directories: entries.filter(entry => entry.isDirectory() && !entry.isSymbolicLink()).map(entry => entry.name).sort((a, b) => a.localeCompare(b)) };
+  }
+  const result = remoteNode(selection.root, selection.rootPath, REMOTE_BROWSE_NODE);
+  if (result.error) throw new Error(`无法读取远程目录：${result.error}`);
+  return { ...selection, directories: Array.isArray(result.directories) ? result.directories : [] };
+}
+
+function scanFsSelection(rootId, subPath) {
+  const selection = resolveFsSelection(resolveFsRoot(rootId), subPath);
+  const folderName = path.basename(selection.rootPath);
+  if (selection.root.type === 'local') {
+    try { if (!fs.statSync(selection.rootPath).isDirectory()) throw new Error('不是目录'); } catch { throw new Error('本地目录不存在或无权读取'); }
+    return { ...selection, scan: projectScanAt(selection.rootPath, folderName) };
+  }
+  const result = remoteNode(selection.root, selection.rootPath, REMOTE_SCAN_NODE);
+  if (result.error || !Array.isArray(result.files)) throw new Error(`远程扫描失败：${result.error || '返回格式无效'}`);
+  return { ...selection, scan: projectScanFromFiles(selection.rootPath, folderName, result.files.filter(isArchivableScannedFile).slice(0, ARCHIVE_MAX_SCANNED_FILES)) };
+}
+
 function archiveWorkspaceProject(data, folderName) {
   const scan = projectScan(folderName);
   if (!scan) throw new Error(`无法访问项目文件夹 ${folderName}：目录不存在、无权限，或不在项目根目录 ${PROJECTS_ROOT} 内`);
-  return archiveScannedProject(data, scan);
+  return archiveScannedProject(data, scan, { location: { type: 'local', hostId: LOCAL_HOST_ID, hostLabel: LOCAL_HOST_LABEL, rootPath: scan.rootPath } });
 }
 
 function archiveScannedProject(data, scan, options = {}) {
   const sourceRoot = options.sourceRoot || scan.rootPath;
   const sourceLabel = options.sourceLabel || scan.rootPath;
   const fileLabel = candidate => options.fileLabelBase ? `${options.fileLabelBase}/${candidate.relativePath}` : path.join(scan.rootPath, candidate.relativePath);
-  const expectedProjectId = `${options.projectIdPrefix || 'workspace'}-${contentHash(sourceRoot)}`;
-  const existing = data.projects.find(project => workspaceProjectRoot(project) === sourceRoot || project.id === expectedProjectId);
+  const location = options.location || { type: 'local', hostId: LOCAL_HOST_ID, hostLabel: LOCAL_HOST_LABEL, rootPath: sourceRoot };
+  const expectedProjectId = `${options.projectIdPrefix || 'workspace'}-${contentHash(`${location.hostId}\0${sourceRoot}`)}`;
+  const existing = data.projects.find(project => (project.location?.hostId === location.hostId && workspaceProjectRoot(project) === sourceRoot) || (!project.location && workspaceProjectRoot(project) === sourceRoot) || project.id === expectedProjectId);
   const projectId = existing?.id || expectedProjectId;
   const now = new Date().toISOString();
-  const descriptionParts = [scan.packageInfo?.description, `本地项目：${scan.folderName}，已扫描 ${scan.fileCount} 个安全文本文件。`, scan.packageInfo?.scripts?.length ? `可用脚本：${scan.packageInfo.scripts.join(', ')}` : '', scan.runtimeHint ? `运行线索：${scan.runtimeHint}` : ''].filter(Boolean);
+  const descriptionParts = [scan.packageInfo?.description, `${location.type === 'remote' ? '远程项目' : '本地项目'}：${scan.folderName}，已扫描 ${scan.fileCount} 个安全文本文件。`, scan.packageInfo?.scripts?.length ? `可用脚本：${scan.packageInfo.scripts.join(', ')}` : '', scan.runtimeHint ? `运行线索：${scan.runtimeHint}` : ''].filter(Boolean);
   const projectRoot = options.projectRoot !== undefined ? options.projectRoot : scan.rootPath;
-  const project = { ...(existing || {}), id: projectId, name: options.projectName || scan.packageInfo?.name || scan.folderName, description: descriptionParts.join('\n'), color: existing?.color || '#69d8e2', settings: { ...(existing?.settings || {}), projectRoot, workspaceArchiveFingerprint: scan.fingerprint, workspaceArchivedAt: now, ...(options.extraSettings || {}) }, sourceRoot, brainEnabled: true, continuousArchive: true, modelPreference: existing?.modelPreference || '默认', createdAt: existing?.createdAt || now, lastScannedAt: now, scan: { fileCount: scan.fileCount, extensions: scan.extensions, readme: scan.readme, packageInfo: scan.packageInfo, runtimeHint: scan.runtimeHint } };
+  const project = { ...(existing || {}), id: projectId, name: options.projectName || scan.packageInfo?.name || scan.folderName, description: descriptionParts.join('\n'), color: existing?.color || '#69d8e2', settings: { ...(existing?.settings || {}), projectRoot, workspaceArchiveFingerprint: scan.fingerprint, workspaceArchivedAt: now, ...(options.extraSettings || {}) }, sourceRoot, location, brainEnabled: true, continuousArchive: true, modelPreference: existing?.modelPreference || '默认', createdAt: existing?.createdAt || now, lastScannedAt: now, scan: { fileCount: scan.fileCount, extensions: scan.extensions, readme: scan.readme, packageInfo: scan.packageInfo, runtimeHint: scan.runtimeHint } };
   if (existing) data.projects[data.projects.indexOf(existing)] = project; else data.projects.push(project);
   data.notes = data.notes.filter(note => !(note.projectId === projectId && normalizeTags(note.tags).includes('自动归档')));
   const summary = [
     `# 项目档案：${project.name}`,
     '',
     `> 来源：${sourceLabel}`,
+    `> 位置：${location.type === 'remote' ? '远程' : '本地'} · ${location.hostLabel} · ${location.rootPath}`,
     '',
     '## 识别结果',
     `- 扫描范围：${scan.fileCount} 个安全文本文件`,
@@ -1195,13 +1320,14 @@ function archiveScannedProject(data, scan, options = {}) {
     '- 此档案由本地扫描生成；每条来源笔记可追溯到项目文件。',
     '- 重新归档只刷新带“自动归档”标签的记录，不删除人工笔记。'
   ].filter(Boolean).join('\n');
-  const archiveNotes = [{ id: `archive-${Date.now()}-0`, title: `项目档案 · ${project.name}`, kind: '项目背景', category: '项目档案', projectId, tags: ['自动归档', '项目扫描', `项目:${scan.folderName}`], content: summary, createdAt: now, updatedAt: now }];
+  const sourceLocation = { hostId: location.hostId, type: location.type };
+  const archiveNotes = [{ id: `archive-${Date.now()}-0`, title: `项目档案 · ${project.name}`, kind: '项目背景', category: '项目档案', projectId, tags: ['自动归档', '项目扫描', `项目:${scan.folderName}`, `位置:${location.type}`], content: summary, sourceLocation, createdAt: now, updatedAt: now }];
   scan.candidates.forEach((candidate, index) => {
-    const file = { ...candidate, fullPath: path.join(scan.rootPath, candidate.relativePath) };
+    const file = { ...candidate, fullPath: path.join(scan.rootPath, candidate.relativePath), text: scan.fileContents?.get(candidate.relativePath) || '' };
     const text = readWorkspaceText(file);
     if (!text.trim()) return;
     const kind = /^readme/i.test(path.basename(candidate.relativePath)) ? '项目背景' : /(^|\/)(docs?|decision|architecture|design|plan|roadmap)/i.test(candidate.relativePath) ? '研究' : '知识';
-    archiveNotes.push({ id: `archive-${Date.now()}-${index + 1}`, title: `${scan.folderName} · ${candidate.relativePath}`, kind, category: kind === '项目背景' ? '项目档案' : '项目来源', projectId, tags: ['自动归档', `项目:${scan.folderName}`, `类型:${candidate.extension.slice(1) || 'text'}`], content: `# ${candidate.relativePath}\n\n> 来源：${fileLabel(candidate)}\n\n关联档案：[[项目档案 · ${project.name}]]\n\n## 来源摘录\n${text}`, createdAt: now, updatedAt: now });
+    archiveNotes.push({ id: `archive-${Date.now()}-${index + 1}`, title: `${scan.folderName} · ${candidate.relativePath}`, kind, category: kind === '项目背景' ? '项目档案' : '项目来源', projectId, tags: ['自动归档', `项目:${scan.folderName}`, `类型:${candidate.extension.slice(1) || 'text'}`, `位置:${location.type}`], content: `# ${candidate.relativePath}\n\n> 来源：${fileLabel(candidate)}\n\n关联档案：[[项目档案 · ${project.name}]]\n\n## 来源摘录\n${text}`, sourceLocation, createdAt: now, updatedAt: now });
   });
   data.notes.unshift(...archiveNotes);
   archiveNotes.forEach(note => { if (!data.categories.includes(note.category)) data.categories.push(note.category); });
@@ -1647,6 +1773,37 @@ function sanitizeNoteInput(item, index, data, fallbackProjectId, now) {
     updatedAt: item.updatedAt || now
   };
 }
+
+function migrateStoredLocations() {
+  const data = loadData();
+  let migratedProjects = 0;
+  let migratedNotes = 0;
+  let unresolvedLegacyProjects = 0;
+  for (const project of data.projects) {
+    const rootPath = workspaceProjectRoot(project);
+    if (!rootPath || project.location || project.settings?.locationMigration?.status === 'unresolved') continue;
+    const isFilesystemPath = path.isAbsolute(rootPath) || path.posix.isAbsolute(rootPath);
+    if (!isFilesystemPath) {
+      project.settings = { ...(project.settings || {}), locationMigration: { status: 'unresolved', reason: 'legacy_non_filesystem_import_root', rootHint: rootPath } };
+      unresolvedLegacyProjects += 1;
+      continue;
+    }
+    project.location = { type: 'local', hostId: LOCAL_HOST_ID, hostLabel: LOCAL_HOST_LABEL, rootPath };
+    migratedProjects += 1;
+    for (const note of data.notes) {
+      if (note.projectId === project.id && !note.sourceLocation) {
+        note.sourceLocation = { hostId: LOCAL_HOST_ID, type: 'local' };
+        migratedNotes += 1;
+      }
+    }
+  }
+  if (!migratedProjects && !unresolvedLegacyProjects) return;
+  store.saveData(data);
+  store.writeAudit({ tokenId: null, tokenName: 'system', action: 'location_migration', ip: '127.0.0.1', detail: JSON.stringify({ migratedProjects, migratedNotes, unresolvedLegacyProjects, hostId: LOCAL_HOST_ID }) });
+  console.log(`[AI Vault] migrated location metadata for ${migratedProjects} project(s); marked ${unresolvedLegacyProjects} legacy import(s) unresolved`);
+}
+
+migrateStoredLocations();
 
 const DEBUG = process.env.AI_VAULT_DEBUG === '1' || process.env.DEBUG === '1';
 const server = http.createServer(async (req, res) => {
@@ -2284,6 +2441,56 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { sources: status });
     } catch (error) { return sendJson(res, 400, { error: error.message }); }
   }
+  if (pathname === '/api/remote-hosts' && method === 'GET') return sendJson(res, 200, { hosts: loadRemoteHosts() });
+  if (pathname === '/api/remote-hosts' && method === 'POST') {
+    try {
+      const host = normalizeRemoteHost((await parseJsonBody(req))?.host);
+      const hosts = loadRemoteHosts();
+      const existing = hosts.findIndex(item => item.id === host.id);
+      if (existing >= 0) hosts[existing] = host; else hosts.push(host);
+      saveRemoteHosts(hosts);
+      store.writeAudit({ tokenId: authInfo.id, tokenName: authInfo.name, action: 'remote_host_config_save', ip: req.socket.remoteAddress, resourceId: host.id, detail: JSON.stringify({ allowedRoots: host.allowedRoots.length }) });
+      return sendJson(res, 200, { success: true, hosts });
+    } catch (error) { return sendJson(res, 400, { error: error.message || '远程主机配置无效' }); }
+  }
+  if (pathname.startsWith('/api/remote-hosts/') && method === 'DELETE') {
+    const id = decodeURIComponent(pathname.slice('/api/remote-hosts/'.length));
+    const hosts = loadRemoteHosts();
+    const next = hosts.filter(host => host.id !== id);
+    if (next.length === hosts.length) return sendJson(res, 404, { error: '远程主机不存在' });
+    saveRemoteHosts(next);
+    store.writeAudit({ tokenId: authInfo.id, tokenName: authInfo.name, action: 'remote_host_config_delete', ip: req.socket.remoteAddress, resourceId: id });
+    return sendJson(res, 200, { success: true, hosts: next });
+  }
+  if (pathname === '/api/fs/roots' && method === 'GET') return sendJson(res, 200, { roots: listFsRoots() });
+  if (pathname === '/api/fs/browse' && method === 'GET') {
+    try {
+      const result = browseFsSelection(query.rootId, query.subPath);
+      return sendJson(res, 200, { root: result.root, subPath: result.relativePath, directories: result.directories });
+    } catch (error) { return sendJson(res, 400, { error: error.message || '目录浏览失败' }); }
+  }
+  if (pathname === '/api/fs/scan' && method === 'POST') {
+    try {
+      const body = await parseJsonBody(req);
+      const result = scanFsSelection(body?.rootId, body?.subPath);
+      return sendJson(res, 200, { root: result.root, subPath: result.relativePath, scan: result.scan });
+    } catch (error) { return sendJson(res, 400, { error: error.message || '项目扫描失败' }); }
+  }
+  if (pathname === '/api/fs/archive' && method === 'POST') {
+    const t0 = Date.now();
+    try {
+      const body = await parseJsonBody(req);
+      const result = scanFsSelection(body?.rootId, body?.subPath);
+      const location = { type: result.root.type, hostId: result.root.hostId, hostLabel: result.root.hostLabel, rootPath: result.rootPath };
+      const archived = archiveScannedProject(data, result.scan, { location });
+      saveData(data);
+      store.recordUsageEvent({ eventType: 'workspace_archive', source: '/api/fs/archive', success: 1, durationMs: Date.now() - t0, resultCount: archived.imported, projectId: archived.project.id });
+      return sendJson(res, 201, { success: true, ...archived });
+    } catch (error) {
+      store.recordUsageEvent({ eventType: 'workspace_archive', source: '/api/fs/archive', success: 0, durationMs: Date.now() - t0, resultCount: 0, errorCode: classifyGeneralError(error) });
+      return sendJson(res, 400, { error: error.message || '项目归档失败' });
+    }
+  }
   if (pathname === '/api/workspace-projects' && method === 'GET') {
     const listing = listWorkspaceProjects();
     if (listing.error) return sendJson(res, 200, { root: PROJECTS_ROOT, error: listing.error, projects: [] });
@@ -2565,10 +2772,9 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/projects' && method === 'POST') {
     try {
       const body = await parseJsonBody(req);
-      const importRoot = String(body.importRoot || '').slice(0, 240);
-      const existing = importRoot && data.projects.find(project => project.importRoot === importRoot);
-      if (existing) return sendJson(res, 200, { success: true, project: existing, reused: true });
-      const project = { id: `project-${Date.now()}`, name: String(body.name || '未命名项目'), description: String(body.description || ''), color: String(body.color || '#55b8ff'), settings: { ...(body.settings && typeof body.settings === 'object' ? body.settings : {}), ...(importRoot ? { projectRoot: importRoot } : {}) }, importRoot, brainEnabled: true, continuousArchive: false, modelPreference: '默认', createdAt: new Date().toISOString() };
+      if (body.importRoot) return sendJson(res, 400, { error: '目录项目必须通过 /api/fs/browse → /api/fs/scan → /api/fs/archive 导入' });
+      if (body.manual !== true) return sendJson(res, 400, { error: '请先扫描目录；如需不关联目录的项目，请显式传入 manual=true' });
+      const project = { id: `project-${Date.now()}`, name: String(body.name || '未命名项目'), description: String(body.description || ''), color: String(body.color || '#55b8ff'), settings: { ...(body.settings && typeof body.settings === 'object' ? body.settings : {}) }, brainEnabled: true, continuousArchive: false, modelPreference: '默认', createdAt: new Date().toISOString() };
       data.projects.push(project); saveData(data);
       return sendJson(res, 201, { success: true, project });
     } catch { return sendJson(res, 400, { error: 'Invalid JSON' }); }

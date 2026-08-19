@@ -123,6 +123,8 @@ PORT=3000
 NODE_ENV=production
 # 项目库扫描根目录（“扫描项目库”按钮扫描该目录下的子文件夹）；不设置时默认为代码目录的父目录
 AI_VAULT_PROJECTS_ROOT=/opt/ai-vault-projects
+# 可选：项目位置显示为此部署名称；不设置则使用机器 hostname
+AI_VAULT_HOST_LABEL=VPS-01
 ```
 
 **AI_VAULT_PROJECTS_ROOT（项目库扫描）说明**：
@@ -132,6 +134,8 @@ AI_VAULT_PROJECTS_ROOT=/opt/ai-vault-projects
 - 目录不存在或不可读时，`GET /api/workspace-projects` 会返回明确的错误提示（含路径与修复建议），不会静默失败
 - 符号链接：扫描会跳过 symlink（避免循环引用），这是预期行为
 - 路径边界：只能扫描 `AI_VAULT_PROJECTS_ROOT` 下的直接子目录，任何越界路径（`../`、绝对路径）都会被拒绝
+
+**本地/远程位置标识与远程扫描**：首次启动会在应用仓库生成 `.ai-vault-instance-id`，它必须保留在该机器本地、不得随代码复制或提交；项目身份由该实例 ID 与根路径共同决定。若需要从此 VPS 浏览另一台受管主机，在 Web 设置页添加远程主机及白名单根目录；配置写入本机 `vault-remote-hosts.json`。目标需允许 `ssh <target> sudo bash -s` 无交互执行并提供 `node`，且只能浏览已配置根目录。
 
 ### 2.5 配置 systemd 服务
 

@@ -33,6 +33,8 @@ certs/
 
 # Credentials and machine-local configuration
 vault_secrets.json
+.ai-vault-instance-id
+vault-remote-hosts.json
 .vault-token
 .env
 .env.*
