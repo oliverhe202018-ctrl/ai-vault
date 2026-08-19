@@ -12,6 +12,8 @@ WorkingDirectory=@VAULT_ROOT@
 Environment=NODE_ENV=production
 Environment=PORT=@PORT@
 Environment=AI_VAULT_DATA_DIR=@DATA_DIR@
+Environment=AI_VAULT_INSTANCE_ID_FILE=@DATA_DIR@/.ai-vault-instance-id
+Environment=AI_VAULT_REMOTE_HOSTS_FILE=@DATA_DIR@/vault-remote-hosts.json
 # 可选：启用项目库扫描时取消注释并填写实际路径（目录需存在且服务用户可读）
 # Environment=AI_VAULT_PROJECTS_ROOT=/opt/ai-vault-projects
 # 端口占用预检：任何占用（外来进程或残留）都阻断启动，unit 标记失败并在 journal 留痕；不杀任何进程

@@ -135,7 +135,7 @@ AI_VAULT_HOST_LABEL=VPS-01
 - 符号链接：扫描会跳过 symlink（避免循环引用），这是预期行为
 - 路径边界：只能扫描 `AI_VAULT_PROJECTS_ROOT` 下的直接子目录，任何越界路径（`../`、绝对路径）都会被拒绝
 
-**本地/远程位置标识与远程扫描**：首次启动会在应用仓库生成 `.ai-vault-instance-id`，它必须保留在该机器本地、不得随代码复制或提交；项目身份由该实例 ID 与根路径共同决定。若需要从此 VPS 浏览另一台受管主机，在 Web 设置页添加远程主机及白名单根目录；配置写入本机 `vault-remote-hosts.json`。目标需允许 `ssh <target> sudo bash -s` 无交互执行并提供 `node`，且只能浏览已配置根目录。
+**本地/远程位置标识与远程扫描**：首次启动会生成 `.ai-vault-instance-id`，它必须保留在该机器本地、不得随代码复制或提交；项目身份由该实例 ID 与根路径共同决定。普通启动默认保存在应用仓库根；systemd 严格文件系统保护下，安装器会将它和 `vault-remote-hosts.json` 保存到 `AI_VAULT_DATA_DIR`，避免写入只读应用目录。若需要从此 VPS 浏览另一台受管主机，在 Web 设置页添加远程主机及白名单根目录。目标需允许 `ssh <target> sudo bash -s` 无交互执行并提供 `node`，且只能浏览已配置根目录。
 
 ### 2.5 配置 systemd 服务
 
