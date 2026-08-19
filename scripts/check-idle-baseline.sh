@@ -1,7 +1,8 @@
 #!/bin/bash
 # AI Vault idle 提案增长巡检（在 VPS 上执行，输出供基线对比，只读不写）
 # 本地调用（PowerShell；ubuntu 免密 sudo，app 目录 ubuntu 无直接读权限）：
-#   (Get-Content scripts\check-idle-baseline.sh -Raw) -replace "`r","" | ssh ubuntu@175.178.172.254 'sudo bash -s'
+#   VPS 地址经环境变量注入，禁止硬编码入仓库（见 .env.example 的 AI_VAULT_VPS_HOST）
+#   $env:AI_VAULT_VPS_HOST = "<vps-ip>" ; (Get-Content scripts\check-idle-baseline.sh -Raw) -replace "`r","" | ssh ubuntu@$env:AI_VAULT_VPS_HOST 'sudo bash -s'
 set -e
 cd /opt/ai-vault/app
 node -e '

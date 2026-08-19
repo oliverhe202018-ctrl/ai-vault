@@ -1,7 +1,8 @@
 #!/bin/bash
 # 2026-08-16Z 部署：d387f73 session-sync 去重键修复 + /api/health 堆采样 + V8 堆上限 2560（17:37Z OOM 事故缓解）
 # 本地调用（PowerShell；ubuntu 免密 sudo，app 目录 ubuntu 无直接读权限）：
-#   (Get-Content scripts\deploy-oom-mitigation.sh -Raw) -replace "`r","" | ssh ubuntu@175.178.172.254 'sudo bash -s'
+#   VPS 地址经环境变量注入，禁止硬编码入仓库（见 .env.example 的 AI_VAULT_VPS_HOST）
+#   $env:AI_VAULT_VPS_HOST = "<vps-ip>" ; (Get-Content scripts\deploy-oom-mitigation.sh -Raw) -replace "`r","" | ssh ubuntu@$env:AI_VAULT_VPS_HOST 'sudo bash -s'
 set -e
 git config --global --add safe.directory /opt/ai-vault/app
 cd /opt/ai-vault/app
