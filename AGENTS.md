@@ -6,6 +6,7 @@
 2. **证据引用**：只引用 Vault 返回的证据，不要编造不存在的内容
 3. **置信度阈值**：当 `found=false` 或 `confidence < 0.35` 时，明确说"Vault 中没有相关资料"
 4. **显式项目参数**：调用 `search_vault`、`retrieve_evidence`、`get_context_pack`、`save_memory`、`propose_archive` 时，必须显式传入 `project_id="<当前项目ID>"`；统一使用 snake_case 参数名
+5. **VPS/远程主机权威来源**：需要连接、部署或扫描 VPS 时，必须先读取当前实例的 `vault-remote-hosts.json`（systemd 部署则为 `AI_VAULT_DATA_DIR/vault-remote-hosts.json`）。该文件是 SSH 目标、显示名称及允许扫描根路径的唯一真实来源；不得猜测地址、不得依赖旧会话内容、也不得重复向用户索要文件中已有的信息。
 
 ## 数据库写入完整性规则
 
