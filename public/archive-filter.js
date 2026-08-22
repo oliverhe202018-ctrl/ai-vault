@@ -5,7 +5,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   const defaults = {
     allowedExtensions: ['.md', '.txt', '.json', '.yaml', '.yml', '.js', '.jsx', '.ts', '.tsx', '.py', '.html', '.css', '.sql', '.java', '.go', '.rs', '.php', '.vue', '.svelte', '.sh', '.bat'],
-    ignoredDirectories: ['node_modules', '.git', 'dist', 'build', '.next', 'coverage', 'vendor', 'target', '.venv', 'venv', '__pycache__'],
+    ignoredDirectories: ['node_modules', '.git', '.cache', '.npm', '.ssh', 'dist', 'build', '.next', 'coverage', 'vendor', 'target', '.venv', 'venv', '__pycache__'],
     sensitiveFilePattern: '(^|\\.)env($|\\.)|\\.(pem|key|p12|pfx)$',
     maxFileBytes: 180000,
     maxScannedFiles: 1200,
