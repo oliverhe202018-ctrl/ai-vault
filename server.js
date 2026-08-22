@@ -1761,6 +1761,21 @@ function parseMultipartImport(buffer, contentType) {
   return fields;
 }
 
+const VERSIONED_PUBLIC_ASSETS = new Set(['archive-filter.js', 'client-directory-scan.js', 'usage-panel.js']);
+
+function publicAssetVersion(assetName) {
+  if (!VERSIONED_PUBLIC_ASSETS.has(assetName)) return '';
+  try {
+    return crypto.createHash('sha256').update(fs.readFileSync(path.join(PUBLIC_DIR, assetName))).digest('hex').slice(0, 12);
+  } catch {
+    return '';
+  }
+}
+
+function renderVersionedIndex(content) {
+  return content.toString('utf8').replace(/__ASSET_VERSION_([A-Za-z0-9._-]+)__/g, (_marker, assetName) => publicAssetVersion(assetName) || 'unavailable');
+}
+
 function serveStatic(req, res, pathname) {
   if (pathname.startsWith('/api/')) {
     return sendJson(res, 404, { error: 'API route not found', path: pathname });
@@ -1778,19 +1793,25 @@ function serveStatic(req, res, pathname) {
         if (fallbackError) { res.statusCode = 404; return res.end('Not Found'); }
         res.setHeader('Content-Type', mime['.html']);
         res.setHeader('Cache-Control', 'no-store, max-age=0');
-        res.end(fallback);
+        res.end(renderVersionedIndex(fallback));
       });
       return;
     }
     res.setHeader('Content-Type', mime[path.extname(filePath)] || 'application/octet-stream');
-    if (path.extname(filePath) === '.html') {
+    const extension = path.extname(filePath);
+    if (extension === '.html') {
       // .html 保持 no-store：保证重启/发版后前端立即拿到新版本（apiContractVersion 校验依赖此约定）
       res.setHeader('Cache-Control', 'no-store, max-age=0');
+      res.end(renderVersionedIndex(content));
+      return;
     } else {
-      // [C6] 静态资源（.js/.css/.svg）：ETag + no-cache，重复访问走 304 只在变化时重传
+      // 版本化 JS 用内容哈希 URL：可长期缓存且内容变化后 URL 自动变化；其余资源保留 ETag revalidate。
       const etag = `"${crypto.createHash('sha1').update(content).digest('hex')}"`;
       res.setHeader('ETag', etag);
-      res.setHeader('Cache-Control', 'no-cache');
+      const requestedVersion = new URL(req.url, 'http://localhost').searchParams.get('v');
+      const contentVersion = crypto.createHash('sha256').update(content).digest('hex').slice(0, 12);
+      const isVersionedAsset = extension === '.js' && VERSIONED_PUBLIC_ASSETS.has(requested) && requestedVersion === contentVersion;
+      res.setHeader('Cache-Control', isVersionedAsset ? 'public, max-age=31536000, immutable' : 'no-cache');
       if (String(req.headers['if-none-match'] || '') === etag) {
         res.statusCode = 304;
         return res.end();

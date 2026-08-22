@@ -237,6 +237,10 @@ sudo cloudflared tunnel info ai-vault
 切换后，所有 MCP 客户端的 `AI_VAULT_SERVER` 也必须由旧的 `http://<vps-ip>` 更新为
 `https://avv.6543666.xyz` 并重启客户端/插件；否则它们会继续请求已关闭的公网 80 端口。
 
+前端关键脚本采用文件内容 SHA-256 版本 URL（`?v=<hash>`）：HTML 保持 `no-store`，而带正确
+版本的脚本可长期缓存。每次脚本内容变化都会生成新的 URL，因此正常部署不需要手动清理
+Cloudflare 缓存；若页面仍异常，先确认访问到的新 `index.html` 与应用 `/api/health` 版本。
+
 ```bash
 # Tunnel 验证成功后，停用传统反代并关闭公网 Web 入站端口；保留 Caddy 配置作为回滚材料
 sudo systemctl disable --now caddy

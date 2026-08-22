@@ -7,6 +7,8 @@
  * 使用独立临时 DB，不影响 vault.db。
  */
 const assert = require('assert');
+const crypto = require('crypto');
+const fs = require('fs');
 const http = require('http');
 const os = require('os');
 const path = require('path');
@@ -77,7 +79,7 @@ function cleanup() {
     assert.deepStrictEqual(JSON.parse(plain.buffer.toString('utf8')).notes.map(n => n.id), parsed.notes.map(n => n.id), 'plain fallback identical content');
     console.log('  PASS plain fallback without Accept-Encoding');
 
-    // 3) 静态资源 ETag / 304
+    // 3) 静态资源 ETag / 304 + 内容哈希 URL
     const first = await rawRequest('/usage-panel.js');
     assert.strictEqual(first.status, 200);
     assert.ok(first.headers.etag, 'static js has ETag');
@@ -86,7 +88,17 @@ function cleanup() {
     assert.strictEqual(second.status, 304, 'If-None-Match returns 304');
     const html = await rawRequest('/index.html');
     assert.ok(String(html.headers['cache-control']).includes('no-store'), 'index.html keeps no-store');
-    console.log('  PASS static ETag 304 + html no-store');
+    const htmlText = html.buffer.toString('utf8');
+    for (const asset of ['archive-filter.js', 'client-directory-scan.js', 'usage-panel.js']) {
+      const match = htmlText.match(new RegExp(`src="/${asset.replace('.', '\\.') }\\?v=([a-f0-9]{12})"`));
+      assert.ok(match, `${asset} URL contains a 12-character content hash`);
+      const expectedVersion = crypto.createHash('sha256').update(fs.readFileSync(path.join(__dirname, '..', '..', 'public', asset))).digest('hex').slice(0, 12);
+      assert.strictEqual(match[1], expectedVersion, `${asset} URL hash matches its file content`);
+      const versioned = await rawRequest(`/${asset}?v=${match[1]}`);
+      assert.strictEqual(versioned.status, 200);
+      assert.ok(String(versioned.headers['cache-control']).includes('immutable'), `${asset} content-hash URL is immutable`);
+    }
+    console.log('  PASS static ETag 304 + content-hash asset URLs + html no-store');
 
     // 4) summary 过滤 merged_to（mergeNote 要求 target 为 permanent 层，直接走 store 造数）
     const targetId = 'gzip-merge-target';
