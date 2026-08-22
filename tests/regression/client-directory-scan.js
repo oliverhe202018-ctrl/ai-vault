@@ -6,6 +6,10 @@ function file(name, bytes = 10) {
   return { kind: 'file', async getFile() { return { name, size: bytes, lastModified: 0 }; } };
 }
 
+function unreadableFile(error = new Error('NoModificationAllowedError')) {
+  return { kind: 'file', async getFile() { throw error; } };
+}
+
 function directory(entries, onRead) {
   return {
     kind: 'directory',
@@ -41,7 +45,20 @@ function scanOptions(overrides = {}) {
   assert.equal(ignoredReads, 0);
   assert.deepEqual(result.files.map(item => item.relativePath).sort(), ['README.md', 'src/app.js']);
   assert.equal(result.stats.ignoredDirectories, 2);
+  assert.equal(result.stats.skippedIgnoredDirs, 2, 'ignored directories must have their own explicit counter');
   assert.equal(result.stats.entries, 5, 'ignored directory contents must not contribute to traversal work');
+
+  const resilientRoot = directory([
+    ['good.js', file('good.js')],
+    ['onedrive-placeholder.js', unreadableFile(Object.assign(new Error('The file is not available locally'), { name: 'NoModificationAllowedError' }))],
+    ['restricted', directory([], () => { throw new Error('directory entries are unavailable'); })],
+    ['still-readable', directory([['after-error.js', file('after-error.js')]])]
+  ]);
+  const resilient = await walkDirectory(resilientRoot, scanOptions());
+  assert.deepEqual(resilient.files.map(item => item.relativePath).sort(), ['good.js', 'still-readable/after-error.js']);
+  assert.equal(resilient.stats.skippedUnreadable, 2, 'unreadable files and directories must be counted separately from ignored directories');
+  assert.equal(resilient.stats.ignoredDirectories, 0);
+  assert.equal(resilient.stopped, false, 'an unreadable entry must not be reported as a max-files early stop');
 
   let remainingReads = 0;
   const cappedRoot = directory([
