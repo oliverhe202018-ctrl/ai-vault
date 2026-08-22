@@ -24,9 +24,9 @@
 
 ### 网络要求
 
-- 公网 IP 地址
-- 开放端口：22（SSH）、80（HTTP）、443（HTTPS，可选）
-- 域名（可选，用于 HTTPS）
+- 公网 IP 地址或 Cloudflare Tunnel 的出站网络能力
+- SSH 管理端口：22；若使用传统 Caddy 公网反代，还需 80/443
+- 域名（可选；使用 Cloudflare Tunnel 时必须由 Cloudflare 托管 DNS）
 
 ---
 
@@ -157,6 +157,9 @@ sudo cat /opt/ai-vault/data/.vault-token
 
 ### 2.6 配置 Caddy 反向代理
 
+> 这是传统的直接公网暴露方式。若使用下节的 Cloudflare Tunnel，请不要同时让 Caddy
+> 监听公网 80/443；Tunnel 已直接回源到 `127.0.0.1:3000`。
+
 ```bash
 # 安装 Caddy
 sudo apt install -y debian-keyring debian-archive-keyring apt-transport-https curl
@@ -173,22 +176,101 @@ sudo systemctl reload caddy
 curl http://localhost:80/api/health
 ```
 
+### 2.6.1 Cloudflare Tunnel（推荐用于仅出站公开 HTTPS）
+
+此方案将浏览器的 HTTPS 请求交给 Cloudflare，再由 VPS 上的 `cloudflared` 通过**出站**
+连接回源到 `127.0.0.1:3000`。AI Vault 不暴露 80/443 入站端口，浏览器可获得安全上下文，
+从而使用 `showDirectoryPicker()`。
+
+前置条件：域名已添加到 Cloudflare 并使用 Cloudflare Nameserver；VPS 能出站连接
+Cloudflare（通常为 TCP/UDP 7844）。公开 DNS 记录必须保持 Cloudflare 代理状态（橙色云朵）。
+不要保留指向 VPS IP 的同名 A/AAAA 记录，也不要将 Tunnel CNAME 改为灰云。
+
+```bash
+# 安装 cloudflared（Ubuntu/Debian）
+sudo install -d -m 0755 /usr/share/keyrings
+curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg \
+  | sudo tee /usr/share/keyrings/cloudflare-main.gpg >/dev/null
+echo 'deb [signed-by=/usr/share/keyrings/cloudflare-main.gpg] https://pkg.cloudflare.com/cloudflared any main' \
+  | sudo tee /etc/apt/sources.list.d/cloudflared.list >/dev/null
+sudo apt-get update && sudo apt-get install -y cloudflared
+
+# 该命令会给出一次性浏览器授权链接；用域名所在的 Cloudflare 账户完成授权
+sudo cloudflared tunnel login
+
+# 创建后记录输出的 UUID；凭证文件必须保密且不可提交到 Git
+sudo cloudflared tunnel create ai-vault
+```
+
+创建 `/etc/cloudflared/config.yml`（替换 `<tunnel-id>`；实际凭证默认位于
+`/root/.cloudflared/<tunnel-id>.json`）：
+
+```yaml
+tunnel: <tunnel-id>
+credentials-file: /root/.cloudflared/<tunnel-id>.json
+
+ingress:
+  - hostname: avv.6543666.xyz
+    service: http://127.0.0.1:3000
+  - service: http_status:404
+```
+
+```bash
+sudo chmod 600 /etc/cloudflared/config.yml
+sudo cloudflared --config /etc/cloudflared/config.yml tunnel ingress validate
+
+# 第一次创建记录；若迁移同名 A/AAAA 记录，先确认名称无误后加 --overwrite-dns
+sudo cloudflared tunnel route dns ai-vault avv.6543666.xyz
+# sudo cloudflared tunnel route dns --overwrite-dns ai-vault avv.6543666.xyz
+
+# 安装并启动常驻服务（显式传 config，避免 sudo 使用错误的 HOME）
+sudo cloudflared --config /etc/cloudflared/config.yml service install
+sudo systemctl enable --now cloudflared
+sudo systemctl status cloudflared
+sudo cloudflared tunnel info ai-vault
+```
+
+在 Cloudflare 控制台中，将 SSL/TLS 加密模式设为 **Full**（不要使用 Flexible），并启用
+**Always Use HTTPS**。先用 `curl https://avv.6543666.xyz/api/health` 验证成功，才执行下面的
+切换；`GET /api/health` 预期返回 JSON，`HEAD` 可能因应用认证策略返回 401。
+
+切换后，所有 MCP 客户端的 `AI_VAULT_SERVER` 也必须由旧的 `http://<vps-ip>` 更新为
+`https://avv.6543666.xyz` 并重启客户端/插件；否则它们会继续请求已关闭的公网 80 端口。
+
+```bash
+# Tunnel 验证成功后，停用传统反代并关闭公网 Web 入站端口；保留 Caddy 配置作为回滚材料
+sudo systemctl disable --now caddy
+sudo ufw delete allow 80/tcp
+sudo ufw delete allow 443/tcp
+sudo ufw status numbered
+```
+
+回滚：重新放行 80/443 并 `sudo systemctl enable --now caddy`，然后在 Cloudflare DNS 中恢复
+原记录。不要删除 `/root/.cloudflared/<tunnel-id>.json` 或 Tunnel，除非明确要吊销该连接。
+
+排查命令：`sudo systemctl status cloudflared`、`sudo journalctl -u cloudflared -n 100 --no-pager`、
+`sudo cloudflared tunnel info ai-vault`。常见原因是凭证文件权限错误、`config.yml` 缩进或
+hostname 不匹配、Tunnel DNS 记录被改回 A 记录/灰云、或 VPS 无法出站到 Cloudflare。
+
 ### 2.7 配置防火墙
 
 ```bash
 # 启用 UFW
 sudo ufw enable
 
-# 开放必要端口
-sudo ufw allow 22/tcp   # SSH
-sudo ufw allow 80/tcp   # HTTP
-sudo ufw allow 443/tcp  # HTTPS（可选）
+# Cloudflare Tunnel：仅开放 SSH；cloudflared 使用出站连接
+sudo ufw allow 22/tcp
+
+# 只有传统 Caddy 公网反代才需要：
+# sudo ufw allow 80/tcp
+# sudo ufw allow 443/tcp
 
 # 查看状态
 sudo ufw status
 ```
 
-**注意**：如果使用腾讯云/阿里云等云服务商，还需要在**云控制台的安全组**中开放 80/443 端口。
+**注意**：传统 Caddy 模式还需在云服务商安全组开放 80/443。Cloudflare Tunnel 模式不需要
+这些入站规则，但必须允许 VPS 的出站连接。
 
 ### 2.8 配置日志轮转
 
@@ -297,7 +379,8 @@ services:
 
 ### 3.3 配置反向代理
 
-参考 [2.6 配置 Caddy 反向代理](#26-配置-caddy-反向代理)。
+传统公网反代参考 [2.6 配置 Caddy 反向代理](#26-配置-caddy-反向代理)；仅出站 HTTPS
+公开参考 [2.6.1 Cloudflare Tunnel](#261-cloudflare-tunnel推荐用于仅出站公开-https)。
 
 ---
 
@@ -306,8 +389,11 @@ services:
 ### 4.1 健康检查
 
 ```bash
-# 通过 Caddy（端口 80）
-curl http://your-vps-ip/api/health
+# Cloudflare Tunnel（生产 HTTPS）
+curl https://avv.6543666.xyz/api/health
+
+# 传统 Caddy 公网反代（端口 80）
+# curl http://your-vps-ip/api/health
 
 # 直接访问（端口 3000，仅本机）
 curl http://127.0.0.1:3000/api/health
@@ -342,11 +428,11 @@ sudo tail -f /opt/ai-vault/logs/ai-vault-error.log
 # 获取 token
 TOKEN=$(sudo cat /opt/ai-vault/data/.vault-token)
 
-# 列出项目
-curl -H "x-vault-token: $TOKEN" http://your-vps-ip/api/projects
+# 列出项目（Tunnel 模式使用 HTTPS 域名）
+curl -H "x-vault-token: $TOKEN" https://avv.6543666.xyz/api/projects
 
 # 搜索笔记
-curl -H "x-vault-token: $TOKEN" "http://your-vps-ip/api/retrieve?q=test&project_id=personal-vault"
+curl -H "x-vault-token: $TOKEN" "https://avv.6543666.xyz/api/retrieve?q=test&project_id=personal-vault"
 ```
 
 ---
@@ -372,12 +458,16 @@ npm rebuild sharp --prefix node_modules/@xenova/transformers
 
 ### Q3: 80 端口无法访问
 
-**原因**：云服务商安全组未开放端口。
+**传统 Caddy 模式原因**：云服务商安全组未开放端口。
 
 **解决**：在云控制台的安全组中添加入站规则：
 - 协议：TCP
 - 端口：80
 - 来源：0.0.0.0/0
+
+**Cloudflare Tunnel 模式**：80/443 本来就不应开放。检查 `cloudflared` 是否 active、域名记录是否
+仍为橙云的 Tunnel CNAME，以及 VPS 是否可出站访问 Cloudflare；详见
+[2.6.1 Cloudflare Tunnel](#261-cloudflare-tunnel推荐用于仅出站公开-https)。
 
 ### Q4: Token 认证失败（401）
 
@@ -588,7 +678,8 @@ ps aux | grep ai-vault
 
 ### 10.1 防火墙
 
-- 仅开放必要端口（22/80/443）
+- Cloudflare Tunnel 模式仅开放 SSH（22）；不开放 80/443 入站
+- 传统 Caddy 公网反代才开放 80/443
 - 使用 UFW 或 iptables 限制来源 IP
 
 ### 10.2 SSH
@@ -601,7 +692,8 @@ ps aux | grep ai-vault
 
 - 定期更新 Token
 - 限制 API 访问频率
-- 启用 HTTPS（通过 Caddy 自动管理证书）
+- 对外访问必须使用 HTTPS：可由 Caddy 管理证书，或由 Cloudflare Tunnel 提供边缘 HTTPS
+- Cloudflare Tunnel 模式在控制台启用 Always Use HTTPS，保证浏览器目录选择 API 的安全上下文
 
 ---
 
@@ -628,9 +720,10 @@ ps aux | grep ai-vault
 | 端口 | 服务 | 说明 |
 |------|------|------|
 | 22 | SSH | 远程管理 |
-| 80 | Caddy | HTTP 反向代理 |
-| 443 | Caddy | HTTPS（可选） |
+| 80 | Caddy（传统模式） | Cloudflare Tunnel 模式不监听、不放行 |
+| 443 | Caddy（传统模式） | Cloudflare Tunnel 模式不监听、不放行 |
 | 3000 | AI Vault | 应用服务（仅本机访问） |
+| 7844（出站） | cloudflared | 到 Cloudflare 边缘的 Tunnel 连接；非入站端口 |
 
 ### C. 用户说明
 
@@ -642,5 +735,5 @@ ps aux | grep ai-vault
 
 ---
 
-**最后更新**：2026-08-15  
+**最后更新**：2026-08-23
 **维护者**：AI Vault Team
