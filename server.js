@@ -93,11 +93,15 @@ function loadLocalHostId() {
 
 const LOCAL_HOST_ID = loadLocalHostId();
 const LOCAL_HOST_LABEL = String(process.env.AI_VAULT_HOST_LABEL || os.hostname()).trim().slice(0, 120) || os.hostname();
-const ARCHIVE_ALLOWED_EXTENSIONS = new Set(['.md', '.txt', '.json', '.yaml', '.yml', '.js', '.jsx', '.ts', '.tsx', '.py', '.html', '.css', '.sql', '.java', '.go', '.rs', '.php', '.vue', '.svelte', '.sh', '.bat']);
-const ARCHIVE_IGNORED_DIRECTORIES = new Set(['node_modules', '.git', 'dist', 'build', '.next', 'coverage', 'vendor', 'target', '.venv', 'venv', '__pycache__']);
-const ARCHIVE_MAX_FILE_BYTES = 180000;
-const ARCHIVE_MAX_SCANNED_FILES = 1200;
-const ARCHIVE_MAX_NOTES = 36;
+const archiveFilter = require('./public/archive-filter.js');
+const ARCHIVE_FILTER_CONFIG = archiveFilter.publicConfig();
+const ARCHIVE_ALLOWED_EXTENSIONS = new Set(ARCHIVE_FILTER_CONFIG.allowedExtensions);
+const ARCHIVE_IGNORED_DIRECTORIES = new Set(ARCHIVE_FILTER_CONFIG.ignoredDirectories);
+const ARCHIVE_MAX_FILE_BYTES = ARCHIVE_FILTER_CONFIG.maxFileBytes;
+const ARCHIVE_MAX_SCANNED_FILES = ARCHIVE_FILTER_CONFIG.maxScannedFiles;
+const ARCHIVE_MAX_NOTES = ARCHIVE_FILTER_CONFIG.maxNotes;
+const ARCHIVE_MAX_CLIENT_REQUEST_BYTES = 8 * 1024 * 1024;
+const ARCHIVE_MAX_CLIENT_UPLOAD_BYTES = 3 * 1024 * 1024;
 // [P3-T2] TLS 配置：环境变量指向证书；未配置时保持 HTTP 绑 127.0.0.1，配置后可绑 0.0.0.0
 const TLS_CERT = process.env.AI_VAULT_TLS_CERT || '';
 const TLS_KEY = process.env.AI_VAULT_TLS_KEY || '';
@@ -1101,10 +1105,10 @@ function walkWorkspaceProject(rootPath) {
       }
       if (!entry.isFile()) return;
       const extension = path.extname(entry.name).toLowerCase();
-      if (!ARCHIVE_ALLOWED_EXTENSIONS.has(extension) || /(^|\.)env($|\.)|\.(pem|key|p12|pfx)$/i.test(entry.name)) return;
       try {
         const stat = fs.statSync(fullPath);
-        if (stat.size <= ARCHIVE_MAX_FILE_BYTES) files.push({ fullPath, relativePath: path.relative(rootPath, fullPath).replace(/\\/g, '/'), extension, bytes: stat.size, modifiedAt: stat.mtime.toISOString() });
+        const file = { fullPath, relativePath: path.relative(rootPath, fullPath).replace(/\\/g, '/'), extension, bytes: stat.size, modifiedAt: stat.mtime.toISOString() };
+        if (archiveFilter.isArchivableFile(file, ARCHIVE_FILTER_CONFIG)) files.push(file);
       } catch {}
     });
   };
@@ -1118,11 +1122,39 @@ function readWorkspaceText(file) {
 }
 
 function isArchivableScannedFile(file) {
-  const relativePath = String(file?.relativePath || '').replace(/\\/g, '/');
-  const parts = relativePath.split('/');
-  const name = parts.at(-1) || '';
-  const extension = path.extname(name).toLowerCase();
-  return relativePath && !parts.some(part => ARCHIVE_IGNORED_DIRECTORIES.has(part.toLowerCase())) && ARCHIVE_ALLOWED_EXTENSIONS.has(extension) && !/(^|\.)env($|\.)|\.(pem|key|p12|pfx)$/i.test(name) && Number(file.bytes || 0) <= ARCHIVE_MAX_FILE_BYTES;
+  return archiveFilter.isArchivableFile(file, ARCHIVE_FILTER_CONFIG);
+}
+
+function archiveLocationLabel(type) {
+  if (type === 'remote') return '远程';
+  if (type === 'client-local') return '浏览器本地';
+  return '本地';
+}
+
+function normaliseClientLocalFiles(rawFiles) {
+  if (!Array.isArray(rawFiles) || !rawFiles.length) throw new Error('请选择至少一个安全文本文件');
+  if (rawFiles.length > ARCHIVE_MAX_SCANNED_FILES) throw new Error(`单次最多上传 ${ARCHIVE_MAX_SCANNED_FILES} 个文件`);
+  const paths = new Set();
+  return rawFiles.map((input, index) => {
+    const relativePath = archiveFilter.normaliseRelativePath(input?.relativePath);
+    if (!archiveFilter.isSafeRelativePath(input?.relativePath)) throw new Error(`文件路径无效：第 ${index + 1} 项`);
+    if (paths.has(relativePath.toLowerCase())) throw new Error(`上传文件路径重复：${relativePath}`);
+    paths.add(relativePath.toLowerCase());
+    if (typeof input?.content !== 'string') throw new Error(`文件内容无效：${relativePath}`);
+    const bytes = Buffer.byteLength(input.content, 'utf8');
+    if (Number(input.bytes) !== bytes) throw new Error(`文件大小校验失败：${relativePath}`);
+    const file = { relativePath, extension: archiveFilter.extensionFor(relativePath), bytes, modifiedAt: input.modifiedAt, text: input.content.replace(/\0/g, '').slice(0, 30000) };
+    if (!isArchivableScannedFile(file)) throw new Error(`文件不符合安全归档规则：${relativePath}`);
+    return file;
+  });
+}
+
+function clientLocalLocation(input, folderName) {
+  const hostId = String(input?.hostId || '').trim();
+  const hostLabel = String(input?.hostLabel || '我的电脑').trim().slice(0, 120);
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(hostId)) throw new Error('浏览器本地标识无效，请刷新页面后重试');
+  if (!hostLabel) throw new Error('请填写客户端设备标签');
+  return { type: 'client-local', hostId, hostLabel, rootPath: folderName };
 }
 
 function workspaceProjectFingerprint(files) {
@@ -1297,16 +1329,16 @@ function archiveScannedProject(data, scan, options = {}) {
   const existing = data.projects.find(project => (project.location?.hostId === location.hostId && workspaceProjectRoot(project) === sourceRoot) || (!project.location && workspaceProjectRoot(project) === sourceRoot) || project.id === expectedProjectId);
   const projectId = existing?.id || expectedProjectId;
   const now = new Date().toISOString();
-  const descriptionParts = [scan.packageInfo?.description, `${location.type === 'remote' ? '远程项目' : '本地项目'}：${scan.folderName}，已扫描 ${scan.fileCount} 个安全文本文件。`, scan.packageInfo?.scripts?.length ? `可用脚本：${scan.packageInfo.scripts.join(', ')}` : '', scan.runtimeHint ? `运行线索：${scan.runtimeHint}` : ''].filter(Boolean);
+  const descriptionParts = [scan.packageInfo?.description, `${archiveLocationLabel(location.type)}项目：${scan.folderName}，已扫描 ${scan.fileCount} 个安全文本文件。`, scan.packageInfo?.scripts?.length ? `可用脚本：${scan.packageInfo.scripts.join(', ')}` : '', scan.runtimeHint ? `运行线索：${scan.runtimeHint}` : '', location.type === 'client-local' ? '重新同步时需在浏览器中重新选择此文件夹。' : ''].filter(Boolean);
   const projectRoot = options.projectRoot !== undefined ? options.projectRoot : scan.rootPath;
-  const project = { ...(existing || {}), id: projectId, name: options.projectName || scan.packageInfo?.name || scan.folderName, description: descriptionParts.join('\n'), color: existing?.color || '#69d8e2', settings: { ...(existing?.settings || {}), projectRoot, workspaceArchiveFingerprint: scan.fingerprint, workspaceArchivedAt: now, ...(options.extraSettings || {}) }, sourceRoot, location, brainEnabled: true, continuousArchive: true, modelPreference: existing?.modelPreference || '默认', createdAt: existing?.createdAt || now, lastScannedAt: now, scan: { fileCount: scan.fileCount, extensions: scan.extensions, readme: scan.readme, packageInfo: scan.packageInfo, runtimeHint: scan.runtimeHint } };
+  const project = { ...(existing || {}), id: projectId, name: options.projectName || scan.packageInfo?.name || scan.folderName, description: descriptionParts.join('\n'), color: existing?.color || '#69d8e2', settings: { ...(existing?.settings || {}), projectRoot, workspaceArchiveFingerprint: scan.fingerprint, workspaceArchivedAt: now, ...(options.extraSettings || {}) }, sourceRoot, location, brainEnabled: true, continuousArchive: options.continuousArchive ?? true, modelPreference: existing?.modelPreference || '默认', createdAt: existing?.createdAt || now, lastScannedAt: now, scan: { fileCount: scan.fileCount, extensions: scan.extensions, readme: scan.readme, packageInfo: scan.packageInfo, runtimeHint: scan.runtimeHint } };
   if (existing) data.projects[data.projects.indexOf(existing)] = project; else data.projects.push(project);
   data.notes = data.notes.filter(note => !(note.projectId === projectId && normalizeTags(note.tags).includes('自动归档')));
   const summary = [
     `# 项目档案：${project.name}`,
     '',
     `> 来源：${sourceLabel}`,
-    `> 位置：${location.type === 'remote' ? '远程' : '本地'} · ${location.hostLabel} · ${location.rootPath}`,
+    `> 位置：${archiveLocationLabel(location.type)} · ${location.hostLabel} · ${location.rootPath}`,
     '',
     '## 识别结果',
     `- 扫描范围：${scan.fileCount} 个安全文本文件`,
@@ -1317,8 +1349,8 @@ function archiveScannedProject(data, scan, options = {}) {
     scan.packageInfo?.dependencies?.length ? `- 依赖摘要：${scan.packageInfo.dependencies.join('、')}` : '',
     '',
     '## 归档原则',
-    '- 此档案由本地扫描生成；每条来源笔记可追溯到项目文件。',
-    '- 重新归档只刷新带“自动归档”标签的记录，不删除人工笔记。'
+    `- 此档案由${archiveLocationLabel(location.type)}扫描生成；每条来源笔记可追溯到项目文件。`,
+    location.type === 'client-local' ? '- 该位置无法由服务端重新读取；重新同步时需要在浏览器中重新选择文件夹。' : '- 重新归档只刷新带“自动归档”标签的记录，不删除人工笔记。'
   ].filter(Boolean).join('\n');
   const sourceLocation = { hostId: location.hostId, type: location.type };
   const archiveNotes = [{ id: `archive-${Date.now()}-0`, title: `项目档案 · ${project.name}`, kind: '项目背景', category: '项目档案', projectId, tags: ['自动归档', '项目扫描', `项目:${scan.folderName}`, `位置:${location.type}`], content: summary, sourceLocation, createdAt: now, updatedAt: now }];
@@ -1672,14 +1704,28 @@ function buildSystemOverview(data, projectId) {
   };
 }
 
-function parseJsonBody(req) {
+function parseJsonBody(req, maxBytes = 8 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     let body = '';
-    req.on('data', chunk => { body += chunk; });
+    let total = 0;
+    let failed = false;
+    req.on('data', chunk => {
+      if (failed) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        failed = true;
+        reject(new Error('请求体过大'));
+        req.destroy();
+        return;
+      }
+      body += chunk;
+    });
     req.on('end', () => {
+      if (failed) return;
       if (!body) return resolve({});
       try { resolve(JSON.parse(body)); } catch { reject(new Error('Invalid JSON')); }
     });
+    req.on('error', error => { if (!failed) reject(error); });
   });
 }
 function parseRawBody(req, maxBytes = 8 * 1024 * 1024) {
@@ -2463,6 +2509,7 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { success: true, hosts: next });
   }
   if (pathname === '/api/fs/roots' && method === 'GET') return sendJson(res, 200, { roots: listFsRoots() });
+  if (pathname === '/api/archive-config' && method === 'GET') return sendJson(res, 200, { ...ARCHIVE_FILTER_CONFIG, maxClientUploadBytes: ARCHIVE_MAX_CLIENT_UPLOAD_BYTES });
   if (pathname === '/api/fs/browse' && method === 'GET') {
     try {
       const result = browseFsSelection(query.rootId, query.subPath);
@@ -2489,6 +2536,27 @@ const server = http.createServer(async (req, res) => {
     } catch (error) {
       store.recordUsageEvent({ eventType: 'workspace_archive', source: '/api/fs/archive', success: 0, durationMs: Date.now() - t0, resultCount: 0, errorCode: classifyGeneralError(error) });
       return sendJson(res, 400, { error: error.message || '项目归档失败' });
+    }
+  }
+  if (pathname === '/api/fs/scan-client' && method === 'POST') {
+    const t0 = Date.now();
+    try {
+      const body = await parseJsonBody(req, ARCHIVE_MAX_CLIENT_REQUEST_BYTES);
+      const folderName = String(body?.folderName || '').trim().replace(/[\\/]+/g, ' ').slice(0, 120);
+      if (!folderName || folderName.includes('\0')) throw new Error('请填写有效的文件夹名称');
+      const files = normaliseClientLocalFiles(body?.files);
+      const uploadedBytes = files.reduce((total, file) => total + file.bytes, 0);
+      if (uploadedBytes > ARCHIVE_MAX_CLIENT_UPLOAD_BYTES) throw new Error(`上传内容超过 ${Math.floor(ARCHIVE_MAX_CLIENT_UPLOAD_BYTES / 1024 / 1024)} MB 限制`);
+      const location = clientLocalLocation(body?.client, folderName);
+      const scan = projectScanFromFiles(folderName, folderName, files);
+      const archived = archiveScannedProject(data, scan, { location, sourceRoot: `browser:${location.hostId}:${folderName}`, projectRoot: `browser:${folderName}`, fileLabelBase: `browser-local:${folderName}`, continuousArchive: false });
+      saveData(data);
+      store.recordUsageEvent({ eventType: 'workspace_archive', source: '/api/fs/scan-client', success: 1, durationMs: Date.now() - t0, resultCount: archived.imported, projectId: archived.project.id });
+      store.writeAudit({ tokenId: authInfo.id, tokenName: authInfo.name, action: 'client_local_workspace_archive', ip: req.socket.remoteAddress, resourceId: archived.project.id, detail: JSON.stringify({ fileCount: files.length, uploadedBytes, hostId: location.hostId }) });
+      return sendJson(res, 201, { success: true, ...archived });
+    } catch (error) {
+      store.recordUsageEvent({ eventType: 'workspace_archive', source: '/api/fs/scan-client', success: 0, durationMs: Date.now() - t0, resultCount: 0, errorCode: classifyGeneralError(error) });
+      return sendJson(res, 400, { error: error.message || '浏览器本地文件夹归档失败' });
     }
   }
   if (pathname === '/api/workspace-projects' && method === 'GET') {

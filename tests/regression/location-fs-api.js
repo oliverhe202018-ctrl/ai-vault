@@ -3,6 +3,7 @@ const fs = require('fs');
 const http = require('http');
 const os = require('os');
 const path = require('path');
+const archiveFilter = require('../../public/archive-filter.js');
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-vault-location-api-'));
 const localRoot = path.join(root, 'projects');
@@ -110,7 +111,49 @@ async function run() {
 
   response = await request('GET', '/api/fs/browse?rootId=remote%3Aremote-a%3A0&subPath=..');
   assert.equal(response.status, 400);
-  console.log('PASS location/fs API migration, remote filtering, whitelist and host identity');
+
+  response = await request('GET', '/api/archive-config');
+  assert.equal(response.status, 200);
+  const browserCases = [
+    [{ relativePath: 'README.md', bytes: 20 }, true],
+    [{ relativePath: '.env', bytes: 20 }, false],
+    [{ relativePath: 'node_modules/x.js', bytes: 20 }, false],
+    [{ relativePath: '../escape.js', bytes: 20 }, false],
+    [{ relativePath: 'keys/server.pem', bytes: 20 }, false]
+  ];
+  for (const [file, expected] of browserCases) assert.equal(archiveFilter.isArchivableFile(file, response.body), expected, file.relativePath);
+
+  const client = { hostId: '4e7e1247-2072-4c4c-9c0d-2f1de5b6d88e', hostLabel: 'Test Laptop' };
+  const pickedFiles = [
+    { relativePath: 'README.md', content: '# Browser sample\n', bytes: Buffer.byteLength('# Browser sample\n'), extension: '.md', modifiedAt: '2026-01-01T00:00:00.000Z' },
+    { relativePath: '.env', content: 'SECRET=never-upload', bytes: Buffer.byteLength('SECRET=never-upload'), extension: '', modifiedAt: '2026-01-01T00:00:00.000Z' },
+    { relativePath: 'node_modules/x.js', content: 'blocked', bytes: Buffer.byteLength('blocked'), extension: '.js', modifiedAt: '2026-01-01T00:00:00.000Z' }
+  ];
+  const browserFiltered = pickedFiles.filter(file => archiveFilter.isArchivableFile(file, response.body));
+  assert.deepEqual(browserFiltered.map(file => file.relativePath), ['README.md']);
+  response = await request('POST', '/api/fs/scan-client', { folderName: 'browser-sample', client, files: browserFiltered });
+  assert.equal(response.status, 201, JSON.stringify(response.body));
+  assert.equal(response.body.project.location.type, 'client-local');
+  assert.equal(response.body.project.location.hostId, client.hostId);
+  assert.equal(response.body.project.continuousArchive, false);
+  assert.equal(store.loadData().notes.filter(note => note.projectId === response.body.project.id).every(note => note.sourceLocation?.type === 'client-local' && note.sourceLocation?.hostId === client.hostId), true);
+
+  response = await request('POST', '/api/fs/scan-client', { folderName: 'mixed-malicious-upload', client, files: pickedFiles });
+  assert.equal(response.status, 400, '同一 HTTP 上传中的 .env 和 node_modules 必须使请求整体失败');
+  assert.equal(store.loadData().projects.some(project => project.name === 'mixed-malicious-upload'), false);
+
+  const invalidClientFile = async relativePath => request('POST', '/api/fs/scan-client', { folderName: 'invalid', client, files: [{ relativePath, content: 'x', bytes: 1, extension: '.js' }] });
+  response = await invalidClientFile('../escape.js');
+  assert.equal(response.status, 400);
+  response = await invalidClientFile('.env');
+  assert.equal(response.status, 400);
+  response = await invalidClientFile('keys/private.key');
+  assert.equal(response.status, 400);
+  response = await request('POST', '/api/fs/scan-client', { folderName: 'too-many', client, files: Array.from({ length: 1201 }, (_, index) => ({ relativePath: `src/${index}.txt`, content: 'x', bytes: 1, extension: '.txt' })) });
+  assert.equal(response.status, 400);
+  response = await request('POST', '/api/fs/scan-client', { folderName: 'too-large', client, files: [{ relativePath: 'huge.txt', content: 'x'.repeat(180001), bytes: 180001, extension: '.txt' }] });
+  assert.equal(response.status, 400);
+  console.log('PASS location/fs API migration, remote filtering, client-local upload validation and host identity');
 }
 
 run().catch(error => { console.error(error.stack || error); process.exitCode = 1; }).finally(() => {
