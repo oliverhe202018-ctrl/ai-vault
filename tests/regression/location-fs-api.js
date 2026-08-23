@@ -168,6 +168,18 @@ async function run() {
   assert.equal(response.body.project.location.hostId, client.hostId);
   assert.equal(response.body.project.continuousArchive, false);
   assert.equal(store.loadData().notes.filter(note => note.projectId === response.body.project.id).every(note => note.sourceLocation?.type === 'client-local' && note.sourceLocation?.hostId === client.hostId), true);
+  assert.deepEqual(response.body.archivedFiles.map(file => file.relativePath), ['README.md'], 'client-local response declares only candidates that created source notes');
+  assert.ok(response.body.archivedFiles[0].noteId && response.body.archivedFiles[0].hash, 'archived file response has a note id and content hash');
+
+  response = await request('POST', '/api/fs/scan-client', {
+    folderName: 'browser-sample',
+    client,
+    files: [{ relativePath: 'docs/new-guide.md', content: '# New guide\n', bytes: Buffer.byteLength('# New guide\n'), extension: '.md' }]
+  });
+  assert.equal(response.status, 201, JSON.stringify(response.body));
+  const incrementalTitles = store.loadData().notes.filter(note => note.projectId === response.body.project.id).map(note => note.title);
+  assert.ok(incrementalTitles.some(title => title.endsWith(' · README.md')), 'incremental client-local archive retains earlier source notes');
+  assert.ok(incrementalTitles.some(title => title.endsWith(' · docs/new-guide.md')), 'incremental client-local archive adds newly selected source notes');
 
   // A stale browser can report JavaScript string.length for a UTF-8 Markdown file.
   // Content is valid, so metadata must not turn this file (or the following README)
@@ -199,6 +211,14 @@ async function run() {
   assert.equal(response.status, 400);
   response = await request('POST', '/api/fs/scan-client', { folderName: 'too-large', client, files: [{ relativePath: 'huge.txt', content: 'x'.repeat(180001), bytes: 180001, extension: '.txt' }] });
   assert.equal(response.status, 400);
+  const curationCandidates = Array.from({ length: 40 }, (_, index) => {
+    const content = `// curation candidate ${index}\n`;
+    return { relativePath: `src/curation-${String(index).padStart(2, '0')}.js`, content, bytes: Buffer.byteLength(content), extension: '.js' };
+  });
+  response = await request('POST', '/api/fs/scan-client', { folderName: 'curation-selection', client, files: curationCandidates });
+  assert.equal(response.status, 201, JSON.stringify(response.body));
+  assert.equal(response.body.archivedFiles.length, response.body.scan.candidates.length, 'only the curation-selected candidates are reported as archived');
+  assert.equal(response.body.archivedFiles.length, 36, 'unselected candidates must not be misreported as archived');
   // Regression: b5ed3a7 introduced a 3MiB application-level cumulative upload
   // guard (alongside an 8MiB parser guard), not a Cloudflare or Node limit.
   // Every file stays within maxFileBytes, so transport must retain this set.

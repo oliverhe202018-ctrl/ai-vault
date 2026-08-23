@@ -1337,7 +1337,20 @@ function archiveScannedProject(data, scan, options = {}) {
   const projectRoot = options.projectRoot !== undefined ? options.projectRoot : scan.rootPath;
   const project = { ...(existing || {}), id: projectId, name: options.projectName || scan.packageInfo?.name || scan.folderName, description: descriptionParts.join('\n'), color: existing?.color || '#69d8e2', settings: { ...(existing?.settings || {}), projectRoot, workspaceArchiveFingerprint: scan.fingerprint, workspaceArchivedAt: now, ...(options.extraSettings || {}) }, sourceRoot, location, brainEnabled: true, continuousArchive: options.continuousArchive ?? true, modelPreference: existing?.modelPreference || '默认', createdAt: existing?.createdAt || now, lastScannedAt: now, scan: { fileCount: scan.fileCount, extensions: scan.extensions, readme: scan.readme, packageInfo: scan.packageInfo, runtimeHint: scan.runtimeHint } };
   if (existing) data.projects[data.projects.indexOf(existing)] = project; else data.projects.push(project);
-  data.notes = data.notes.filter(note => !(note.projectId === projectId && normalizeTags(note.tags).includes('自动归档')));
+  const selectedPaths = new Set(scan.candidates.map(candidate => candidate.relativePath));
+  const sourceTitlePrefix = `${scan.folderName} · `;
+  const isSelectedSourceNote = note => {
+    const title = String(note.title || '');
+    return title.startsWith(sourceTitlePrefix) && selectedPaths.has(title.slice(sourceTitlePrefix.length));
+  };
+  data.notes = data.notes.filter(note => {
+    if (note.projectId !== projectId || !normalizeTags(note.tags).includes('自动归档')) return true;
+    if (!options.preserveClientArchiveSources) return false;
+    // Client-local uploads are incremental: replace the summary and any re-submitted
+    // source file notes, but retain prior selected files that were omitted as unchanged.
+    if (normalizeTags(note.tags).includes('项目扫描')) return false;
+    return !isSelectedSourceNote(note);
+  });
   const summary = [
     `# 项目档案：${project.name}`,
     '',
@@ -1358,16 +1371,29 @@ function archiveScannedProject(data, scan, options = {}) {
   ].filter(Boolean).join('\n');
   const sourceLocation = { hostId: location.hostId, type: location.type };
   const archiveNotes = [{ id: `archive-${Date.now()}-0`, title: `项目档案 · ${project.name}`, kind: '项目背景', category: '项目档案', projectId, tags: ['自动归档', '项目扫描', `项目:${scan.folderName}`, `位置:${location.type}`], content: summary, sourceLocation, createdAt: now, updatedAt: now }];
+  const archivedFiles = [];
   scan.candidates.forEach((candidate, index) => {
     const file = { ...candidate, fullPath: path.join(scan.rootPath, candidate.relativePath), text: scan.fileContents?.get(candidate.relativePath) || '' };
     const text = readWorkspaceText(file);
     if (!text.trim()) return;
     const kind = /^readme/i.test(path.basename(candidate.relativePath)) ? '项目背景' : /(^|\/)(docs?|decision|architecture|design|plan|roadmap)/i.test(candidate.relativePath) ? '研究' : '知识';
-    archiveNotes.push({ id: `archive-${Date.now()}-${index + 1}`, title: `${scan.folderName} · ${candidate.relativePath}`, kind, category: kind === '项目背景' ? '项目档案' : '项目来源', projectId, tags: ['自动归档', `项目:${scan.folderName}`, `类型:${candidate.extension.slice(1) || 'text'}`, `位置:${location.type}`], content: `# ${candidate.relativePath}\n\n> 来源：${fileLabel(candidate)}\n\n关联档案：[[项目档案 · ${project.name}]]\n\n## 来源摘录\n${text}`, sourceLocation, createdAt: now, updatedAt: now });
+    const note = { id: `archive-${Date.now()}-${index + 1}`, title: `${scan.folderName} · ${candidate.relativePath}`, kind, category: kind === '项目背景' ? '项目档案' : '项目来源', projectId, tags: ['自动归档', `项目:${scan.folderName}`, `类型:${candidate.extension.slice(1) || 'text'}`, `位置:${location.type}`], content: `# ${candidate.relativePath}\n\n> 来源：${fileLabel(candidate)}\n\n关联档案：[[项目档案 · ${project.name}]]\n\n## 来源摘录\n${text}`, sourceLocation, createdAt: now, updatedAt: now };
+    archiveNotes.push(note);
+    archivedFiles.push({ relativePath: candidate.relativePath, noteId: note.id, hash: contentHash(text), archivedAt: now });
   });
   data.notes.unshift(...archiveNotes);
   archiveNotes.forEach(note => { if (!data.categories.includes(note.category)) data.categories.push(note.category); });
-  return { project, scan, imported: archiveNotes.length };
+  return { project, scan, imported: archiveNotes.length, archivedFiles };
+}
+
+function archivedFilesFromExistingNotes(data, projectId, scan) {
+  return scan.candidates.flatMap(candidate => {
+    const title = `${scan.folderName} · ${candidate.relativePath}`;
+    const note = data.notes.find(item => item.projectId === projectId && item.title === title && normalizeTags(item.tags).includes('自动归档'));
+    if (!note) return [];
+    const text = readWorkspaceText({ ...candidate, text: scan.fileContents?.get(candidate.relativePath) || '' });
+    return text.trim() ? [{ relativePath: candidate.relativePath, noteId: note.id, hash: contentHash(text), archivedAt: note.updatedAt || note.createdAt || '' }] : [];
+  });
 }
 
 const GITHUB_REPO_URL_PATTERN = /^https:\/\/github\.com\/([A-Za-z0-9][A-Za-z0-9._-]{0,100})\/([A-Za-z0-9][A-Za-z0-9._-]{0,100})(?:\.git)?\/?$/;
@@ -1783,7 +1809,7 @@ function parseMultipartImport(buffer, contentType) {
   return fields;
 }
 
-const VERSIONED_PUBLIC_ASSETS = new Set(['archive-filter.js', 'client-directory-scan.js', 'client-local-upload.js', 'usage-panel.js']);
+const VERSIONED_PUBLIC_ASSETS = new Set(['archive-filter.js', 'client-directory-scan.js', 'client-local-upload.js', 'client-archive-history.js', 'usage-panel.js']);
 
 function publicAssetVersion(assetName) {
   if (!VERSIONED_PUBLIC_ASSETS.has(assetName)) return '';
@@ -2603,14 +2629,14 @@ const server = http.createServer(async (req, res) => {
         timing.totalMs = Date.now() - t0;
         store.recordUsageEvent({ eventType: 'workspace_archive', source: '/api/fs/scan-client', success: 1, durationMs: timing.totalMs, resultCount: 0, projectId: existing.id, metadata: { ...timing, duplicate: true, status: 'duplicate' } });
         store.writeAudit({ tokenId: authInfo.id, tokenName: authInfo.name, action: 'client_local_workspace_archive_duplicate', ip: req.socket.remoteAddress, resourceId: existing.id, detail: JSON.stringify({ fileCount: files.length, uploadedBytes, hostId: location.hostId, fingerprint: scan.fingerprint }) });
-        return sendJson(res, 200, { success: true, duplicate: true, project: existing, scan, imported: 0, timing });
+        return sendJson(res, 200, { success: true, duplicate: true, project: existing, scan, imported: 0, archivedFiles: archivedFilesFromExistingNotes(data, existing.id, scan), timing });
       }
       const requestKey = contentHash(`${location.hostId}\0${folderName}\0${scan.fingerprint}`);
       if (clientLocalArchiveInFlight.has(requestKey)) throw new Error('相同内容正在归档中，请勿重复提交');
       clientLocalArchiveInFlight.add(requestKey);
       let archived;
       try {
-        archived = archiveScannedProject(data, scan, { location, sourceRoot: `browser:${location.hostId}:${folderName}`, projectRoot: `browser:${folderName}`, fileLabelBase: `browser-local:${folderName}`, continuousArchive: false });
+        archived = archiveScannedProject(data, scan, { location, sourceRoot: `browser:${location.hostId}:${folderName}`, projectRoot: `browser:${folderName}`, fileLabelBase: `browser-local:${folderName}`, continuousArchive: false, preserveClientArchiveSources: true });
         timing.archiveMs = Date.now() - archiveStartedAt;
         const saveStartedAt = Date.now();
         saveData(data);
