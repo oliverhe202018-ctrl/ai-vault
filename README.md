@@ -99,7 +99,7 @@ systemctl enable --now ai-vault
 
 1. 先调用 `retrieve_evidence`，检查索引并取得最相关的段落与节省量。
 2. 仅依据返回证据完成任务；资料不足时明确说明 Vault 没有该信息。
-3. 用户确认新的决策、SOP、背景或研究结论有长期价值后，调用 `save_memory`。
+3. 用户确认新的决策、SOP、背景或研究结论有长期价值后，先用 `list_projects` 确认目标，再调用 `save_memory`；必须传 `project_id`（精确 ID 或项目名称）。只有明确要写入个人 Vault 时才传 `personal-vault`，省略或无法匹配会报错，绝不会自动错投。
 4. 在重要任务结束前调用 `get_archive_queue`，补齐缺失的类型、标签和链接。
 
 ## 远程访问（Phase 3）

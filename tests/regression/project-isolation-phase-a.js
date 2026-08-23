@@ -128,7 +128,7 @@ async function main() {
       const resolve = pending.get(message.id);
       if (resolve) {
         pending.delete(message.id);
-        resolve(message.result);
+        resolve(message.error ? { isError: true, error: message.error } : message.result);
       }
     }
   });
@@ -176,26 +176,29 @@ async function main() {
     assert(!serverStderr.value.includes('[COMPAT-WARNING]'),
       'explicit project_id calls from the known MCP caller emit no compatibility warnings');
 
-    // Phase A legacy behavior: five core tools still work without project_id.
+    // 读取类历史调用仍保留兼容警告；save_memory 是写入，缺失项目必须失败，绝不回退个人 Vault。
     const legacyResults = [];
     legacyResults.push(await rpc('search_vault', { query: 'compat-personal' }));
     legacyResults.push(await rpc('retrieve_evidence', { query: 'compat-personal', mode: 'keyword' }));
     legacyResults.push(await rpc('get_context_pack', { task: 'compat-personal' }));
-    legacyResults.push(await rpc('save_memory', {
-      title: 'Legacy compat save',
-      kind: '知识',
-      content: 'missing project compatibility path'
-    }));
     legacyResults.push(await rpc('propose_archive', {
       title: 'Legacy compat proposal',
       kind: '研究',
       summary: 'missing project compatibility path'
     }));
-    assert(legacyResults.every(result => !result.isError), 'all five legacy missing-project MCP calls remain functional');
+    assert(legacyResults.every(result => !result.isError), 'legacy read/proposal calls remain functional with compatibility warnings');
+
+    const missingSave = await rpc('save_memory', {
+      title: 'Legacy compat save',
+      kind: '知识',
+      content: 'missing project compatibility path'
+    });
+    assert(missingSave.isError && /project_id/.test(missingSave.error.message),
+      'save_memory without project_id is rejected instead of defaulting to personal-vault');
 
     await new Promise(resolve => setTimeout(resolve, 200));
     const warnings = serverStderr.value.split(/\r?\n/).filter(line => line.includes('[COMPAT-WARNING]'));
-    assert(warnings.length >= 5, 'missing project_id emits COMPAT-WARNING for all five core tool paths');
+    assert(warnings.length >= 4, 'legacy missing-project read/proposal calls emit COMPAT-WARNING');
     assert(warnings.every(line => /endpoint=\/api\/(notes|retrieve|archive\/proposals)/.test(line)),
       'COMPAT-WARNING includes endpoint');
     assert(warnings.every(line => /caller_hint=ai-vault-mcp\/1\.4\.0/.test(line)),
@@ -206,8 +209,8 @@ async function main() {
       'COMPAT-WARNING includes timestamp');
 
     const personalNotes = store.loadData().notes.filter(item => item.projectId === 'personal-vault');
-    assert(personalNotes.some(item => item.title === 'Legacy compat save'),
-      'legacy missing-project save falls back to personal-vault');
+    assert(!personalNotes.some(item => item.title === 'Legacy compat save'),
+      'missing-project save does not create a personal-vault note');
     assert(store.loadArchiveProposals('personal-vault').some(item => item.title === 'Legacy compat proposal'),
       'legacy missing-project proposal falls back to personal-vault');
   } finally {

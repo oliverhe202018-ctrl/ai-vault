@@ -4,7 +4,8 @@
  * 2) search_vault 返回非空结果，且服务端日志证明走了 graph=0&limit=12（保护 C2 成果）
  * 3) get_archive_queue 走 /api/notes/issues（store.getNoteIssues 计数证明，保护 C3 成果）
  * 4) save_memory 落库 + dedupe 幂等：同 title+content 二次调用复用不新建
- * 5) 错误不静默：坏 token 时 tools/call 返回 JSON-RPC error（status 401），不是空结果
+ * 5) save_memory 可用项目名称 / sourceRoot 文件夹名解析，且未知或缺失项目绝不静默回退
+ * 6) 错误不静默：坏 token 时 tools/call 返回 JSON-RPC error（status 401），不是空结果
  * 独立临时 DB + 隔离端口，不影响 vault.db。
  */
 const assert = require('assert');
@@ -30,6 +31,12 @@ const origLog = console.log;
 console.log = (...args) => { const s = args.join(' '); if (s.includes('[perf] /api/notes')) perfLines.push(s); origLog(...args); };
 
 const { server } = require('../../server');
+const TARGET_PROJECT = {
+  id: 'workspace-24415956b727',
+  name: 'wangsheng',
+  location: { type: 'local', rootPath: 'D:/project/wangsheng-monorepo' },
+  createdAt: '2026-08-24T00:00:00.000Z'
+};
 
 function cleanup() {
   server.close();
@@ -73,12 +80,17 @@ function mcpSession(env) {
   const sessions = [];
   try {
     await new Promise(resolve => server.listening ? resolve() : server.once('listening', resolve));
+    const initialData = store.loadData();
+    store.saveData({ ...initialData, projects: [...initialData.projects, TARGET_PROJECT] });
     store.saveNote({ projectId: 'personal-vault', kind: 'SOP', title: 'MCP桥 watchdog 排查笔记', category: '测试', tags: ['mcp'], content: 'watchdog 端口占用排查步骤', kindTier: 'permanent' });
 
     const session = mcpSession({ AI_VAULT_TOKEN: token });
     sessions.push(session);
     const init = await session.call('initialize', { protocolVersion: '2024-11-05' });
     assert.ok(init.result && init.result.serverInfo.name === 'ai-vault', 'initialize handshake');
+    const toolsList = await session.call('tools/list', {});
+    const saveMemoryTool = toolsList.result.tools.find(item => item.name === 'save_memory');
+    assert.ok(saveMemoryTool.inputSchema.required.includes('project_id'), 'save_memory schema requires explicit project_id');
 
     // 1) list_projects
     const lp = await session.call('tools/call', { name: 'list_projects', arguments: {} });
@@ -116,9 +128,55 @@ function mcpSession(env) {
     const persisted = store.getDb().prepare('SELECT content FROM notes WHERE id = ?').get(noteId);
     assert.strictEqual(persisted.content, 'save_memory 全链路落库内容', 'content persisted verbatim');
     console.log('  PASS save_memory persisted + dedupe idempotent');
+
+    // 5) 项目解析：名称、sourceRoot 文件夹名、精确内部 ID 均须落到同一目标项目；
+    // 未知/缺失项目必须暴露错误，不能把笔记静默写入 personal-vault。
+    const saveFor = async (projectId, title) => session.call('tools/call', {
+      name: 'save_memory',
+      arguments: { project_id: projectId, title, kind: '知识', category: '测试', content: `${title} 内容` }
+    });
+    const byName = await saveFor('WANGSHENG', '按项目名称归档');
+    assert.ok(!byName.error, 'human-readable project name is accepted');
+    assert.strictEqual(byName.result.structuredContent.note.projectId, TARGET_PROJECT.id, 'name resolves to target internal project ID');
+    const bySourceRoot = await saveFor('wangsheng-monorepo', '按 sourceRoot 文件夹归档');
+    assert.ok(!bySourceRoot.error, 'sourceRoot basename is accepted');
+    assert.strictEqual(bySourceRoot.result.structuredContent.note.projectId, TARGET_PROJECT.id, 'sourceRoot basename resolves to target internal project ID');
+    const byId = await saveFor(TARGET_PROJECT.id, '按精确内部 ID 归档');
+    assert.ok(!byId.error, 'exact internal project ID remains accepted');
+    assert.strictEqual(byId.result.structuredContent.note.projectId, TARGET_PROJECT.id, 'exact ID remains unchanged');
+    const personalBeforeRejectedWrites = store.getDb().prepare('SELECT COUNT(*) AS c FROM notes WHERE project_id = ?').get('personal-vault').c;
+    const unknown = await saveFor('does-not-exist', '未知项目不得错投');
+    assert.ok(unknown.error && /无法匹配到项目/.test(unknown.error.message), 'unknown project returns a clear matching error');
+    const missing = await session.call('tools/call', {
+      name: 'save_memory', arguments: { title: '缺失项目不得错投', kind: '知识', content: 'must not be stored' }
+    });
+    assert.ok(missing.error && /project_id/.test(missing.error.message), 'missing project returns an explicit project_id error');
+    const personalAfterRejectedWrites = store.getDb().prepare('SELECT COUNT(*) AS c FROM notes WHERE project_id = ?').get('personal-vault').c;
+    assert.strictEqual(personalAfterRejectedWrites, personalBeforeRejectedWrites, 'rejected saves never fall back to personal-vault');
+    console.log('  PASS save_memory project resolution and no silent fallback');
+
+    // /api/notes/batch 必须复用相同解析器；这是传输批次，不得成为绕过项目隔离的备用写入路径。
+    const batchRequest = async projectId => fetch(`http://127.0.0.1:${PORT}/api/notes/batch`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-vault-token': token },
+      body: JSON.stringify({ projectId, notes: [{ title: `batch-${projectId || 'missing'}`, kind: '知识', content: 'batch project resolution' }] })
+    });
+    const batchByName = await batchRequest('wangsheng');
+    const batchPayload = await batchByName.json();
+    assert.strictEqual(batchByName.status, 201, 'batch accepts human-readable project name');
+    assert.ok(batchPayload.notes.every(note => note.projectId === TARGET_PROJECT.id), 'batch writes only to resolved target project');
+    const badBatch = await batchRequest('does-not-exist');
+    const badBatchPayload = await badBatch.json();
+    assert.strictEqual(badBatch.status, 400, 'batch rejects an unknown project');
+    assert.match(badBatchPayload.error, /无法匹配到项目/, 'batch returns a clear unknown-project error');
+    const missingBatch = await batchRequest('');
+    const missingBatchPayload = await missingBatch.json();
+    assert.strictEqual(missingBatch.status, 400, 'batch rejects a missing project');
+    assert.match(missingBatchPayload.error, /project_id/, 'batch missing-project error names required parameter');
+    console.log('  PASS notes batch shares strict project resolution');
     session.close();
 
-    // 5) 坏 token → JSON-RPC error 浮出（不静默空）
+    // 6) 坏 token → JSON-RPC error 浮出（不静默空）
     const bad = mcpSession({ AI_VAULT_TOKEN: 'wrong-token' });
     sessions.push(bad);
     await bad.call('initialize', { protocolVersion: '2024-11-05' });

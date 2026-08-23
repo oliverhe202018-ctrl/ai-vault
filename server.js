@@ -184,10 +184,37 @@ const saveMcpEvents = store.saveMcpEvents.bind(store);
 const recordMcpEvent = store.recordMcpEvent.bind(store);
 function recordRetrievalEvent(query, found, confidence, projectId) { recordMcpEvent({ tool: 'retrieve_evidence', query, found, confidence, projectId }); }
 function recordSaveMemoryEvent(noteId, title, projectId) { recordMcpEvent({ tool: 'save_memory', noteId, title, projectId }); }
+function projectSourceRootBasename(sourceRoot) {
+  return String(sourceRoot || '').replace(/[\\/]+$/, '').split(/[\\/]/).pop() || '';
+}
+function projectSourceRoot(project) {
+  // SQLite 项目表将根路径持久化在 location/settings；sourceRoot 保留为兼容旧内存对象。
+  return project?.sourceRoot || project?.location?.rootPath || project?.settings?.projectRoot || '';
+}
+function projectDisplayList(data) {
+  return data.projects.map(project => `${project.name || project.id} (${project.id})`).join('、');
+}
+// 写入场景的唯一项目解析入口：ID 优先，其次精确匹配项目名称或 sourceRoot 文件夹名。
+// 不做包含匹配，且歧义/缺失均明确失败，避免错误内容静默写入 personal-vault。
+function resolveProjectId(data, projectHint) {
+  const requested = String(projectHint || '').trim();
+  const available = projectDisplayList(data) || '（无已注册项目）';
+  if (!requested) {
+    throw new Error(`project_id is required. 请传入项目名称或精确 projectId；如需归档到个人 Vault，请显式传入 "personal-vault"。可选项目：${available}`);
+  }
+  const exactId = data.projects.filter(project => project.id === requested);
+  if (exactId.length === 1) return exactId[0].id;
+  const normalized = requested.toLowerCase();
+  const matches = data.projects.filter(project => [project.id, project.name, projectSourceRootBasename(projectSourceRoot(project))]
+    .some(value => String(value || '').toLowerCase() === normalized));
+  if (matches.length === 1) return matches[0].id;
+  if (matches.length > 1) {
+    throw new Error(`项目标识 "${requested}" 匹配到多个项目：${matches.map(project => `${project.name || project.id} (${project.id})`).join('、')}。请改用精确 projectId。`);
+  }
+  throw new Error(`无法匹配到项目 "${requested}"。请确认项目名称或改用精确 projectId。可选项目：${available}`);
+}
 function archiveProposalToNote(proposal, data, requestedProjectId) {
-  const projectId = data.projects.some(project => project.id === (proposal.projectId || requestedProjectId))
-    ? (proposal.projectId || requestedProjectId)
-    : (data.projects[0]?.id || 'personal-vault');
+  const projectId = resolveProjectId(data, proposal.projectId || requestedProjectId);
   const kind = ['决策', 'SOP', '项目背景', '研究', '知识'].includes(proposal.kind) ? proposal.kind : '知识';
   const now = new Date().toISOString();
   return {
@@ -211,7 +238,10 @@ function compatCallerHint(req) {
 }
 function resolveCompatProjectId(data, requestedProjectId, endpoint, req) {
   const requested = String(requestedProjectId || '').trim();
-  if (requested && data.projects.some(project => project.id === requested)) return requested;
+  // 仅供历史读取/草稿兼容调用使用；笔记写入不可调用此函数，必须走 resolveProjectId。
+  if (requested) {
+    try { return resolveProjectId(data, requested); } catch { /* preserve legacy fallback for non-write callers */ }
+  }
   const fallback = data.projects.some(project => project.id === 'personal-vault')
     ? 'personal-vault'
     : data.projects[0]?.id;
@@ -977,9 +1007,10 @@ function sessionSourceAndProject(relativePath) {
 }
 
 function matchingProjectId(data, projectHint) {
-  const normalized = String(projectHint || '').toLowerCase();
-  if (!normalized) return 'personal-vault';
-  return data.projects.find(project => [project.id, project.name, path.basename(project.sourceRoot || '')].some(value => String(value || '').toLowerCase() === normalized))?.id || 'personal-vault';
+  // session-sync 的无项目提示历史上明确归属个人 Vault；它不是用户提交的笔记写入路径。
+  // 用户/MCP 的写入一律使用 resolveProjectId，绝不允许走这里的兜底。
+  if (!String(projectHint || '').trim()) return 'personal-vault';
+  try { return resolveProjectId(data, projectHint); } catch { return 'personal-vault'; }
 }
 
 function onboardingProjectStatus(data, project) {
@@ -3005,9 +3036,10 @@ const server = http.createServer(async (req, res) => {
       const body = await parseJsonBody(req);
       if (!Array.isArray(body.notes) || !body.notes.length) return sendJson(res, 400, { error: '没有可导入的笔记' });
       if (body.notes.length > 150) return sendJson(res, 400, { error: '单次最多导入 150 条笔记' });
-      const projectId = resolveCompatProjectId(data, body.projectId, '/api/notes/batch', req);
+      const projectId = resolveProjectId(data, body.projectId ?? body.project_id);
       const now = new Date().toISOString();
-      const sanitized = body.notes.map((item, index) => sanitizeNoteInput(item, index, data, projectId, now)); // [P1-T1] 复用字段白名单
+      // 批量接口是单项目写入；每条记录都以已解析的目标项目为准，避免 payload 内混入另一项目。
+      const sanitized = body.notes.map((item, index) => sanitizeNoteInput({ ...item, projectId }, index, data, projectId, now)); // [P1-T1] 复用字段白名单
       // [P0-2] batch 幂等：按 project_id+contentHash 精确查重（库内已有与本批内重复均跳过），阻断精确重复噪音增量
       const imported = []; const skipped = []; const seenHashes = new Set();
       sanitized.forEach((note, index) => {
@@ -3026,7 +3058,7 @@ const server = http.createServer(async (req, res) => {
       store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'note_batch', ip: req.socket.remoteAddress, detail: `imported=${imported.length} skipped=${skipped.length}` });
       if (!imported.length && skipped.length) return sendJson(res, 200, { success: true, imported: 0, skipped, notes: [] });
       return sendJson(res, 201, { success: true, imported: imported.length, skipped, notes: imported });
-    } catch { return sendJson(res, 400, { error: 'Invalid JSON' }); }
+    } catch (error) { return sendJson(res, 400, { error: error.message || 'Invalid JSON' }); }
   }
   // [P3-T4] 跨项目实体共现分析
   if (pathname === '/api/entities/cross-project' && method === 'GET') {
@@ -3061,7 +3093,7 @@ const server = http.createServer(async (req, res) => {
     try {
       const body = await parseJsonBody(req);
       const now = new Date().toISOString();
-      const projectId = resolveCompatProjectId(data, body.projectId, '/api/notes', req);
+      const projectId = resolveProjectId(data, body.projectId ?? body.project_id);
       const rawKind = String(body.kind || '知识');
       const validKind = ['决策', 'SOP', '项目背景', '研究', '知识'].includes(rawKind) ? rawKind : '知识';
       // [P0] pin 权限收窄：仅 permanent-eligible kind 允许 pin=true
@@ -3093,7 +3125,7 @@ const server = http.createServer(async (req, res) => {
         } catch (e) { console.warn('[AI Vault] P2 similarity check failed:', e.message); }
       }
       return sendJson(res, 201, { success: true, note });
-    } catch { return sendJson(res, 400, { error: 'Invalid JSON' }); }
+    } catch (error) { return sendJson(res, 400, { error: error.message || 'Invalid JSON' }); }
   }
   if (pathname.startsWith('/api/notes/') && method === 'GET') {
     const id = decodeURIComponent(pathname.slice('/api/notes/'.length));
