@@ -406,6 +406,25 @@ curl http://127.0.0.1:3000/api/health
 # {"ok":true,"version":"<commit-hash>","db":{"ok":true}}
 ```
 
+#### 当前生产拓扑与更新脚本验收
+
+当前生产环境使用 Cloudflare Tunnel，而不是 Caddy 前置反代：
+
+```text
+客户端 -- HTTPS --> Cloudflare 边缘 -- Tunnel（出站）--> cloudflared
+  --> http://127.0.0.1:3000 --> AI Vault Node 应用
+```
+
+因此 Caddy 保持 `inactive` 是预期状态；不要因为未监听 80 端口而启动它。`scripts/update-vps.sh`
+和 `scripts/health-check.sh` 会分别检查本机 `127.0.0.1:3000/api/health` 与公网
+`https://avv.6543666.xyz/api/health`：前者确认 Node 应用，后者确认 Tunnel 与 Cloudflare
+链路。两者任一不是 HTTP 200 都会失败；公网失败时会额外报告 `cloudflared` 状态并提示检查
+Tunnel/DNS 橙云配置。需要使用其他域名时，在运行脚本前设置
+`AI_VAULT_PUBLIC_HEALTH_URL=https://<your-domain>/api/health`。
+
+若未来切回 Caddy 前置反代，必须同步更新上述两个脚本、本文档及对应的健康检查 URL，不能仅
+启用 Caddy 后保留 Tunnel 断言。
+
 **全新部署首次启动验证（标准验收步骤，必做）**：
 
 ```bash

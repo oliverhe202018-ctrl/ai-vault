@@ -8,6 +8,8 @@ VAULT_ROOT="${AI_VAULT_ROOT:-/opt/ai-vault/app}"
 DATA_DIR="${AI_VAULT_DATA_DIR:-/opt/ai-vault/data}"
 BACKUP_DIR="/opt/ai-vault/backups"
 SERVICE_USER=avault
+LOCAL_HEALTH_URL="${AI_VAULT_LOCAL_HEALTH_URL:-http://127.0.0.1:3000/api/health}"
+PUBLIC_HEALTH_URL="${AI_VAULT_PUBLIC_HEALTH_URL:-https://avv.6543666.xyz/api/health}"
 DO_BACKUP=1
 SKIP_REBUILD=0
 ROLLBACK=0
@@ -179,20 +181,39 @@ do_restart() {
 }
 
 # ========== 健康检查 ==========
+http_status() {
+  local status
+  status=$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 15 "$1" 2>/dev/null || true)
+  printf '%s' "${status:-000}"
+}
+
 do_health_check() {
   log "=== 健康检查 ==="
 
-  # 检查健康端点
-  local response
-  response=$(curl -s http://localhost:80/api/health 2>&1)
+  # 架构说明（如变更需同步更新本脚本）：
+  # 客户端 --HTTPS--> Cloudflare 边缘节点 --Tunnel(出站)--> 本机 cloudflared
+  #   --http://127.0.0.1:3000--> Node 应用
+  # Caddy 当前按设计不参与流量路径（inactive），健康检查不应依赖它。
+  # 若未来改回 Caddy 前置反代，需同步更新本段健康检查逻辑与下方 URL。
+  local local_health public_health cloudflared_status
+  local_health=$(http_status "$LOCAL_HEALTH_URL")
+  public_health=$(http_status "$PUBLIC_HEALTH_URL")
+  if systemctl is-active --quiet cloudflared; then cloudflared_status=active; else cloudflared_status=inactive; fi
 
-  if echo "$response" | grep -q '"ok":true'; then
-    log "✓ 健康检查通过"
-  else
-    warn "健康检查失败: $response"
+  if [ "$local_health" != "200" ]; then
+    warn "本机 Node 应用未响应（HTTP $local_health）：$LOCAL_HEALTH_URL"
+    warn "部署失败；如需回滚，请运行: bash scripts/update-vps.sh --rollback"
+    return 1
+  fi
+
+  if [ "$public_health" != "200" ]; then
+    warn "本机 Node 应用正常，但公网 HTTPS 不可达（HTTP $public_health）：$PUBLIC_HEALTH_URL"
+    warn "cloudflared 状态：$cloudflared_status；请检查 Tunnel 状态或 Cloudflare DNS 代理（橙色云朵）设置"
     warn "如需回滚，请运行: bash scripts/update-vps.sh --rollback"
     return 1
   fi
+
+  log "✓ 本机 Node 应用与公网 HTTPS 均正常（cloudflared: $cloudflared_status）"
 }
 
 # ========== 清理旧备份 ==========
@@ -245,4 +266,6 @@ main() {
   log "========================================="
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

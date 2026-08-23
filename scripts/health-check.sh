@@ -8,6 +8,8 @@ VAULT_ROOT="${AI_VAULT_ROOT:-/opt/ai-vault/app}"
 DATA_DIR="${AI_VAULT_DATA_DIR:-/opt/ai-vault/data}"
 LOG_DIR="${AI_VAULT_LOG_DIR:-/opt/ai-vault/logs}"
 PORT=3000
+LOCAL_HEALTH_URL="${AI_VAULT_LOCAL_HEALTH_URL:-http://127.0.0.1:${PORT}/api/health}"
+PUBLIC_HEALTH_URL="${AI_VAULT_PUBLIC_HEALTH_URL:-https://avv.6543666.xyz/api/health}"
 VERBOSE=0
 
 # ========== 参数解析 ==========
@@ -44,12 +46,7 @@ check_service() {
     return 1
   fi
 
-  if systemctl is-active --quiet caddy; then
-    echo "✓ Caddy 服务运行中"
-  else
-    echo "✗ Caddy 服务未运行"
-    return 1
-  fi
+  if systemctl is-active --quiet cloudflared; then echo "✓ cloudflared 服务运行中"; else echo "⚠ cloudflared 服务未运行（公网 HTTPS 检查会给出最终结论）"; fi
 }
 
 check_ports() {
@@ -61,28 +58,26 @@ check_ports() {
     return 1
   fi
 
-  if ss -tlnp | grep -q ":80 "; then
-    echo "✓ 端口 80 监听正常"
-  else
-    echo "✗ 端口 80 未监听"
-    return 1
-  fi
 }
 
 check_health_endpoint() {
   log "=== 健康端点 ==="
-  local response
-  response=$(curl -s http://localhost:80/api/health 2>&1)
-  if echo "$response" | grep -q '"ok":true'; then
-    echo "✓ 健康检查通过"
-    if [ "$VERBOSE" -eq 1 ]; then
-      echo "  响应: $response"
-    fi
-  else
-    echo "✗ 健康检查失败"
-    echo "  响应: $response"
+  local local_status public_status cloudflared_status
+  local_status=$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 15 "$LOCAL_HEALTH_URL" 2>/dev/null || true)
+  public_status=$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 15 "$PUBLIC_HEALTH_URL" 2>/dev/null || true)
+  local_status=${local_status:-000}
+  public_status=${public_status:-000}
+  if systemctl is-active --quiet cloudflared; then cloudflared_status=active; else cloudflared_status=inactive; fi
+  if [ "$local_status" != "200" ]; then
+    echo "✗ 本机 Node 应用未响应（HTTP $local_status）：$LOCAL_HEALTH_URL"
     return 1
   fi
+  if [ "$public_status" != "200" ]; then
+    echo "✗ 本机应用正常，但公网 HTTPS 不可达（HTTP $public_status）：$PUBLIC_HEALTH_URL"
+    echo "  cloudflared 状态：$cloudflared_status；请检查 Tunnel 或 Cloudflare DNS 代理（橙色云朵）设置"
+    return 1
+  fi
+  echo "✓ 本机 Node 应用与公网 HTTPS 均正常（cloudflared: $cloudflared_status）"
 }
 
 check_auth() {
