@@ -22,11 +22,12 @@ function directory(entries, onRead) {
 
 function scanOptions(overrides = {}) {
   const config = archiveFilter.publicConfig();
-  for (const name of ['node_modules', '.git', '.cache', '.npm', '.ssh']) assert.ok(config.ignoredDirectories.includes(name), `${name} must be ignored`);
+  for (const name of ['node_modules', '.git', '.cache', '.npm', '.ssh', '.venv-cosyvoice', 'venv_prod', 'env-py39', 'site-packages', 'dist-packages']) assert.ok(archiveFilter.isIgnoredDirectory(name, config), `${name} must be ignored`);
+  for (const name of ['myvenv', 'my-vendor-tools', 'environment-config']) assert.equal(archiveFilter.isIgnoredDirectory(name, config), false, `${name} must not be ignored`);
   return {
     maxFiles: config.maxScannedFiles,
     yieldEvery: 2,
-    shouldIgnoreDirectory: name => config.ignoredDirectories.includes(name.toLowerCase()),
+    shouldIgnoreDirectory: name => archiveFilter.isIgnoredDirectory(name, config),
     shouldReadFile: relativePath => archiveFilter.isArchivableFile({ relativePath, bytes: 0 }, config),
     acceptFile: ({ relativePath, file }) => archiveFilter.isArchivableFile({ relativePath, bytes: file.size }, config),
     ...overrides
@@ -47,6 +48,18 @@ function scanOptions(overrides = {}) {
   assert.equal(result.stats.ignoredDirectories, 2);
   assert.equal(result.stats.skippedIgnoredDirs, 2, 'ignored directories must have their own explicit counter');
   assert.equal(result.stats.entries, 5, 'ignored directory contents must not contribute to traversal work');
+
+  let virtualEnvReads = 0;
+  const virtualEnvRoot = directory([
+    ['.venv-cosyvoice', directory([['Lib', directory([['site-packages', directory([['xxx.py', file('xxx.py')]])]])]], () => { virtualEnvReads += 1; throw new Error('.venv variant must never be traversed'); })],
+    ['venv_prod', directory([['site-packages', directory([['yyy.py', file('yyy.py')]])]], () => { virtualEnvReads += 1; throw new Error('venv variant must never be traversed'); })],
+    ['my-vendor-tools', directory([['README.md', file('README.md')]])],
+    ['custom-runtime', directory([['site-packages', directory([['zzz.py', file('zzz.py')]])]])]
+  ]);
+  const virtualEnvResult = await walkDirectory(virtualEnvRoot, scanOptions());
+  assert.equal(virtualEnvReads, 0);
+  assert.deepEqual(virtualEnvResult.files.map(item => item.relativePath).sort(), ['my-vendor-tools/README.md']);
+  assert.equal(virtualEnvResult.stats.ignoredDirectories, 3, 'virtual environment variants and nested site-packages must be skipped before traversal');
 
   const resilientRoot = directory([
     ['good.js', file('good.js')],

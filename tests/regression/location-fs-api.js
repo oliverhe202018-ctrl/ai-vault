@@ -18,6 +18,14 @@ const port = 3721;
 fs.mkdirSync(localProject, { recursive: true });
 fs.writeFileSync(path.join(localProject, 'README.md'), '# Local sample\n', 'utf8');
 fs.writeFileSync(path.join(localProject, '.env'), 'SECRET=never-archive', 'utf8');
+fs.mkdirSync(path.join(localProject, '.venv-cosyvoice', 'Lib', 'site-packages'), { recursive: true });
+fs.writeFileSync(path.join(localProject, '.venv-cosyvoice', 'Lib', 'site-packages', 'xxx.py'), 'THIRD_PARTY = True\n', 'utf8');
+fs.mkdirSync(path.join(localProject, 'venv_prod', 'site-packages'), { recursive: true });
+fs.writeFileSync(path.join(localProject, 'venv_prod', 'site-packages', 'yyy.py'), 'THIRD_PARTY = True\n', 'utf8');
+fs.mkdirSync(path.join(localProject, 'custom-runtime', 'site-packages'), { recursive: true });
+fs.writeFileSync(path.join(localProject, 'custom-runtime', 'site-packages', 'zzz.py'), 'THIRD_PARTY = True\n', 'utf8');
+fs.mkdirSync(path.join(localProject, 'my-vendor-tools'), { recursive: true });
+fs.writeFileSync(path.join(localProject, 'my-vendor-tools', 'README.md'), '# Project-owned tooling\n', 'utf8');
 fs.writeFileSync(remoteHostsFile, JSON.stringify({ hosts: [
   { id: 'remote-a', label: 'Remote A', sshTarget: 'ubuntu@mock-a', allowedRoots: ['/same'] },
   { id: 'remote-b', label: 'Remote B', sshTarget: 'ubuntu@mock-b', allowedRoots: ['/same'] }
@@ -30,7 +38,11 @@ if(remotePath==='/same') process.stdout.write(JSON.stringify({directories:['samp
 else process.stdout.write(JSON.stringify({files:[
   {relativePath:'README.md',extension:'.md',bytes:16,modifiedAt:'2026-01-01T00:00:00.000Z',text:'# Remote sample\\n'},
   {relativePath:'.env',extension:'',bytes:20,modifiedAt:'2026-01-01T00:00:00.000Z',text:'SECRET=blocked'},
-  {relativePath:'node_modules/x.js',extension:'.js',bytes:20,modifiedAt:'2026-01-01T00:00:00.000Z',text:'blocked'}
+  {relativePath:'node_modules/x.js',extension:'.js',bytes:20,modifiedAt:'2026-01-01T00:00:00.000Z',text:'blocked'},
+  {relativePath:'.venv-cosyvoice/Lib/site-packages/xxx.py',extension:'.py',bytes:20,modifiedAt:'2026-01-01T00:00:00.000Z',text:'blocked'},
+  {relativePath:'venv_prod/site-packages/yyy.py',extension:'.py',bytes:20,modifiedAt:'2026-01-01T00:00:00.000Z',text:'blocked'},
+  {relativePath:'custom-runtime/site-packages/zzz.py',extension:'.py',bytes:20,modifiedAt:'2026-01-01T00:00:00.000Z',text:'blocked'},
+  {relativePath:'my-vendor-tools/README.md',extension:'.md',bytes:20,modifiedAt:'2026-01-01T00:00:00.000Z',text:'# Project-owned tooling\\n'}
 ]}));
 `, 'utf8');
 fs.writeFileSync(sshMockCommand, `@echo off\r\n"${process.execPath}" "${sshMock}" %*\r\n`, 'utf8');
@@ -90,14 +102,18 @@ async function run() {
   assert.equal(response.body.roots.length, 3);
   assert.equal(response.body.roots[1].type, 'remote');
 
+  response = await request('POST', '/api/fs/scan', { rootId: 'local', subPath: 'sample' });
+  assert.equal(response.status, 200, JSON.stringify(response.body));
+  assert.deepEqual(response.body.scan.candidates.map(file => file.relativePath).sort(), ['README.md', 'my-vendor-tools/README.md']);
+
   response = await request('GET', '/api/fs/browse?rootId=remote%3Aremote-a%3A0&subPath=');
   assert.equal(response.status, 200, JSON.stringify(response.body));
   assert.deepEqual(response.body.directories, ['sample']);
 
   response = await request('POST', '/api/fs/scan', { rootId: 'remote:remote-a:0', subPath: 'sample' });
   assert.equal(response.status, 200);
-  assert.equal(response.body.scan.fileCount, 1);
-  assert.equal(response.body.scan.candidates[0].relativePath, 'README.md');
+  assert.equal(response.body.scan.fileCount, 2);
+  assert.deepEqual(response.body.scan.candidates.map(file => file.relativePath).sort(), ['README.md', 'my-vendor-tools/README.md']);
 
   response = await request('POST', '/api/fs/archive', { rootId: 'remote:remote-a:0', subPath: 'sample' });
   assert.equal(response.status, 201);
@@ -118,6 +134,10 @@ async function run() {
     [{ relativePath: 'README.md', bytes: 20 }, true],
     [{ relativePath: '.env', bytes: 20 }, false],
     [{ relativePath: 'node_modules/x.js', bytes: 20 }, false],
+    [{ relativePath: '.venv-cosyvoice/Lib/site-packages/xxx.py', bytes: 20 }, false],
+    [{ relativePath: 'venv_prod/site-packages/yyy.py', bytes: 20 }, false],
+    [{ relativePath: 'custom-runtime/site-packages/zzz.py', bytes: 20 }, false],
+    [{ relativePath: 'my-vendor-tools/README.md', bytes: 20 }, true],
     [{ relativePath: '../escape.js', bytes: 20 }, false],
     [{ relativePath: 'keys/server.pem', bytes: 20 }, false]
   ];

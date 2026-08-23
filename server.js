@@ -96,7 +96,6 @@ const LOCAL_HOST_LABEL = String(process.env.AI_VAULT_HOST_LABEL || os.hostname()
 const archiveFilter = require('./public/archive-filter.js');
 const ARCHIVE_FILTER_CONFIG = archiveFilter.publicConfig();
 const ARCHIVE_ALLOWED_EXTENSIONS = new Set(ARCHIVE_FILTER_CONFIG.allowedExtensions);
-const ARCHIVE_IGNORED_DIRECTORIES = new Set(ARCHIVE_FILTER_CONFIG.ignoredDirectories);
 const ARCHIVE_MAX_FILE_BYTES = ARCHIVE_FILTER_CONFIG.maxFileBytes;
 const ARCHIVE_MAX_SCANNED_FILES = ARCHIVE_FILTER_CONFIG.maxScannedFiles;
 const ARCHIVE_MAX_NOTES = ARCHIVE_FILTER_CONFIG.maxNotes;
@@ -1100,7 +1099,7 @@ function walkWorkspaceProject(rootPath) {
       if (files.length >= ARCHIVE_MAX_SCANNED_FILES || entry.isSymbolicLink()) return;
       const fullPath = path.join(directory, entry.name);
       if (entry.isDirectory()) {
-        if (!ARCHIVE_IGNORED_DIRECTORIES.has(entry.name.toLowerCase())) visit(fullPath);
+        if (!archiveFilter.isIgnoredDirectory(entry.name, ARCHIVE_FILTER_CONFIG)) visit(fullPath);
         return;
       }
       if (!entry.isFile()) return;
@@ -1288,7 +1287,7 @@ function remoteNode(host, remotePath, code) {
 }
 
 const REMOTE_BROWSE_NODE = String.raw`const fs=require('fs');const root=process.argv[1];try{const dirs=fs.readdirSync(root,{withFileTypes:true}).filter(e=>e.isDirectory()&&!e.isSymbolicLink()).map(e=>e.name).sort((a,b)=>a.localeCompare(b));console.log(JSON.stringify({directories:dirs}));}catch(error){console.log(JSON.stringify({error:error.message}));process.exitCode=2;}`;
-const REMOTE_SCAN_NODE = String.raw`const fs=require('fs'),path=require('path'),crypto=require('crypto');const root=process.argv[1],allowed=new Set(${JSON.stringify([...ARCHIVE_ALLOWED_EXTENSIONS])}),ignored=new Set(${JSON.stringify([...ARCHIVE_IGNORED_DIRECTORIES])}),maxBytes=${ARCHIVE_MAX_FILE_BYTES},maxFiles=${ARCHIVE_MAX_SCANNED_FILES};const files=[];function visit(dir){if(files.length>=maxFiles)return;let entries=[];try{entries=fs.readdirSync(dir,{withFileTypes:true})}catch{return}for(const entry of entries){if(files.length>=maxFiles||entry.isSymbolicLink())continue;const full=path.join(dir,entry.name);if(entry.isDirectory()){if(!ignored.has(entry.name.toLowerCase()))visit(full);continue}if(!entry.isFile())continue;const ext=path.extname(entry.name).toLowerCase();if(!allowed.has(ext)||/(^|\\.)env($|\\.)|\\.(pem|key|p12|pfx)$/i.test(entry.name))continue;try{const stat=fs.statSync(full);if(stat.size<=maxBytes)files.push({relativePath:path.relative(root,full).replace(/\\\\/g,'/'),extension:ext,bytes:stat.size,modifiedAt:stat.mtime.toISOString(),text:fs.readFileSync(full,'utf8').replace(/\\0/g,'').slice(0,30000)})}catch{}}}try{visit(root);console.log(JSON.stringify({files}))}catch(error){console.log(JSON.stringify({error:error.message}));process.exitCode=2}`;
+const REMOTE_SCAN_NODE = String.raw`const fs=require('fs'),path=require('path'),crypto=require('crypto');const root=process.argv[1],allowed=new Set(${JSON.stringify([...ARCHIVE_ALLOWED_EXTENSIONS])}),ignoredPatterns=${JSON.stringify(archiveFilter.ignoredDirectoryPatterns(ARCHIVE_FILTER_CONFIG).map(pattern => pattern.source))}.map(source=>new RegExp(source,'i')),maxBytes=${ARCHIVE_MAX_FILE_BYTES},maxFiles=${ARCHIVE_MAX_SCANNED_FILES};const files=[];function isIgnoredDirectory(name){return ignoredPatterns.some(pattern=>pattern.test(String(name||'').toLowerCase()))}function visit(dir){if(files.length>=maxFiles)return;let entries=[];try{entries=fs.readdirSync(dir,{withFileTypes:true})}catch{return}for(const entry of entries){if(files.length>=maxFiles||entry.isSymbolicLink())continue;const full=path.join(dir,entry.name);if(entry.isDirectory()){if(!isIgnoredDirectory(entry.name))visit(full);continue}if(!entry.isFile())continue;const ext=path.extname(entry.name).toLowerCase();if(!allowed.has(ext)||/(^|\\.)env($|\\.)|\\.(pem|key|p12|pfx)$/i.test(entry.name))continue;try{const stat=fs.statSync(full);if(stat.size<=maxBytes)files.push({relativePath:path.relative(root,full).replace(/\\\\/g,'/'),extension:ext,bytes:stat.size,modifiedAt:stat.mtime.toISOString(),text:fs.readFileSync(full,'utf8').replace(/\\0/g,'').slice(0,30000)})}catch{}}}try{visit(root);console.log(JSON.stringify({files}))}catch(error){console.log(JSON.stringify({error:error.message}));process.exitCode=2}`;
 
 function browseFsSelection(rootId, subPath) {
   const selection = resolveFsSelection(resolveFsRoot(rootId), subPath);
