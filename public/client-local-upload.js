@@ -23,20 +23,22 @@
     const now = options.now || (() => new Date());
     if (!filter || typeof filter.isArchivableFile !== 'function' || typeof filter.extensionFor !== 'function') throw new Error('归档过滤器不可用，请刷新页面后重试');
 
-    const files = [];
-    let uploadedBytes = 0;
+    const readableFiles = [];
     notify({ phase: 'reading', done: 0, total: candidates.length });
     for (let index = 0; index < candidates.length; index += 1) {
       const item = candidates[index];
       const content = await item.file.text();
       const bytes = textBytes(content);
       if (filter.isArchivableFile({ relativePath: item.relativePath, bytes }, config)) {
-        uploadedBytes += bytes;
-        if (uploadedBytes > Number(config.maxClientUploadBytes)) throw new Error(`待上传内容超过 ${Math.floor(Number(config.maxClientUploadBytes) / 1024 / 1024)} MB，请选择更小的目录`);
-        files.push({ relativePath: item.relativePath, content, bytes, extension: filter.extensionFor(item.relativePath), modifiedAt: now(item.file.lastModified).toISOString() });
+        readableFiles.push({ relativePath: item.relativePath, content, bytes, extension: filter.extensionFor(item.relativePath), modifiedAt: now(item.file.lastModified).toISOString() });
       }
-      notify({ phase: 'reading', done: index + 1, total: candidates.length, accepted: files.length });
+      notify({ phase: 'reading', done: index + 1, total: candidates.length, accepted: readableFiles.length });
     }
+
+    const files = typeof filter.selectArchiveCandidates === 'function'
+      ? filter.selectArchiveCandidates(readableFiles, config, Number(config.maxClientUploadBytes))
+      : readableFiles;
+    if (!files.length) throw new Error('没有内容能在本次上传额度内归档，请选择包含更小文本文件的文件夹');
 
     notify({ phase: 'uploading', total: candidates.length, accepted: files.length, slow: false });
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
