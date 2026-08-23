@@ -46,6 +46,7 @@ fs.readFileSync(0,'utf8');
 if(remotePath==='/same') process.stdout.write(JSON.stringify({directories:['sample']}));
 else process.stdout.write(JSON.stringify({files:[
   {relativePath:'README.md',extension:'.md',bytes:16,modifiedAt:'2026-01-01T00:00:00.000Z',text:'# Remote sample\\n'},
+  {relativePath:'web/README.md',extension:'.md',bytes:1,modifiedAt:'2026-01-01T00:00:00.000Z',text:'# 远程说明\\n\\n处理较晚的中文 Markdown 也不能中断扫描。\\n'},
   {relativePath:'.env',extension:'',bytes:20,modifiedAt:'2026-01-01T00:00:00.000Z',text:'SECRET=blocked'},
   {relativePath:'node_modules/x.js',extension:'.js',bytes:20,modifiedAt:'2026-01-01T00:00:00.000Z',text:'blocked'},
   {relativePath:'.venv-cosyvoice/Lib/site-packages/xxx.py',extension:'.py',bytes:20,modifiedAt:'2026-01-01T00:00:00.000Z',text:'blocked'},
@@ -122,8 +123,8 @@ async function run() {
 
   response = await request('POST', '/api/fs/scan', { rootId: 'remote:remote-a:0', subPath: 'sample' });
   assert.equal(response.status, 200);
-  assert.equal(response.body.scan.fileCount, 2);
-  assert.deepEqual(response.body.scan.candidates.map(file => file.relativePath).sort(), ['README.md', 'my-vendor-tools/README.md']);
+  assert.equal(response.body.scan.fileCount, 3);
+  assert.deepEqual(response.body.scan.candidates.map(file => file.relativePath).sort(), ['README.md', 'my-vendor-tools/README.md', 'web/README.md']);
 
   response = await request('POST', '/api/fs/archive', { rootId: 'remote:remote-a:0', subPath: 'sample' });
   assert.equal(response.status, 201);
@@ -167,6 +168,21 @@ async function run() {
   assert.equal(response.body.project.location.hostId, client.hostId);
   assert.equal(response.body.project.continuousArchive, false);
   assert.equal(store.loadData().notes.filter(note => note.projectId === response.body.project.id).every(note => note.sourceLocation?.type === 'client-local' && note.sourceLocation?.hostId === client.hostId), true);
+
+  // A stale browser can report JavaScript string.length for a UTF-8 Markdown file.
+  // Content is valid, so metadata must not turn this file (or the following README)
+  // into an all-or-nothing 400 response.
+  const chineseMarkdown = '# 语音自学报告\n\n这是包含中文内容的 Markdown 文档。\n';
+  response = await request('POST', '/api/fs/scan-client', {
+    folderName: 'chinese-size-metadata',
+    client,
+    files: [
+      { relativePath: 'docs/voice_vocu_self_learning_report.md', content: chineseMarkdown, bytes: chineseMarkdown.length, extension: '.md' },
+      { relativePath: 'web/README.md', content: '# Later file\n', bytes: Buffer.byteLength('# Later file\n'), extension: '.md' }
+    ]
+  });
+  assert.equal(response.status, 201, JSON.stringify(response.body));
+  assert.deepEqual(response.body.scan.candidates.map(file => file.relativePath).sort(), ['docs/voice_vocu_self_learning_report.md', 'web/README.md']);
 
   response = await request('POST', '/api/fs/scan-client', { folderName: 'mixed-malicious-upload', client, files: pickedFiles });
   assert.equal(response.status, 400, '同一 HTTP 上传中的 .env 和 node_modules 必须使请求整体失败');

@@ -6,10 +6,18 @@
   const DEFAULT_UPLOAD_TIMEOUT_MS = 5 * 60 * 1000;
   const DEFAULT_SLOW_UPLOAD_NOTICE_MS = 20 * 1000;
   const DEFAULT_LONG_UPLOAD_NOTICE_MS = 60 * 1000;
+  const MAX_DECODED_TEXT_SIZE_DRIFT_BYTES = 3; // UTF-8 BOM is removed by File.text().
 
   function textBytes(content) {
     if (typeof TextEncoder === 'function') return new TextEncoder().encode(content).byteLength;
     return new Blob([content]).size;
+  }
+
+  function sourceBytes(candidate) {
+    const bytes = Number(candidate?.bytes);
+    if (Number.isFinite(bytes) && bytes >= 0) return bytes;
+    const fileBytes = Number(candidate?.file?.size);
+    return Number.isFinite(fileBytes) && fileBytes >= 0 ? fileBytes : null;
   }
 
   function requestTimeoutError(timeoutMs = DEFAULT_UPLOAD_TIMEOUT_MS) {
@@ -32,21 +40,37 @@
     if (!filter || typeof filter.isArchivableFile !== 'function' || typeof filter.extensionFor !== 'function') throw new Error('归档过滤器不可用，请刷新页面后重试');
 
     const files = [];
+    let skippedUnreadable = 0;
+    let skippedSizeMismatch = 0;
     const readStartedAt = nowMs();
-    notify({ phase: 'reading', done: 0, total: candidates.length });
+    const progress = (phase, extra = {}) => notify({ phase, total: candidates.length, accepted: files.length, skippedUnreadable, skippedSizeMismatch, ...extra });
+    progress('reading', { done: 0 });
     for (let index = 0; index < candidates.length; index += 1) {
       const item = candidates[index];
-      const content = await item.file.text();
+      let content;
+      try {
+        content = await item.file.text();
+      } catch (_) {
+        skippedUnreadable += 1;
+        progress('reading', { done: index + 1 });
+        continue;
+      }
       const bytes = textBytes(content);
+      const expectedBytes = sourceBytes(item);
+      if (expectedBytes !== null && Math.abs(expectedBytes - bytes) > MAX_DECODED_TEXT_SIZE_DRIFT_BYTES) {
+        skippedSizeMismatch += 1;
+        progress('reading', { done: index + 1 });
+        continue;
+      }
       if (filter.isArchivableFile({ relativePath: item.relativePath, bytes }, config)) {
         files.push({ relativePath: item.relativePath, content, bytes, extension: filter.extensionFor(item.relativePath), modifiedAt: now(item.file.lastModified).toISOString() });
       }
-      notify({ phase: 'reading', done: index + 1, total: candidates.length, accepted: files.length });
+      progress('reading', { done: index + 1 });
     }
 
     const readMs = Math.round(nowMs() - readStartedAt);
     const payloadBytes = files.reduce((total, file) => total + file.bytes, 0);
-    notify({ phase: 'uploading', total: candidates.length, accepted: files.length, payloadBytes, readMs, slow: false, longWait: false });
+    progress('uploading', { payloadBytes, readMs, slow: false, longWait: false });
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
     let timeoutId;
     let slowId;
@@ -65,18 +89,18 @@
           reject(requestTimeoutError(timeoutMs));
         }, timeoutMs);
       });
-      slowId = setTimeout(() => notify({ phase: 'uploading', total: candidates.length, accepted: files.length, payloadBytes, readMs, slow: true, longWait: false }), slowAfterMs);
-      longWaitId = setTimeout(() => notify({ phase: 'uploading', total: candidates.length, accepted: files.length, payloadBytes, readMs, slow: true, longWait: true }), longAfterMs);
+      slowId = setTimeout(() => progress('uploading', { payloadBytes, readMs, slow: true, longWait: false }), slowAfterMs);
+      longWaitId = setTimeout(() => progress('uploading', { payloadBytes, readMs, slow: true, longWait: true }), longAfterMs);
       const response = await Promise.race([request, timeout]);
       let data;
       try { data = await response.json(); } catch { throw new Error(`上传失败（HTTP ${response.status || '未知'}）`); }
       if (!response.ok) throw new Error(data.error || `上传失败（HTTP ${response.status}）`);
-      notify({ phase: 'success', total: candidates.length, accepted: files.length, payloadBytes, readMs, requestMs: Math.round(nowMs() - requestStartedAt), serverTiming: data.timing, imported: Number(data.imported) || 0, projectName: data.project?.name || options.folderName, duplicate: data.duplicate === true });
+      progress('success', { payloadBytes, readMs, requestMs: Math.round(nowMs() - requestStartedAt), serverTiming: data.timing, imported: Number(data.imported) || 0, projectName: data.project?.name || options.folderName, duplicate: data.duplicate === true });
       if (typeof options.onSuccess === 'function') await options.onSuccess(data);
       return data;
     } catch (error) {
       const message = error?.name === 'AbortError' ? requestTimeoutError(timeoutMs).message : (error?.message || '上传失败，请重试');
-      notify({ phase: 'error', total: candidates.length, accepted: files.length, payloadBytes, readMs, requestMs: Math.round(nowMs() - requestStartedAt), message });
+      progress('error', { payloadBytes, readMs, requestMs: Math.round(nowMs() - requestStartedAt), message });
       throw new Error(message);
     } finally {
       clearTimeout(timeoutId);

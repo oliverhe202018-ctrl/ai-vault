@@ -38,6 +38,24 @@ async function run(options = {}) {
   assert.ok(Number.isFinite(completion.readMs) && Number.isFinite(completion.requestMs), 'client success reports read and request timings');
   console.log('PASS client upload reports reading, uploading, and success for 483 files');
 
+  const chineseMarkdown = '# 语音自学报告\n\n这是可正常归档的中文 Markdown。\n';
+  const sizeMismatchCandidates = [
+    { relativePath: 'docs/voice_vocu_self_learning_report.md', bytes: Buffer.byteLength(chineseMarkdown), file: { size: Buffer.byteLength(chineseMarkdown), lastModified: 0, async text() { return chineseMarkdown; } } },
+    { relativePath: 'broken/size-mismatch.md', bytes: 1, file: { size: 1, lastModified: 0, async text() { return '# 实际内容远大于声明大小\n'; } } },
+    { relativePath: 'web/README.md', bytes: Buffer.byteLength('# After mismatch\n'), file: { size: Buffer.byteLength('# After mismatch\n'), lastModified: 0, async text() { return '# After mismatch\n'; } } }
+  ];
+  const mismatch = await run({
+    candidates: sizeMismatchCandidates,
+    fetchImpl: async (_url, options) => {
+      captured = JSON.parse(options.body);
+      return { ok: true, status: 201, async json() { return { imported: 2, project: { id: 'mismatch-id', name: 'mismatch' } }; } };
+    }
+  });
+  assert.deepEqual(captured.files.map(file => file.relativePath), ['docs/voice_vocu_self_learning_report.md', 'web/README.md'], 'a real source/content size mismatch is skipped without discarding later candidates');
+  assert.equal(captured.files[0].bytes, Buffer.byteLength(chineseMarkdown), 'Chinese Markdown uses UTF-8 byte length, not string.length');
+  assert.equal(mismatch.progress.at(-1).skippedSizeMismatch, 1, 'size mismatch is visible in upload progress statistics');
+  console.log('PASS client upload keeps Chinese Markdown and skips one mismatched file without aborting');
+
   const largeCandidate = index => ({ relativePath: `src/${index}.js`, file: { lastModified: 0, async text() { return `export const value${index} = '${'x'.repeat(100000)}';`; } } });
   const largeCandidates = Array.from({ length: 21 }, (_, index) => largeCandidate(index));
   const complete = await run({
