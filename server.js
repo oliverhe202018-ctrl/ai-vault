@@ -19,6 +19,7 @@ const lowValueScan = require('./low-value-scan');
 const freshnessScan = require('./freshness-scan');
 const titleClusterCollapse = require('./title-cluster-collapse');
 const graphCache = require('./graph-cache');
+const { activeProjects, potentialDuplicateProjectPairs, resolveProject } = require('./project-resolver');
 
 const PORT = process.env.PORT || 3000;
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -184,33 +185,21 @@ const saveMcpEvents = store.saveMcpEvents.bind(store);
 const recordMcpEvent = store.recordMcpEvent.bind(store);
 function recordRetrievalEvent(query, found, confidence, projectId) { recordMcpEvent({ tool: 'retrieve_evidence', query, found, confidence, projectId }); }
 function recordSaveMemoryEvent(noteId, title, projectId) { recordMcpEvent({ tool: 'save_memory', noteId, title, projectId }); }
-function projectSourceRootBasename(sourceRoot) {
-  return String(sourceRoot || '').replace(/[\\/]+$/, '').split(/[\\/]/).pop() || '';
-}
-function projectSourceRoot(project) {
-  // SQLite 项目表将根路径持久化在 location/settings；sourceRoot 保留为兼容旧内存对象。
-  return project?.sourceRoot || project?.location?.rootPath || project?.settings?.projectRoot || '';
-}
 function projectDisplayList(data) {
-  return data.projects.map(project => `${project.name || project.id} (${project.id})`).join('、');
+  return activeProjects(data).map(project => `${project.name || project.id} (${project.id})`).join('、');
 }
-// 写入场景的唯一项目解析入口：ID 优先，其次精确匹配项目名称或 sourceRoot 文件夹名。
-// 不做包含匹配，且歧义/缺失均明确失败，避免错误内容静默写入 personal-vault。
+// 写入场景的唯一项目解析入口。resolveProject 的 null/ambiguous 结果必须显式处理。
 function resolveProjectId(data, projectHint) {
   const requested = String(projectHint || '').trim();
   const available = projectDisplayList(data) || '（无已注册项目）';
   if (!requested) {
     throw new Error(`project_id is required. 请传入项目名称或精确 projectId；如需归档到个人 Vault，请显式传入 "personal-vault"。可选项目：${available}`);
   }
-  const exactId = data.projects.filter(project => project.id === requested);
-  if (exactId.length === 1) return exactId[0].id;
-  const normalized = requested.toLowerCase();
-  const matches = data.projects.filter(project => [project.id, project.name, projectSourceRootBasename(projectSourceRoot(project))]
-    .some(value => String(value || '').toLowerCase() === normalized));
-  if (matches.length === 1) return matches[0].id;
-  if (matches.length > 1) {
-    throw new Error(`项目标识 "${requested}" 匹配到多个项目：${matches.map(project => `${project.name || project.id} (${project.id})`).join('、')}。请改用精确 projectId。`);
+  const result = resolveProject(data, requested);
+  if (result?.ambiguous) {
+    throw new Error(`项目标识 "${requested}" 匹配到多个项目：${result.candidates.map(project => `${project.name || project.id} (${project.id})`).join('、')}。请改用精确 projectId。`);
   }
+  if (result) return result.id;
   throw new Error(`无法匹配到项目 "${requested}"。请确认项目名称或改用精确 projectId。可选项目：${available}`);
 }
 function archiveProposalToNote(proposal, data, requestedProjectId) {
@@ -242,9 +231,10 @@ function resolveCompatProjectId(data, requestedProjectId, endpoint, req) {
   if (requested) {
     try { return resolveProjectId(data, requested); } catch { /* preserve legacy fallback for non-write callers */ }
   }
-  const fallback = data.projects.some(project => project.id === 'personal-vault')
+  const projects = activeProjects(data);
+  const fallback = projects.some(project => project.id === 'personal-vault')
     ? 'personal-vault'
-    : data.projects[0]?.id;
+    : projects[0]?.id;
   if (!fallback) throw new Error('No registered AI Vault project is available');
   console.warn(
     `[COMPAT-WARNING] project_id missing/invalid, endpoint=${endpoint}, ` +
@@ -253,9 +243,7 @@ function resolveCompatProjectId(data, requestedProjectId, endpoint, req) {
   return fallback;
 }
 function requireRegisteredProjectId(data, requestedProjectId) {
-  const projectId = String(requestedProjectId || '').trim();
-  if (!projectId || !data.projects.some(project => project.id === projectId)) throw new Error('project_id is required and must reference a registered project');
-  return projectId;
+  return resolveProjectId(data, requestedProjectId);
 }
 const loadSecrets = store.loadSecrets.bind(store);
 const saveSecrets = store.saveSecrets.bind(store);
@@ -1355,18 +1343,40 @@ function archiveWorkspaceProject(data, folderName) {
   return archiveScannedProject(data, scan, { location: { type: 'local', hostId: LOCAL_HOST_ID, hostLabel: LOCAL_HOST_LABEL, rootPath: scan.rootPath } });
 }
 
+function projectLocationCompleteness(location) {
+  if (!location || typeof location !== 'object') return 0;
+  return ['type', 'hostId', 'hostLabel', 'rootPath'].reduce((score, key) => score + (String(location[key] || '').trim() ? 1 : 0), 0);
+}
+
+function preferredProjectLocation(existingLocation, scannedLocation) {
+  return projectLocationCompleteness(scannedLocation) >= projectLocationCompleteness(existingLocation)
+    ? scannedLocation
+    : existingLocation;
+}
+
 function archiveScannedProject(data, scan, options = {}) {
   const sourceRoot = options.sourceRoot || scan.rootPath;
   const sourceLabel = options.sourceLabel || scan.rootPath;
   const fileLabel = candidate => options.fileLabelBase ? `${options.fileLabelBase}/${candidate.relativePath}` : path.join(scan.rootPath, candidate.relativePath);
   const location = options.location || { type: 'local', hostId: LOCAL_HOST_ID, hostLabel: LOCAL_HOST_LABEL, rootPath: sourceRoot };
   const expectedProjectId = `${options.projectIdPrefix || 'workspace'}-${contentHash(`${location.hostId}\0${sourceRoot}`)}`;
-  const existing = data.projects.find(project => (project.location?.hostId === location.hostId && workspaceProjectRoot(project) === sourceRoot) || (!project.location && workspaceProjectRoot(project) === sourceRoot) || project.id === expectedProjectId);
+  const projectHint = options.projectName || scan.packageInfo?.name || scan.folderName;
+  const exactLocationMatch = activeProjects(data).find(project => (project.location?.hostId === location.hostId && workspaceProjectRoot(project) === sourceRoot) || (!project.location && workspaceProjectRoot(project) === sourceRoot) || project.id === expectedProjectId);
+  // A path is only comparable on the same host.  Name-based matching may join
+  // an old location-less MCP project, but must not collapse two distinct remote
+  // hosts that happen to have identically named repositories.
+  const sameHostCandidates = activeProjects(data).filter(project => !project.location || project.location.hostId === location.hostId);
+  const resolved = exactLocationMatch || resolveProject(data, projectHint, { projects: sameHostCandidates });
+  if (resolved?.ambiguous) {
+    throw new Error(`项目 "${projectHint}" 匹配到多个已有项目：${resolved.candidates.map(project => `${project.name} (${project.id})`).join('、')}。请使用更精确的项目名称或先人工合并。`);
+  }
+  const existing = resolved || null;
   const projectId = existing?.id || expectedProjectId;
   const now = new Date().toISOString();
   const descriptionParts = [scan.packageInfo?.description, `${archiveLocationLabel(location.type)}项目：${scan.folderName}，已扫描 ${scan.fileCount} 个安全文本文件。`, scan.packageInfo?.scripts?.length ? `可用脚本：${scan.packageInfo.scripts.join(', ')}` : '', scan.runtimeHint ? `运行线索：${scan.runtimeHint}` : '', location.type === 'client-local' ? '重新同步时需在浏览器中重新选择此文件夹。' : ''].filter(Boolean);
-  const projectRoot = options.projectRoot !== undefined ? options.projectRoot : scan.rootPath;
-  const project = { ...(existing || {}), id: projectId, name: options.projectName || scan.packageInfo?.name || scan.folderName, description: descriptionParts.join('\n'), color: existing?.color || '#69d8e2', settings: { ...(existing?.settings || {}), projectRoot, workspaceArchiveFingerprint: scan.fingerprint, workspaceArchivedAt: now, ...(options.extraSettings || {}) }, sourceRoot, location, brainEnabled: true, continuousArchive: options.continuousArchive ?? true, modelPreference: existing?.modelPreference || '默认', createdAt: existing?.createdAt || now, lastScannedAt: now, scan: { fileCount: scan.fileCount, extensions: scan.extensions, readme: scan.readme, packageInfo: scan.packageInfo, runtimeHint: scan.runtimeHint } };
+  const selectedLocation = preferredProjectLocation(existing?.location, location);
+  const projectRoot = selectedLocation?.rootPath || (options.projectRoot !== undefined ? options.projectRoot : scan.rootPath);
+  const project = { ...(existing || {}), id: projectId, name: existing?.name || projectHint, description: descriptionParts.join('\n'), color: existing?.color || '#69d8e2', settings: { ...(existing?.settings || {}), projectRoot, workspaceArchiveFingerprint: scan.fingerprint, workspaceArchivedAt: now, ...(options.extraSettings || {}) }, sourceRoot: selectedLocation?.rootPath || sourceRoot, location: selectedLocation, brainEnabled: true, continuousArchive: options.continuousArchive ?? true, modelPreference: existing?.modelPreference || '默认', createdAt: existing?.createdAt || now, lastScannedAt: now, scan: { fileCount: scan.fileCount, extensions: scan.extensions, readme: scan.readme, packageInfo: scan.packageInfo, runtimeHint: scan.runtimeHint } };
   if (existing) data.projects[data.projects.indexOf(existing)] = project; else data.projects.push(project);
   const selectedPaths = new Set(scan.candidates.map(candidate => candidate.relativePath));
   const sourceTitlePrefix = `${scan.folderName} · `;
@@ -1720,7 +1730,7 @@ function getDatabaseHealth() {
 }
 
 function buildSystemOverview(data, projectId) {
-  const projects = Array.isArray(data.projects) ? data.projects : [];
+  const projects = activeProjects(data);
   // [C5] 笔记侧统计改 SQL 聚合（store.getOverviewNoteStats），不再遍历全量 notes；
   // 快照 diff 验证：改动前后 /api/system/overview 响应逐字段一致（artifacts/overview-before/after.json）
   const noteAgg = store.getOverviewNoteStats();
@@ -2159,7 +2169,7 @@ const server = http.createServer(async (req, res) => {
       ? buildGraphCached(notes, { includeSuggested: query.includeSuggested === '1' }, `notes:${projectId}:${search}:${category}:${pageN}:${pageSizeN}:${limitN}:${query.includeSuggested === '1'}`)
       : { nodes: [], links: [], meta: { skipped: true, reason: 'graph=0' } };
     const tGraph = Date.now();
-    const payload = { projectId, notes, categories: data.categories, projects: data.projects, graph };
+    const payload = { projectId, notes, categories: data.categories, projects: activeProjects(data), graph };
     if (pageN > 0 && pageSizeN > 0) { payload.total = total; payload.page = pageN; payload.pageSize = pageSizeN; }
     sendJson(res, 200, payload);
     console.log(`[perf] /api/notes loadData=${loadDataMs}ms filter=${tFilter - t0}ms buildGraph=${tGraph - tFilter}ms send=${Date.now() - tGraph}ms total=${Date.now() - tLoad0}ms notes=${notes.length}/${total} links=${graph.links.length} meta=${JSON.stringify(graph.meta)}`);
@@ -2653,7 +2663,7 @@ const server = http.createServer(async (req, res) => {
       timing.normalizeMs = Date.now() - normalizeStartedAt;
       const archiveStartedAt = Date.now();
       const scan = projectScanFromFiles(folderName, folderName, files);
-      const existing = data.projects.find(project => project.location?.hostId === location.hostId && workspaceProjectRoot(project) === folderName);
+      const existing = activeProjects(data).find(project => project.location?.hostId === location.hostId && workspaceProjectRoot(project) === folderName);
       if (existing?.settings?.workspaceArchiveFingerprint === scan.fingerprint) {
         timing.archiveMs = Date.now() - archiveStartedAt;
         timing.saveMs = 0;
@@ -2688,7 +2698,7 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/workspace-projects' && method === 'GET') {
     const listing = listWorkspaceProjects();
     if (listing.error) return sendJson(res, 200, { root: PROJECTS_ROOT, error: listing.error, projects: [] });
-    const archivedProjects = new Map(data.projects.map(project => [workspaceProjectRoot(project), project]).filter(([root]) => root));
+    const archivedProjects = new Map(activeProjects(data).map(project => [workspaceProjectRoot(project), project]).filter(([root]) => root));
     return sendJson(res, 200, { root: PROJECTS_ROOT, projects: listing.projects.map(scan => {
       const project = archivedProjects.get(scan.rootPath);
       const archived = Boolean(project && project.settings?.workspaceArchiveFingerprint === scan.fingerprint);
@@ -2919,7 +2929,8 @@ const server = http.createServer(async (req, res) => {
   }
   if (pathname === '/api/system/stats' && method === 'GET') {
     const totalNotes = data.notes.length;
-    const totalProjects = data.projects.length;
+    const visibleProjects = activeProjects(data);
+    const totalProjects = visibleProjects.length;
     const tagsSet = new Set();
     const kindsSet = new Set();
     const categoriesSet = new Set();
@@ -2929,7 +2940,7 @@ const server = http.createServer(async (req, res) => {
       if (note.category) categoriesSet.add(note.category);
     });
 
-    const projectStats = data.projects.map(p => {
+    const projectStats = visibleProjects.map(p => {
       const pNotes = data.notes.filter(n => (n.projectId || 'personal-vault') === p.id);
       let latestUpdate = p.updatedAt || p.createdAt || null;
       pNotes.forEach(n => {
@@ -2962,16 +2973,44 @@ const server = http.createServer(async (req, res) => {
       communityCounts
     });
   }
-  if (pathname === '/api/projects' && method === 'GET') return sendJson(res, 200, { projects: data.projects });
+  if (pathname === '/api/projects' && method === 'GET') return sendJson(res, 200, { projects: activeProjects(data) });
+  if (pathname === '/api/projects/duplicates' && method === 'GET') {
+    const noteCounts = data.notes.reduce((counts, note) => (counts[note.projectId] = (counts[note.projectId] || 0) + 1, counts), {});
+    const duplicates = potentialDuplicateProjectPairs(data).map(([left, right]) => ({
+      projects: [left, right].map(project => ({ ...project, noteCount: noteCounts[project.id] || 0 }))
+    }));
+    return sendJson(res, 200, { duplicates });
+  }
   if (pathname === '/api/projects' && method === 'POST') {
     try {
       const body = await parseJsonBody(req);
       if (body.importRoot) return sendJson(res, 400, { error: '目录项目必须通过 /api/fs/browse → /api/fs/scan → /api/fs/archive 导入' });
       if (body.manual !== true) return sendJson(res, 400, { error: '请先扫描目录；如需不关联目录的项目，请显式传入 manual=true' });
-      const project = { id: `project-${Date.now()}`, name: String(body.name || '未命名项目'), description: String(body.description || ''), color: String(body.color || '#55b8ff'), settings: { ...(body.settings && typeof body.settings === 'object' ? body.settings : {}) }, brainEnabled: true, continuousArchive: false, modelPreference: '默认', createdAt: new Date().toISOString() };
+      const requestedName = String(body.name || '未命名项目').trim();
+      const match = resolveProject(data, requestedName);
+      if (match?.ambiguous) return sendJson(res, 409, { error: `项目名称 "${requestedName}" 匹配到多个已有项目：${match.candidates.map(project => `${project.name} (${project.id})`).join('、')}。请使用已有项目或提供更精确的名称。`, candidates: match.candidates });
+      if (match) return sendJson(res, 409, { error: `项目名称 "${requestedName}" 已匹配已有项目 ${match.name} (${match.id})；不会重复新建。`, project: match });
+      const project = { id: `project-${Date.now()}`, name: requestedName, description: String(body.description || ''), color: String(body.color || '#55b8ff'), settings: { ...(body.settings && typeof body.settings === 'object' ? body.settings : {}) }, brainEnabled: true, continuousArchive: false, modelPreference: '默认', createdAt: new Date().toISOString() };
       data.projects.push(project); saveData(data);
       return sendJson(res, 201, { success: true, project });
     } catch { return sendJson(res, 400, { error: 'Invalid JSON' }); }
+  }
+  if (pathname === '/api/projects/merge' && method === 'POST') {
+    try {
+      const body = await parseJsonBody(req);
+      const keepProjectId = String(body.keepProjectId || '').trim();
+      const mergeFromProjectId = String(body.mergeFromProjectId || '').trim();
+      if (!keepProjectId || !mergeFromProjectId) return sendJson(res, 400, { error: 'keepProjectId and mergeFromProjectId are required' });
+      if (keepProjectId === mergeFromProjectId) return sendJson(res, 400, { error: 'Cannot merge a project into itself' });
+      const result = store.mergeProjects({ keepProjectId, mergeFromProjectId, audit: { tokenId: authInfo?.id, tokenName: authInfo?.name, ip: req.socket.remoteAddress } });
+      const keep = data.projects.find(project => project.id === keepProjectId);
+      const source = data.projects.find(project => project.id === mergeFromProjectId);
+      if (keep) keep.location = result.location;
+      if (source) source.mergedInto = keepProjectId;
+      data.notes.forEach(note => { if (note.projectId === mergeFromProjectId) note.projectId = keepProjectId; });
+      scheduleVectorAndLinksUpdate(loadData());
+      return sendJson(res, 200, { success: true, keepProjectId, mergeFromProjectId, migratedNoteCount: result.notesMoved, location: result.location, mergedAt: result.mergedAt });
+    } catch (error) { return sendJson(res, 400, { error: error.message || 'Project merge failed' }); }
   }
   if (pathname.startsWith('/api/projects/') && method === 'PUT') {
     try {

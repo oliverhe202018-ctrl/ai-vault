@@ -128,6 +128,7 @@ function migrateSchema(conn = getDb()) {
       model_preference TEXT DEFAULT '默认',
       settings_json TEXT,
       location_json TEXT,
+      merged_into TEXT,
       created_at TEXT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS notes (
@@ -156,6 +157,7 @@ function migrateSchema(conn = getDb()) {
     const notesSchemaCols = conn.prepare('PRAGMA table_info(notes)').all().map(c => c.name);
     const projectSchemaCols = conn.prepare('PRAGMA table_info(projects)').all().map(c => c.name);
     if (!projectSchemaCols.includes('location_json')) execWithRetry('ALTER TABLE projects ADD COLUMN location_json TEXT', 'projects.location_json');
+    if (!projectSchemaCols.includes('merged_into')) execWithRetry('ALTER TABLE projects ADD COLUMN merged_into TEXT', 'projects.merged_into');
     if (!notesSchemaCols.includes('pin')) execWithRetry('ALTER TABLE notes ADD COLUMN pin INTEGER DEFAULT 0', 'notes.pin');
     if (!notesSchemaCols.includes('hit_count')) execWithRetry('ALTER TABLE notes ADD COLUMN hit_count INTEGER DEFAULT 0', 'notes.hit_count');
     if (!notesSchemaCols.includes('last_hit_at')) execWithRetry('ALTER TABLE notes ADD COLUMN last_hit_at TEXT', 'notes.last_hit_at');
@@ -555,7 +557,7 @@ function getIndexSummary() {
 // the startup path; full note bodies remain available from GET /api/notes/:id.
 function getNotesSummary(requestedProjectId) {
   const conn = getDb();
-  const projects = conn.prepare('SELECT * FROM projects ORDER BY created_at').all().map(rowToProject);
+  const projects = conn.prepare('SELECT * FROM projects WHERE COALESCE(merged_into, \'\')=\'\' ORDER BY created_at').all().map(rowToProject);
   const projectId = projects.some(project => project.id === requestedProjectId)
     ? requestedProjectId
     : (projects.find(project => project.id === 'personal-vault')?.id || projects[0]?.id || 'personal-vault');
@@ -661,6 +663,7 @@ function rowToProject(row) {
     modelPreference: row.model_preference || '默认',
     settings: parseJson(row.settings_json, {}),
     location: parseJson(row.location_json, null),
+    mergedInto: row.merged_into || null,
     createdAt: row.created_at
   };
 }
@@ -697,15 +700,16 @@ function saveData(data) {
   const conn = getDb();
   const tx = conn.transaction(() => {
     if (data.projects) {
-      const upsertProject = conn.prepare(`INSERT INTO projects (id,name,description,color,brain_enabled,continuous_archive,model_preference,settings_json,location_json,created_at)
-        VALUES (@id,@name,@description,@color,@brain_enabled,@continuous_archive,@model_preference,@settings_json,@location_json,@created_at)
-        ON CONFLICT(id) DO UPDATE SET name=@name,description=@description,color=@color,brain_enabled=@brain_enabled,continuous_archive=@continuous_archive,model_preference=@model_preference,settings_json=@settings_json,location_json=@location_json`);
+      const upsertProject = conn.prepare(`INSERT INTO projects (id,name,description,color,brain_enabled,continuous_archive,model_preference,settings_json,location_json,merged_into,created_at)
+        VALUES (@id,@name,@description,@color,@brain_enabled,@continuous_archive,@model_preference,@settings_json,@location_json,@merged_into,@created_at)
+        ON CONFLICT(id) DO UPDATE SET name=@name,description=@description,color=@color,brain_enabled=@brain_enabled,continuous_archive=@continuous_archive,model_preference=@model_preference,settings_json=@settings_json,location_json=@location_json,merged_into=@merged_into`);
       // [P0-fix] 移除 projects 差集 DELETE：无删除项目 API，该语句唯一作用是过时快照回写时吞掉新建项目行
       data.projects.forEach(p => {
         upsertProject.run({
           id: p.id, name: p.name || '未命名', description: p.description || '', color: p.color || '#55b8ff',
           brain_enabled: p.brainEnabled !== false ? 1 : 0, continuous_archive: p.continuousArchive ? 1 : 0,
-          model_preference: p.modelPreference || '默认', settings_json: stringifyJson(p.settings || {}), location_json: p.location ? stringifyJson(p.location) : null, created_at: p.createdAt || new Date().toISOString()
+          model_preference: p.modelPreference || '默认', settings_json: stringifyJson(p.settings || {}), location_json: p.location ? stringifyJson(p.location) : null,
+          merged_into: p.mergedInto || null, created_at: p.createdAt || new Date().toISOString()
         });
       });
     }
@@ -1739,6 +1743,39 @@ function countAudit() {
   return getDb().prepare('SELECT COUNT(*) AS n FROM audit_log').get().n;
 }
 
+function locationCompleteness(location) {
+  if (!location || typeof location !== 'object') return 0;
+  return ['type', 'hostId', 'hostLabel', 'rootPath'].reduce((score, key) => score + (String(location[key] || '').trim() ? 1 : 0), 0);
+}
+
+// Explicit project merge: move project-scoped records, retain the source as a
+// tombstone, and record the non-reversible action in the same transaction.
+function mergeProjects({ keepProjectId, mergeFromProjectId, audit = {} }) {
+  const conn = getDb();
+  const tx = conn.transaction(() => {
+    const keep = conn.prepare('SELECT * FROM projects WHERE id=?').get(keepProjectId);
+    const source = conn.prepare('SELECT * FROM projects WHERE id=?').get(mergeFromProjectId);
+    if (!keep) throw new Error(`Keep project not found: ${keepProjectId}`);
+    if (!source) throw new Error(`Source project not found: ${mergeFromProjectId}`);
+    if (keep.merged_into) throw new Error(`Keep project is already merged into: ${keep.merged_into}`);
+    if (source.merged_into) throw new Error(`Source project is already merged into: ${source.merged_into}`);
+    const keepLocation = parseJson(keep.location_json, null);
+    const sourceLocation = parseJson(source.location_json, null);
+    const location = locationCompleteness(sourceLocation) > locationCompleteness(keepLocation) ? sourceLocation : keepLocation;
+    const now = new Date().toISOString();
+    const notesMoved = conn.prepare('UPDATE notes SET project_id=?, updated_at=? WHERE project_id=?').run(keepProjectId, now, mergeFromProjectId).changes;
+    // Retrieval uses chunks.project_id as a scope filter, so it must move with its note.
+    conn.prepare('UPDATE chunks SET project_id=? WHERE project_id=?').run(keepProjectId, mergeFromProjectId);
+    conn.prepare('UPDATE projects SET location_json=? WHERE id=?').run(stringifyJson(location), keepProjectId);
+    conn.prepare('UPDATE projects SET merged_into=? WHERE id=?').run(keepProjectId, mergeFromProjectId);
+    const detail = JSON.stringify({ keepProjectId, mergeFromProjectId, migratedNoteCount: notesMoved, locationTakenFrom: location === sourceLocation ? mergeFromProjectId : keepProjectId });
+    conn.prepare('INSERT INTO audit_log (timestamp,token_id,token_name,action,resource_id,ip,detail) VALUES (?,?,?,?,?,?,?)')
+      .run(now, audit.tokenId || null, audit.tokenName || null, 'project_merge', mergeFromProjectId, audit.ip || null, detail);
+    return { notesMoved, location, mergedAt: now };
+  });
+  return tx();
+}
+
 // ─ [P1-T1] sqlite-vec 向量操作 ──
 function hasVecSupport() { return Boolean(sqliteVec); }
 
@@ -2415,6 +2452,7 @@ module.exports = {
   loadSecrets, saveSecrets,
   hashToken, initTokens, ensureBootstrapAdminToken, findTokenByValue, listTokens, createToken, revokeToken, getTokenPlaintext,
   writeAudit, listAudit, countAudit,
+  mergeProjects,
   saveEntity, listEntities, saveEntityLink, getEntityLinks, getNoteEntities, getCrossProjectEntities,
   saveHandoff, getLatestHandoff, listHandoffs,
   markNoteSuperseded, getCurrentNotes, computeContentHash, findNoteIdByHash,
