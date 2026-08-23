@@ -1760,7 +1760,7 @@ function parseMultipartImport(buffer, contentType) {
   return fields;
 }
 
-const VERSIONED_PUBLIC_ASSETS = new Set(['archive-filter.js', 'client-directory-scan.js', 'usage-panel.js']);
+const VERSIONED_PUBLIC_ASSETS = new Set(['archive-filter.js', 'client-directory-scan.js', 'client-local-upload.js', 'usage-panel.js']);
 
 function publicAssetVersion(assetName) {
   if (!VERSIONED_PUBLIC_ASSETS.has(assetName)) return '';

@@ -89,7 +89,7 @@ function cleanup() {
     const html = await rawRequest('/index.html');
     assert.ok(String(html.headers['cache-control']).includes('no-store'), 'index.html keeps no-store');
     const htmlText = html.buffer.toString('utf8');
-    for (const asset of ['archive-filter.js', 'client-directory-scan.js', 'usage-panel.js']) {
+    for (const asset of ['archive-filter.js', 'client-directory-scan.js', 'client-local-upload.js', 'usage-panel.js']) {
       const match = htmlText.match(new RegExp(`src="/${asset.replace('.', '\\.') }\\?v=([a-f0-9]{12})"`));
       assert.ok(match, `${asset} URL contains a 12-character content hash`);
       const expectedVersion = crypto.createHash('sha256').update(fs.readFileSync(path.join(__dirname, '..', '..', 'public', asset))).digest('hex').slice(0, 12);

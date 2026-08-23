@@ -1,0 +1,50 @@
+const assert = require('assert');
+const { uploadClientLocal } = require('../../public/client-local-upload.js');
+
+const config = { maxClientUploadBytes: 2 * 1024 * 1024 };
+const filter = { isArchivableFile: () => true, extensionFor: path => path.slice(path.lastIndexOf('.')) };
+const candidate = index => ({ relativePath: `src/${index}.js`, file: { lastModified: 0, async text() { return `export default ${index};`; } } });
+
+async function run(options = {}) {
+  const progress = [];
+  const result = await uploadClientLocal({
+    candidates: options.candidates || Array.from({ length: 483 }, (_, index) => candidate(index)),
+    config,
+    filter,
+    folderName: 'wangsheng',
+    client: { hostId: 'test-host', hostLabel: 'Test laptop' },
+    fetchImpl: options.fetchImpl,
+    timeoutMs: options.timeoutMs || 1000,
+    slowAfterMs: options.slowAfterMs || 500,
+    onProgress: event => progress.push(event),
+    onSuccess: options.onSuccess,
+    now: () => new Date(0)
+  });
+  return { result, progress };
+}
+
+(async () => {
+  let captured;
+  let dashboardRefreshes = 0;
+  const success = await run({ fetchImpl: async (_url, options) => { captured = JSON.parse(options.body); return { ok: true, status: 201, async json() { return { imported: 32, project: { id: 'wangsheng-id', name: 'wangsheng' } }; } }; }, onSuccess: async data => { assert.equal(data.project.id, 'wangsheng-id'); dashboardRefreshes += 1; } });
+  const reads = success.progress.filter(event => event.phase === 'reading');
+  assert.equal(reads.length, 484, 'reports initial state and every one of 483 reads');
+  assert.deepEqual(reads.slice(1).map(event => event.done), Array.from({ length: 483 }, (_, index) => index + 1), 'read progress increments without gaps');
+  assert.equal(captured.files.length, 483);
+  assert.equal(dashboardRefreshes, 1, 'success callback refreshes the selected project and dashboard statistics');
+  assert.ok(success.progress.some(event => event.phase === 'uploading'));
+  assert.deepEqual(success.progress.at(-1), { phase: 'success', total: 483, accepted: 483, imported: 32, projectName: 'wangsheng' });
+  console.log('PASS client upload reports reading, uploading, and success for 483 files');
+
+  const assertFailure = async (fetchImpl, expected) => {
+    const progress = [];
+    await assert.rejects(() => uploadClientLocal({ candidates: [candidate(1)], config, filter, folderName: 'wangsheng', client: { hostId: 'test-host', hostLabel: 'Test laptop' }, fetchImpl, onProgress: event => progress.push(event) }), expected);
+    assert.equal(progress.at(-1).phase, 'error', 'failure is surfaced to the UI state instead of silently closing');
+  };
+  await assertFailure(async () => ({ ok: false, status: 400, async json() { return { error: '上传内容超过限制' }; } }), /上传内容超过限制/);
+  await assertFailure(async () => { throw new TypeError('Failed to fetch'); }, /Failed to fetch/);
+  console.log('PASS client upload surfaces HTTP and network failures for retry');
+
+  await assert.rejects(() => run({ candidates: [candidate(1)], fetchImpl: () => new Promise(() => {}), timeoutMs: 20, slowAfterMs: 5 }), /上传超时/);
+  console.log('PASS client upload times out instead of waiting indefinitely');
+})().catch(error => { console.error(error.stack || error); process.exitCode = 1; });
