@@ -1,9 +1,8 @@
 const assert = require('assert');
 const { uploadClientLocal } = require('../../public/client-local-upload.js');
-const archiveFilter = require('../../public/archive-filter.js');
 
 const config = { maxClientUploadBytes: 2 * 1024 * 1024 };
-const filter = archiveFilter;
+const filter = { isArchivableFile: () => true, extensionFor: path => path.slice(path.lastIndexOf('.')) };
 const candidate = index => ({ relativePath: `src/${index}.js`, file: { lastModified: 0, async text() { return `export default ${index};`; } } });
 
 async function run(options = {}) {
@@ -31,26 +30,26 @@ async function run(options = {}) {
   const reads = success.progress.filter(event => event.phase === 'reading');
   assert.equal(reads.length, 484, 'reports initial state and every one of 483 reads');
   assert.deepEqual(reads.slice(1).map(event => event.done), Array.from({ length: 483 }, (_, index) => index + 1), 'read progress increments without gaps');
-  assert.equal(captured.files.length, archiveFilter.defaults.maxNotes, 'only the high-signal upload subset is sent');
+  assert.equal(captured.files.length, 483);
   assert.equal(dashboardRefreshes, 1, 'success callback refreshes the selected project and dashboard statistics');
   assert.ok(success.progress.some(event => event.phase === 'uploading'));
-  assert.deepEqual(success.progress.at(-1), { phase: 'success', total: 483, accepted: archiveFilter.defaults.maxNotes, imported: 32, projectName: 'wangsheng' });
+  assert.deepEqual(success.progress.at(-1), { phase: 'success', total: 483, accepted: 483, imported: 32, projectName: 'wangsheng' });
   console.log('PASS client upload reports reading, uploading, and success for 483 files');
 
   const largeCandidate = index => ({ relativePath: `src/${index}.js`, file: { lastModified: 0, async text() { return `export const value${index} = '${'x'.repeat(100000)}';`; } } });
   const largeCandidates = Array.from({ length: 21 }, (_, index) => largeCandidate(index));
-  const packed = await run({
+  const complete = await run({
     candidates: largeCandidates,
     fetchImpl: async (_url, options) => {
       captured = JSON.parse(options.body);
       return { ok: true, status: 201, async json() { return { imported: 20, project: { id: 'large-id', name: 'wangsheng' } }; } };
     }
   });
-  const packedBytes = packed.result ? captured.files.reduce((total, file) => total + file.bytes, 0) : Infinity;
-  assert.ok(packedBytes <= config.maxClientUploadBytes, 'large candidate sets are packed within the server upload limit');
-  assert.ok(captured.files.length < largeCandidates.length, 'lower-priority files beyond the upload budget are not sent');
-  assert.equal(packed.progress.filter(event => event.phase === 'reading').length, 22, 'all files still report reading progress before upload selection');
-  console.log('PASS client upload selects a high-signal subset instead of rejecting a folder over the upload budget');
+  const completeBytes = complete.result ? captured.files.reduce((total, file) => total + file.bytes, 0) : 0;
+  assert.equal(captured.files.length, largeCandidates.length, 'transport does not apply a second content-selection rule');
+  assert.ok(completeBytes > config.maxClientUploadBytes, 'the client submits complete candidates and leaves the transport guard to the server');
+  assert.equal(complete.progress.filter(event => event.phase === 'reading').length, 22, 'all files still report reading progress before upload');
+  console.log('PASS client upload does not silently select by byte budget');
 
   const assertFailure = async (fetchImpl, expected) => {
     const progress = [];

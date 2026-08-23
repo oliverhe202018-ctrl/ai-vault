@@ -81,39 +81,9 @@
     return isSafeRelativePath(relativePath) && !parts.some(part => isIgnoredDirectory(part, rules)) && allowed.has(extensionFor(relativePath)) && !sensitive.test(name) && Number.isFinite(bytes) && bytes >= 0 && bytes <= Number(rules.maxFileBytes);
   }
 
-  function archiveFilePriority(file) {
-    const relativePath = normaliseRelativePath(file && file.relativePath);
-    const name = relativePath.split('/').at(-1)?.toLowerCase() || '';
-    const lowerPath = relativePath.toLowerCase();
-    if (/^readme/.test(name)) return 0;
-    if (['package.json', 'pyproject.toml', 'requirements.txt', 'go.mod', 'cargo.toml'].includes(name)) return 1;
-    if (/^(docs?|architecture|design|decision|plan|roadmap|todo)/.test(lowerPath)) return 2;
-    if (/^(src\/)?(main|index|app|server)\./.test(lowerPath)) return 3;
-    return 5;
-  }
-
-  // Caller is responsible for validating each file. This deliberately selects
-  // a bounded high-signal subset before client-local content is transmitted.
-  function selectArchiveCandidates(files, config, maxTotalBytes) {
-    const rules = Object.assign({}, defaults, config || {});
-    const maxNotes = Number(rules.maxNotes);
-    const limit = Number(maxTotalBytes);
-    const boundedByBytes = Number.isFinite(limit) && limit >= 0;
-    let usedBytes = 0;
-    return (Array.isArray(files) ? files : []).slice()
-      .sort((left, right) => archiveFilePriority(left) - archiveFilePriority(right) || normaliseRelativePath(left.relativePath).localeCompare(normaliseRelativePath(right.relativePath)))
-      .reduce((selected, file) => {
-        const bytes = Number(file && file.bytes);
-        if (selected.length >= maxNotes || !Number.isFinite(bytes) || bytes < 0 || (boundedByBytes && usedBytes + bytes > limit)) return selected;
-        usedBytes += bytes;
-        selected.push(file);
-        return selected;
-      }, []);
-  }
-
   function publicConfig(overrides) {
     return Object.assign({}, defaults, overrides || {});
   }
 
-  return { defaults, normaliseRelativePath, isSafeRelativePath, extensionFor, isIgnoredDirectory, ignoredDirectoryPatterns, isArchivableFile, archiveFilePriority, selectArchiveCandidates, publicConfig };
+  return { defaults, normaliseRelativePath, isSafeRelativePath, extensionFor, isIgnoredDirectory, ignoredDirectoryPatterns, isArchivableFile, publicConfig };
 });

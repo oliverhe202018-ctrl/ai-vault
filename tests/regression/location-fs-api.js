@@ -1,4 +1,5 @@
 const assert = require('assert');
+const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
 const os = require('os');
@@ -173,6 +174,23 @@ async function run() {
   assert.equal(response.status, 400);
   response = await request('POST', '/api/fs/scan-client', { folderName: 'too-large', client, files: [{ relativePath: 'huge.txt', content: 'x'.repeat(180001), bytes: 180001, extension: '.txt' }] });
   assert.equal(response.status, 400);
+  // Regression: b5ed3a7 introduced a 3MiB application-level cumulative upload
+  // guard (alongside an 8MiB parser guard), not a Cloudflare or Node limit.
+  // Every file stays within maxFileBytes, so transport must retain this set.
+  const fullCandidateSet = Array.from({ length: 18 }, (_, index) => {
+    const content = `// candidate ${index}\n${'x'.repeat(179980)}`;
+    return { relativePath: `src/candidate-${index}.js`, content, bytes: Buffer.byteLength(content), extension: '.js' };
+  });
+  response = await request('POST', '/api/fs/scan-client', { folderName: 'over-three-megabytes', client, files: fullCandidateSet });
+  assert.equal(response.status, 201, JSON.stringify(response.body));
+  const expectedFingerprint = crypto.createHash('sha256');
+  fullCandidateSet.slice().sort((left, right) => left.relativePath.localeCompare(right.relativePath)).forEach(file => {
+    expectedFingerprint.update(file.relativePath, 'utf8');
+    expectedFingerprint.update('\0');
+    expectedFingerprint.update(file.content.replace(/\0/g, '').slice(0, 30000), 'utf8');
+    expectedFingerprint.update('\0');
+  });
+  assert.equal(response.body.project.settings.workspaceArchiveFingerprint, expectedFingerprint.digest('hex'), 'transport must preserve the complete candidate set for the existing curation path');
   console.log('PASS location/fs API migration, remote filtering, client-local upload validation and host identity');
 }
 

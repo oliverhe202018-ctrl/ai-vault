@@ -98,8 +98,12 @@ const ARCHIVE_FILTER_CONFIG = archiveFilter.publicConfig();
 const ARCHIVE_ALLOWED_EXTENSIONS = new Set(ARCHIVE_FILTER_CONFIG.allowedExtensions);
 const ARCHIVE_MAX_FILE_BYTES = ARCHIVE_FILTER_CONFIG.maxFileBytes;
 const ARCHIVE_MAX_SCANNED_FILES = ARCHIVE_FILTER_CONFIG.maxScannedFiles;
-const ARCHIVE_MAX_CLIENT_REQUEST_BYTES = 8 * 1024 * 1024;
-const ARCHIVE_MAX_CLIENT_UPLOAD_BYTES = 3 * 1024 * 1024;
+const ARCHIVE_MAX_NOTES = ARCHIVE_FILTER_CONFIG.maxNotes;
+// Application-level transport guards for client-local JSON uploads. They are
+// deliberately independent from curation: only ARCHIVE_MAX_NOTES selects notes.
+// Keep the content cap below the parser cap to allow for JSON framing overhead.
+const ARCHIVE_MAX_CLIENT_REQUEST_BYTES = 32 * 1024 * 1024;
+const ARCHIVE_MAX_CLIENT_UPLOAD_BYTES = 24 * 1024 * 1024;
 // [P3-T2] TLS 配置：环境变量指向证书；未配置时保持 HTTP 绑 127.0.0.1，配置后可绑 0.0.0.0
 const TLS_CERT = process.env.AI_VAULT_TLS_CERT || '';
 const TLS_KEY = process.env.AI_VAULT_TLS_KEY || '';
@@ -1170,6 +1174,15 @@ function workspaceProjectRoot(project) {
   return project?.location?.rootPath || project?.settings?.projectRoot || project?.sourceRoot || '';
 }
 
+function workspaceFilePriority(file) {
+  const name = path.basename(file.relativePath).toLowerCase();
+  if (/^readme/.test(name)) return 0;
+  if (['package.json', 'pyproject.toml', 'requirements.txt', 'go.mod', 'cargo.toml'].includes(name)) return 1;
+  if (/^(docs?|architecture|design|decision|plan|roadmap|todo)/.test(file.relativePath.toLowerCase())) return 2;
+  if (/^(src\/)?(main|index|app|server)\./.test(file.relativePath.toLowerCase())) return 3;
+  return 5;
+}
+
 function projectScanFromFiles(rootPath, folderName, files) {
   const byName = new Map(files.map(file => [file.relativePath.toLowerCase(), file]));
   const readme = files.find(file => /^readme(\.[^.]+)?$/i.test(path.basename(file.relativePath)));
@@ -1184,7 +1197,7 @@ function projectScanFromFiles(rootPath, folderName, files) {
   }
   const extensionMap = files.reduce((map, file) => map.set(file.extension || 'text', (map.get(file.extension || 'text') || 0) + 1), new Map());
   const extensions = [...extensionMap.entries()].sort((left, right) => right[1] - left[1]).slice(0, 8).map(([extension, count]) => ({ extension, count }));
-  const candidates = archiveFilter.selectArchiveCandidates(files, ARCHIVE_FILTER_CONFIG);
+  const candidates = files.slice().sort((left, right) => workspaceFilePriority(left) - workspaceFilePriority(right) || left.relativePath.localeCompare(right.relativePath)).slice(0, ARCHIVE_MAX_NOTES);
   const scan = { folderName, rootPath, scannedAt: new Date().toISOString(), fingerprint: workspaceProjectFingerprint(files), fileCount: files.length, extensions, readme: readme ? readme.relativePath : '', packageInfo, runtimeHint: requirementsFile ? requirementsFile.relativePath : '', candidates: candidates.map(({ relativePath, extension, bytes, modifiedAt }) => ({ relativePath, extension, bytes, modifiedAt })) };
   Object.defineProperty(scan, 'fileContents', { value: new Map(files.map(file => [file.relativePath, readWorkspaceText(file)])), enumerable: false });
   return scan;
