@@ -33,7 +33,9 @@ async function run(options = {}) {
   assert.equal(captured.files.length, 483);
   assert.equal(dashboardRefreshes, 1, 'success callback refreshes the selected project and dashboard statistics');
   assert.ok(success.progress.some(event => event.phase === 'uploading'));
-  assert.deepEqual(success.progress.at(-1), { phase: 'success', total: 483, accepted: 483, imported: 32, projectName: 'wangsheng' });
+  const completion = success.progress.at(-1);
+  assert.deepEqual({ phase: completion.phase, total: completion.total, accepted: completion.accepted, imported: completion.imported, projectName: completion.projectName }, { phase: 'success', total: 483, accepted: 483, imported: 32, projectName: 'wangsheng' });
+  assert.ok(Number.isFinite(completion.readMs) && Number.isFinite(completion.requestMs), 'client success reports read and request timings');
   console.log('PASS client upload reports reading, uploading, and success for 483 files');
 
   const largeCandidate = index => ({ relativePath: `src/${index}.js`, file: { lastModified: 0, async text() { return `export const value${index} = '${'x'.repeat(100000)}';`; } } });
@@ -50,6 +52,20 @@ async function run(options = {}) {
   assert.ok(completeBytes > config.maxClientUploadBytes, 'the client submits complete candidates and leaves the transport guard to the server');
   assert.equal(complete.progress.filter(event => event.phase === 'reading').length, 22, 'all files still report reading progress before upload');
   console.log('PASS client upload does not silently select by byte budget');
+
+  const originalSetTimeout = global.setTimeout;
+  const scheduledDelays = [];
+  global.setTimeout = (callback, delay, ...args) => {
+    scheduledDelays.push(delay);
+    return originalSetTimeout(callback, 0, ...args);
+  };
+  try {
+    await uploadClientLocal({ candidates: [candidate(1)], config, filter, folderName: 'wangsheng', client: { hostId: 'test-host', hostLabel: 'Test laptop' }, fetchImpl: async () => ({ ok: true, status: 201, async json() { return { imported: 1, project: { name: 'wangsheng' } }; } }) });
+  } finally {
+    global.setTimeout = originalSetTimeout;
+  }
+  assert.ok(scheduledDelays.some(delay => delay >= 5 * 60 * 1000), 'the default client upload deadline must not abort a server that takes longer than 60 seconds');
+  console.log('PASS client upload default deadline accommodates long successful server processing');
 
   const assertFailure = async (fetchImpl, expected) => {
     const progress = [];

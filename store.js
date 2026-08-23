@@ -2064,7 +2064,8 @@ function recordUsageEvent(event = {}) {
       const allowedKeys = [
         'candidateCount', 'extractedChunkCount', 'bytesRead', 'found', 'mode',
         'warning', 'reject', 'pass', 'addedTags', 'count', 'mergedCount',
-        'totalNotes', 'status', 'ruleMatched', 'stage',
+        'totalNotes', 'status', 'ruleMatched', 'stage', 'bodyBytes', 'bodyReadMs',
+        'firstByteMs', 'normalizeMs', 'archiveMs', 'saveMs', 'totalMs', 'duplicate',
         'inputTokens', 'outputTokens', 'totalTokens', 'estimatedTokensSaved', 'dedupedProposalCount'
       ];
       const sanitized = {};

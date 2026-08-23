@@ -15,6 +15,14 @@ const instanceFile = path.join(root, 'instance-id');
 const sshMock = path.join(root, 'ssh-mock.js');
 const sshMockCommand = path.join(root, 'ssh-mock.cmd');
 const port = 3721;
+const scaleNotes = Array.from({ length: 3800 }, (_, index) => ({
+  id: `scale-note-${index}`,
+  projectId: 'legacy',
+  title: `Scale note ${index}`,
+  content: `scale fixture ${index}`,
+  createdAt: '2026-01-01T00:00:00.000Z',
+  updatedAt: '2026-01-01T00:00:00.000Z'
+}));
 
 fs.mkdirSync(localProject, { recursive: true });
 fs.writeFileSync(path.join(localProject, 'README.md'), '# Local sample\n', 'utf8');
@@ -64,7 +72,8 @@ store.saveData({
   ],
   notes: [
     { id: 'legacy-note', projectId: 'legacy', title: 'Legacy note', content: 'old', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' },
-    { id: 'legacy-import-note', projectId: 'legacy-import', title: 'Legacy import note', content: 'old', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' }
+    { id: 'legacy-import-note', projectId: 'legacy-import', title: 'Legacy import note', content: 'old', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' },
+    ...scaleNotes
   ],
   categories: []
 });
@@ -183,6 +192,8 @@ async function run() {
   });
   response = await request('POST', '/api/fs/scan-client', { folderName: 'over-three-megabytes', client, files: fullCandidateSet });
   assert.equal(response.status, 201, JSON.stringify(response.body));
+  assert.ok(response.body.timing && Number.isFinite(response.body.timing.bodyReadMs) && Number.isFinite(response.body.timing.saveMs), 'client-local response exposes server-stage timing for diagnosis');
+  console.log(`[perf] client-local 3800-note baseline ${JSON.stringify(response.body.timing)}`);
   const expectedFingerprint = crypto.createHash('sha256');
   fullCandidateSet.slice().sort((left, right) => left.relativePath.localeCompare(right.relativePath)).forEach(file => {
     expectedFingerprint.update(file.relativePath, 'utf8');
@@ -191,6 +202,11 @@ async function run() {
     expectedFingerprint.update('\0');
   });
   assert.equal(response.body.project.settings.workspaceArchiveFingerprint, expectedFingerprint.digest('hex'), 'transport must preserve the complete candidate set for the existing curation path');
+  const notesAfterFirstArchive = store.loadData().notes.filter(note => note.projectId === response.body.project.id).length;
+  const repeated = await request('POST', '/api/fs/scan-client', { folderName: 'over-three-megabytes', client, files: fullCandidateSet });
+  assert.equal(repeated.status, 200, JSON.stringify(repeated.body));
+  assert.equal(repeated.body.duplicate, true, 'a retry of an already archived candidate set is idempotent');
+  assert.equal(store.loadData().notes.filter(note => note.projectId === response.body.project.id).length, notesAfterFirstArchive, 'idempotent retry does not duplicate automatic archive notes');
   console.log('PASS location/fs API migration, remote filtering, client-local upload validation and host identity');
 }
 

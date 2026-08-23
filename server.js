@@ -113,6 +113,7 @@ const BIND_HOST = process.env.AI_VAULT_HOST || (USE_TLS ? '0.0.0.0' : '127.0.0.1
 // [P3-T2] 限流：每 token 每 IP 60 req/min 滑动窗口
 const RATE_LIMIT_PER_MIN = 60;
 const rateLimitMap = new Map(); // key: `${tokenId}:${ip}` → [timestamps]
+const clientLocalArchiveInFlight = new Set();
 const vectorInitializationState = {
   phase: 'not_started',
   running: false,
@@ -1706,28 +1707,46 @@ function buildSystemOverview(data, projectId) {
   };
 }
 
-function parseJsonBody(req, maxBytes = 8 * 1024 * 1024) {
+function parseJsonBody(req, maxBytes = 8 * 1024 * 1024, options = {}) {
   return new Promise((resolve, reject) => {
     let body = '';
     let total = 0;
-    let failed = false;
+    let settled = false;
+    let firstChunkAt = null;
+    const startedAt = Date.now();
+    const report = status => {
+      try { options.onMetrics?.({ bodyBytes: total, bodyReadMs: Date.now() - startedAt, firstByteMs: firstChunkAt === null ? null : firstChunkAt - startedAt, stage: status }); } catch {}
+    };
+    const fail = error => {
+      if (settled) return;
+      settled = true;
+      report('body_failed');
+      reject(error);
+    };
+    const complete = value => {
+      if (settled) return;
+      settled = true;
+      report('body_complete');
+      resolve(value);
+    };
     req.on('data', chunk => {
-      if (failed) return;
+      if (settled) return;
+      if (firstChunkAt === null) firstChunkAt = Date.now();
       total += chunk.length;
       if (total > maxBytes) {
-        failed = true;
-        reject(new Error('请求体过大'));
+        fail(new Error('请求体过大'));
         req.destroy();
         return;
       }
       body += chunk;
     });
     req.on('end', () => {
-      if (failed) return;
-      if (!body) return resolve({});
-      try { resolve(JSON.parse(body)); } catch { reject(new Error('Invalid JSON')); }
+      if (settled) return;
+      if (!body) return complete({});
+      try { complete(JSON.parse(body)); } catch { fail(new Error('Invalid JSON')); }
     });
-    req.on('error', error => { if (!failed) reject(error); });
+    req.on('aborted', () => fail(new Error('请求在上传完成前中断')));
+    req.on('error', fail);
   });
 }
 function parseRawBody(req, maxBytes = 8 * 1024 * 1024) {
@@ -2563,22 +2582,48 @@ const server = http.createServer(async (req, res) => {
   }
   if (pathname === '/api/fs/scan-client' && method === 'POST') {
     const t0 = Date.now();
+    const timing = {};
     try {
-      const body = await parseJsonBody(req, ARCHIVE_MAX_CLIENT_REQUEST_BYTES);
+      const body = await parseJsonBody(req, ARCHIVE_MAX_CLIENT_REQUEST_BYTES, { onMetrics: metrics => Object.assign(timing, metrics) });
       const folderName = String(body?.folderName || '').trim().replace(/[\\/]+/g, ' ').slice(0, 120);
       if (!folderName || folderName.includes('\0')) throw new Error('请填写有效的文件夹名称');
+      const normalizeStartedAt = Date.now();
       const files = normaliseClientLocalFiles(body?.files);
       const uploadedBytes = files.reduce((total, file) => total + file.bytes, 0);
       if (uploadedBytes > ARCHIVE_MAX_CLIENT_UPLOAD_BYTES) throw new Error(`上传内容超过 ${Math.floor(ARCHIVE_MAX_CLIENT_UPLOAD_BYTES / 1024 / 1024)} MB 限制`);
       const location = clientLocalLocation(body?.client, folderName);
+      timing.normalizeMs = Date.now() - normalizeStartedAt;
+      const archiveStartedAt = Date.now();
       const scan = projectScanFromFiles(folderName, folderName, files);
-      const archived = archiveScannedProject(data, scan, { location, sourceRoot: `browser:${location.hostId}:${folderName}`, projectRoot: `browser:${folderName}`, fileLabelBase: `browser-local:${folderName}`, continuousArchive: false });
-      saveData(data);
-      store.recordUsageEvent({ eventType: 'workspace_archive', source: '/api/fs/scan-client', success: 1, durationMs: Date.now() - t0, resultCount: archived.imported, projectId: archived.project.id });
-      store.writeAudit({ tokenId: authInfo.id, tokenName: authInfo.name, action: 'client_local_workspace_archive', ip: req.socket.remoteAddress, resourceId: archived.project.id, detail: JSON.stringify({ fileCount: files.length, uploadedBytes, hostId: location.hostId }) });
-      return sendJson(res, 201, { success: true, ...archived });
+      const existing = data.projects.find(project => project.location?.hostId === location.hostId && workspaceProjectRoot(project) === folderName);
+      if (existing?.settings?.workspaceArchiveFingerprint === scan.fingerprint) {
+        timing.archiveMs = Date.now() - archiveStartedAt;
+        timing.saveMs = 0;
+        timing.totalMs = Date.now() - t0;
+        store.recordUsageEvent({ eventType: 'workspace_archive', source: '/api/fs/scan-client', success: 1, durationMs: timing.totalMs, resultCount: 0, projectId: existing.id, metadata: { ...timing, duplicate: true, status: 'duplicate' } });
+        store.writeAudit({ tokenId: authInfo.id, tokenName: authInfo.name, action: 'client_local_workspace_archive_duplicate', ip: req.socket.remoteAddress, resourceId: existing.id, detail: JSON.stringify({ fileCount: files.length, uploadedBytes, hostId: location.hostId, fingerprint: scan.fingerprint }) });
+        return sendJson(res, 200, { success: true, duplicate: true, project: existing, scan, imported: 0, timing });
+      }
+      const requestKey = contentHash(`${location.hostId}\0${folderName}\0${scan.fingerprint}`);
+      if (clientLocalArchiveInFlight.has(requestKey)) throw new Error('相同内容正在归档中，请勿重复提交');
+      clientLocalArchiveInFlight.add(requestKey);
+      let archived;
+      try {
+        archived = archiveScannedProject(data, scan, { location, sourceRoot: `browser:${location.hostId}:${folderName}`, projectRoot: `browser:${folderName}`, fileLabelBase: `browser-local:${folderName}`, continuousArchive: false });
+        timing.archiveMs = Date.now() - archiveStartedAt;
+        const saveStartedAt = Date.now();
+        saveData(data);
+        timing.saveMs = Date.now() - saveStartedAt;
+      } finally {
+        clientLocalArchiveInFlight.delete(requestKey);
+      }
+      timing.totalMs = Date.now() - t0;
+      store.recordUsageEvent({ eventType: 'workspace_archive', source: '/api/fs/scan-client', success: 1, durationMs: timing.totalMs, resultCount: archived.imported, projectId: archived.project.id, metadata: { ...timing, status: 'completed' } });
+      store.writeAudit({ tokenId: authInfo.id, tokenName: authInfo.name, action: 'client_local_workspace_archive', ip: req.socket.remoteAddress, resourceId: archived.project.id, detail: JSON.stringify({ fileCount: files.length, uploadedBytes, hostId: location.hostId, fingerprint: scan.fingerprint, timing }) });
+      return sendJson(res, 201, { success: true, ...archived, timing });
     } catch (error) {
-      store.recordUsageEvent({ eventType: 'workspace_archive', source: '/api/fs/scan-client', success: 0, durationMs: Date.now() - t0, resultCount: 0, errorCode: classifyGeneralError(error) });
+      timing.totalMs = Date.now() - t0;
+      store.recordUsageEvent({ eventType: 'workspace_archive', source: '/api/fs/scan-client', success: 0, durationMs: timing.totalMs, resultCount: 0, errorCode: classifyGeneralError(error), metadata: { ...timing, status: 'failed' } });
       return sendJson(res, 400, { error: error.message || '浏览器本地文件夹归档失败' });
     }
   }
