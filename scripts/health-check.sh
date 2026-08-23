@@ -133,7 +133,8 @@ check_logs() {
   local error_log="$LOG_DIR/ai-vault-error.log"
   if [ -f "$error_log" ]; then
     local error_count
-    error_count=$(grep -ci "error\|fail" "$error_log" 2>/dev/null || echo "0")
+    error_count=$(grep -ci "error\|fail" "$error_log" 2>/dev/null || true)
+    error_count=${error_count:-0}
     if [ "$error_count" -eq 0 ]; then
       echo "✓ 无错误日志"
     else
