@@ -188,6 +188,22 @@ function recordSaveMemoryEvent(noteId, title, projectId) { recordMcpEvent({ tool
 function projectDisplayList(data) {
   return activeProjects(data).map(project => `${project.name || project.id} (${project.id})`).join('、');
 }
+
+// 首屏会并行请求多个只读接口；在极短窗口内复用同一 SQLite 快照，避免重复反序列化。
+// 写请求进入时立即失效，不能把旧快照带入任何写路径。
+let requestBurstDataCache = null;
+let requestBurstDataCacheAt = 0;
+function loadRequestBurstData(method) {
+  if (method !== 'GET') {
+    requestBurstDataCache = null;
+    requestBurstDataCacheAt = 0;
+    return loadData();
+  }
+  if (requestBurstDataCache && Date.now() - requestBurstDataCacheAt < 500) return requestBurstDataCache;
+  requestBurstDataCache = loadData();
+  requestBurstDataCacheAt = Date.now();
+  return requestBurstDataCache;
+}
 // 写入场景的唯一项目解析入口。resolveProject 的 null/ambiguous 结果必须显式处理。
 function resolveProjectId(data, projectHint) {
   const requested = String(projectHint || '').trim();
@@ -616,9 +632,26 @@ function chunkNote(note) {
   return chunks;
 }
 
+// 速览历史用于 UI 回顾，不应和当前结论一起进入 RAG。每个项目只保留最新的自动生成版本。
+function retrievalIndexNotes(notes) {
+  const latestDigestByProject = new Map();
+  notes.forEach(note => {
+    if (note.kind !== 'project-digest' || note.source !== 'project-digest-generated') return;
+    const projectId = note.projectId || 'personal-vault';
+    const current = latestDigestByProject.get(projectId);
+    const currentKey = current ? `${current.createdAt || current.updatedAt || ''}:${current.id}` : '';
+    const candidateKey = `${note.createdAt || note.updatedAt || ''}:${note.id}`;
+    if (!current || candidateKey > currentKey) latestDigestByProject.set(projectId, note);
+  });
+  return notes.filter(note => {
+    if (note.kind !== 'project-digest' || note.source !== 'project-digest-generated') return true;
+    return latestDigestByProject.get(note.projectId || 'personal-vault')?.id === note.id;
+  });
+}
+
 // [P1-T4] 索引格式升级 v2：inverted[token]=[{docId,tf,chunkIds}]，记录 docCount/avgDocLen/docLen
 function buildVaultIndex(data) {
-  const documents = data.notes.map(note => {
+  const documents = retrievalIndexNotes(data.notes).map(note => {
     const chunks = chunkNote(note);
     const metaTokens = tokenize([note.title, note.kind, note.category, ...normalizeTags(note.tags), sourcePath(note)].join(' '));
     const docLen = chunks.reduce((sum, chunk) => sum + chunk.tokens.length, 0); // [P1-T4] 全部 chunk token 总数
@@ -650,7 +683,7 @@ function buildVaultIndex(data) {
 let cachedIndex = null;
 let cachedFingerprint = '';
 function ensureVaultIndex(data) {
-  const fingerprint = data.notes.map(note => `${note.id}:${note.updatedAt}:${contentHash(note.content)}`).join('|');
+  const fingerprint = retrievalIndexNotes(data.notes).map(note => `${note.id}:${note.updatedAt}:${contentHash(note.content)}`).join('|');
   if (cachedIndex && cachedFingerprint === fingerprint) return cachedIndex;
   cachedIndex = buildVaultIndex(data);
   cachedFingerprint = fingerprint;
@@ -920,6 +953,7 @@ async function hybridRetrieve(data, query, projectId, limit = 3, mode = 'hybrid'
       candidateCount: candidateDocuments.length,
       extractedChunkCount: excerpts.reduce((sum, excerpt) => sum + excerpt.chunks.length, 0),
       bytesRead,
+      bytesAvoided: proof.bytesAvoided,
       found: Boolean(found),
       mode: mode || 'hybrid'
     }
@@ -2133,7 +2167,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   const tLoad0 = Date.now();
-  const data = loadData();
+  const data = loadRequestBurstData(method);
   const loadDataMs = Date.now() - tLoad0;
   if (pathname === '/api/system/overview' && method === 'GET') {
     try {
@@ -2453,7 +2487,7 @@ const server = http.createServer(async (req, res) => {
   }
   if (pathname === '/api/inbox' && method === 'GET') {
     const notes = query.project ? data.notes.filter(note => (note.projectId || 'personal-vault') === query.project) : data.notes;
-    return sendJson(res, 200, { suggestions: archiveSuggestions(notes, buildGraph(notes)) });
+    return sendJson(res, 200, { suggestions: archiveSuggestions(notes, buildGraphCached(notes, { includeSuggested: false }, `inbox:${query.project || 'all'}`)) });
   }
   if (pathname === '/api/model-config' && method === 'GET') {
     const secrets = loadSecrets();
@@ -2849,6 +2883,69 @@ const server = http.createServer(async (req, res) => {
       }
       return sendJson(res, 200, result);
     } catch (error) { return sendJson(res, 400, { error: error.message || 'Title cluster collapse failed' }); }
+  }
+  // 项目进展速览：叙事性综合，不与 MOC 的结构导航混用。
+  if (pathname === '/api/project-digest' && method === 'GET') {
+    try {
+      const projectId = resolveCompatProjectId(data, query.project, '/api/project-digest', req);
+      const history = store.listProjectDigests(projectId, query.limit);
+      return sendJson(res, 200, { projectId, digest: history[0] || null, history });
+    } catch (error) { return sendJson(res, 400, { error: error.message || '读取项目速览失败' }); }
+  }
+  if (pathname === '/api/project-digest/generate' && method === 'POST') {
+    try {
+      const body = await parseJsonBody(req);
+      const projectId = resolveCompatProjectId(data, body.projectId, '/api/project-digest/generate', req);
+      const allBaseNotes = store.getProjectDigestBaseNotes(projectId);
+      if (!allBaseNotes.length) return sendJson(res, 400, { error: '没有可用于生成速览的决策、SOP、研究或项目背景笔记' });
+      const cap = 40;
+      const baseNotes = allBaseNotes.slice(0, cap);
+      const scopeKey = `project-digest:${projectId}`;
+      const setHash = crypto.createHash('sha256')
+        .update(baseNotes.map(note => `${note.id}:${note.hash || contentHash(note.content)}:${note.updatedAt || ''}`).join('\n'))
+        .digest('hex');
+      const latest = store.findLatestProjectDigest(projectId);
+      const auditBase = { projectId, scopeKey, setHash, baseCount: baseNotes.length, matchedCount: allBaseNotes.length, trigger: 'manual' };
+      if (latest?.derivedFrom?.setHash === setHash && body.force !== true) {
+        store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'project_digest_generate', resourceId: latest.id, ip: req.socket.remoteAddress, detail: JSON.stringify({ ...auditBase, generated: false, reason: 'unchanged' }) });
+        return sendJson(res, 200, { generated: false, reason: 'unchanged', digestId: latest.id, digest: latest, baseCount: baseNotes.length, matchedCount: allBaseNotes.length, setHash });
+      }
+      const activity = data.notes
+        .filter(note => (note.projectId || 'personal-vault') === projectId && !note.autoGenerated && !note.mergedTo && !note.supersedesId)
+        .sort((left, right) => String(right.updatedAt || '').localeCompare(String(left.updatedAt || '')))
+        .slice(0, 10)
+        .map(note => `- ${note.updatedAt || note.createdAt || '未知时间'} · ${note.title}（${note.kind} · ${note.source || '人工归档'}）`)
+        .join('\n');
+      let remainingChars = 48000;
+      const material = baseNotes.map(note => {
+        const header = `## ${note.title}\n类型：${note.kind}${(note.tags || []).length ? ` · 标签：${(note.tags || []).slice(0, 8).join('、')}` : ''}\n更新时间：${note.updatedAt || note.createdAt || '未知'}`;
+        const room = Math.max(0, remainingChars - header.length - 20);
+        const excerpt = String(note.content || '').slice(0, Math.min(1800, room));
+        remainingChars -= header.length + excerpt.length + 20;
+        return `${header}\n内容：\n${excerpt}`;
+      }).join('\n\n---\n\n');
+      const result = await callConfiguredModel(data, body.connectionId, [
+        { role: 'system', content: '你是一个项目档案分析助手。只根据用户提供的项目笔记和动态生成中文项目进展速览；证据不足时明确说明，绝不编造。不要逐条复述原文，要做综合归纳。' },
+        { role: 'user', content: `项目：${projectId}\n\n历史笔记（共匹配 ${allBaseNotes.length} 条，本次按更新时间纳入 ${baseNotes.length} 条）：\n${material}\n\n近期归档/更新动态：\n${activity || '暂无可用动态'}\n\n请生成面向人类阅读的 Markdown 项目进展速览，必须包含：\n1. 项目现状概览（2-3 句话）\n2. 近期关键决策及背后原因（列点，每条附简短依据）\n3. 已解决的问题与经验教训\n4. 尚未解决/悬而未决的事项\n5. 建议关注的下一步方向\n\n语言简洁、口语化但专业。` }
+      ], { source: '/api/project-digest/generate', projectId, maxTokens: 1800, temperature: 0.2 });
+      const content = String(result.content || '').trim();
+      if (!content) throw new Error('模型返回内容为空');
+      const now = new Date().toISOString();
+      const modelCall = { connectionId: result.connection?.id || body.connectionId || null, name: result.connection?.model || null };
+      const digestNote = {
+        id: `project-digest-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+        projectId,
+        title: `项目进展速览 · ${projectId}`,
+        content,
+        tags: ['项目速览', 'auto-generated'],
+        derivedFrom: { ...auditBase, baseIds: baseNotes.map(note => note.id), generatedAt: now, model: modelCall }
+      };
+      store.saveProjectDigestNote(digestNote);
+      const saved = store.getNote(digestNote.id) || digestNote;
+      data.notes.push(saved);
+      store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'project_digest_generate', resourceId: saved.id, ip: req.socket.remoteAddress, detail: JSON.stringify({ ...auditBase, generated: true, model: modelCall }) });
+      return sendJson(res, 200, { generated: true, digestId: saved.id, digest: saved, baseCount: baseNotes.length, matchedCount: allBaseNotes.length, setHash });
+    } catch (error) { return sendJson(res, 400, { error: error.message || '生成项目速览失败' }); }
   }
   // [P1] MOC 手动生成：基线笔记 → setHash 幂等检查 → LLM 生成导航笔记 → saveMocNote → 回读同步内存快照（防 saveData 全量回写丢行）
   if (pathname === '/api/moc/generate' && method === 'POST') {

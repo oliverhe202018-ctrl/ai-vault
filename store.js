@@ -2052,6 +2052,42 @@ function saveMocNote(note) {
     });
 }
 
+// ── 项目进展速览：与 MOC 独立的叙事性生成资产。每次基线变化都保留新版本，便于回顾演进。 ──
+const PROJECT_DIGEST_SOURCE = 'project-digest-generated';
+const PROJECT_DIGEST_KINDS = ['决策', 'SOP', '研究', '项目背景'];
+function getProjectDigestBaseNotes(projectId) {
+  const placeholders = PROJECT_DIGEST_KINDS.map(() => '?').join(',');
+  return getDb().prepare(`SELECT * FROM notes
+    WHERE project_id=? AND kind IN (${placeholders})
+      AND COALESCE(merged_to,'')='' AND COALESCE(supersedes_id,'')=''
+      AND COALESCE(auto_generated,0)=0
+    ORDER BY datetime(updated_at) DESC, id DESC`)
+    .all(projectId || 'personal-vault', ...PROJECT_DIGEST_KINDS)
+    .map(rowToNote);
+}
+function listProjectDigests(projectId, limit = 20) {
+  const normalizedLimit = Math.max(1, Math.min(50, Number(limit) || 20));
+  return getDb().prepare(`SELECT * FROM notes
+    WHERE project_id=? AND source=? AND COALESCE(auto_generated,0)=1
+    ORDER BY datetime(created_at) DESC, id DESC LIMIT ?`)
+    .all(projectId || 'personal-vault', PROJECT_DIGEST_SOURCE, normalizedLimit)
+    .map(rowToNote);
+}
+function findLatestProjectDigest(projectId) {
+  return listProjectDigests(projectId, 1)[0] || null;
+}
+function saveProjectDigestNote(note) {
+  getDb().prepare(`INSERT INTO notes (id,project_id,title,kind,category,content,tags_json,source,bytes,hash,pin,hit_count,last_hit_at,created_at,updated_at,kind_tier,auto_generated,derived_from)
+    VALUES (@id,@project_id,@title,@kind,@category,@content,@tags_json,@source,@bytes,@hash,@pin,@hit_count,@last_hit_at,@created_at,@updated_at,@kind_tier,1,@derived_from)`)
+    .run({
+      id: note.id, project_id: note.projectId || 'personal-vault', title: note.title || '项目进展速览', kind: 'project-digest',
+      category: '项目进展速览', content: note.content || '', tags_json: stringifyJson(note.tags || ['项目速览', 'auto-generated']),
+      source: PROJECT_DIGEST_SOURCE, bytes: Buffer.byteLength(String(note.content || ''), 'utf8'), hash: note.hash || computeContentHash(note.content),
+      pin: 1, hit_count: 0, last_hit_at: null, created_at: note.createdAt || new Date().toISOString(), updated_at: note.updatedAt || new Date().toISOString(),
+      kind_tier: 'permanent', derived_from: stringifyJson(note.derivedFrom || {})
+    });
+}
+
 // ── [P2-T1] 时间感知辅助 ──
 function markNoteSuperseded(noteId, supersededBy) {
   getDb().prepare('UPDATE notes SET valid_until=?, supersedes_id=? WHERE id=?')
@@ -2099,7 +2135,7 @@ function recordUsageEvent(event = {}) {
     let metadataJson = null;
     if (event.metadata && typeof event.metadata === 'object') {
       const allowedKeys = [
-        'candidateCount', 'extractedChunkCount', 'bytesRead', 'found', 'mode',
+        'candidateCount', 'extractedChunkCount', 'bytesRead', 'bytesAvoided', 'found', 'mode',
         'warning', 'reject', 'pass', 'addedTags', 'count', 'mergedCount',
         'totalNotes', 'status', 'ruleMatched', 'stage', 'bodyBytes', 'bodyReadMs',
         'firstByteMs', 'normalizeMs', 'archiveMs', 'saveMs', 'totalMs', 'duplicate',
@@ -2235,7 +2271,8 @@ function getUsageSummary(options = {}) {
   let inputTokens = 0;
   let outputTokens = 0;
   let totalTokens = 0;
-  let estimatedTokensSaved = 0;
+  let dedupeEstimatedTokensSaved = 0;
+  let retrievalEstimatedTokensSaved = 0;
 
   let modelDurationSum = 0;
   let modelDurationCount = 0;
@@ -2287,6 +2324,13 @@ function getUsageSummary(options = {}) {
         try {
           const meta = JSON.parse(r.metadata_json);
           if (typeof meta.candidateCount === 'number') candidateCount = meta.candidateCount;
+          // bytesAvoided is the actual context reduction measured by the retrieval
+          // proof. Convert its UTF-8 byte estimate with the same 4 bytes/token
+          // convention used for archive-dedupe, but only count successful retrievals.
+          if (isSuccess) {
+            const bytesAvoided = Math.max(0, Number(meta.bytesAvoided) || 0);
+            retrievalEstimatedTokensSaved += Math.ceil(bytesAvoided / 4);
+          }
         } catch {}
       }
       if (candidateCount === 0) zeroResultRetrievals++;
@@ -2312,7 +2356,7 @@ function getUsageSummary(options = {}) {
       merges++;
     }
     if (type === 'archive_dedupe' && r.metadata_json) {
-      try { estimatedTokensSaved += Number(JSON.parse(r.metadata_json).estimatedTokensSaved) || 0; } catch {}
+      try { dedupeEstimatedTokensSaved += Number(JSON.parse(r.metadata_json).estimatedTokensSaved) || 0; } catch {}
     }
   }
 
@@ -2355,7 +2399,14 @@ function getUsageSummary(options = {}) {
       similarityChecks,
       merges
     },
-    tokens: { input: inputTokens, output: outputTokens, total: totalTokens, estimatedSaved: estimatedTokensSaved },
+    tokens: {
+      input: inputTokens,
+      output: outputTokens,
+      total: totalTokens,
+      estimatedSaved: dedupeEstimatedTokensSaved + retrievalEstimatedTokensSaved,
+      dedupeEstimatedSaved: dedupeEstimatedTokensSaved,
+      retrievalEstimatedSaved: retrievalEstimatedTokensSaved
+    },
     rates: {
       modelSuccessRate,
       retrievalHitRate,
@@ -2457,5 +2508,6 @@ module.exports = {
   saveHandoff, getLatestHandoff, listHandoffs,
   markNoteSuperseded, getCurrentNotes, computeContentHash, findNoteIdByHash,
   getMocBaseNotes, findActiveMoc, saveMocNote,
+  getProjectDigestBaseNotes, listProjectDigests, findLatestProjectDigest, saveProjectDigestNote,
   recordUsageEvent, getUsageSummary, getUsageTimeseries, getUsageBreakdown, getRecentUsageEvents
 };
