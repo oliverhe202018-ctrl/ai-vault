@@ -8,7 +8,7 @@ const fs = require('fs');
 const path = require('path');
 
 const html = fs.readFileSync(path.join(__dirname, '..', '..', 'public', 'index.html'), 'utf8');
-const guardMatch = html.match(/function requireProjectPayload\(data\)\{[\s\S]*?\}\n/);
+const guardMatch = html.match(/function requireProjectPayload\(data\)\{[\s\S]*?\}\r?\n/);
 assert(guardMatch, 'bootstrap must define a project-payload guard');
 const requireProjectPayload = new Function(guardMatch[0] + '; return requireProjectPayload;')();
 

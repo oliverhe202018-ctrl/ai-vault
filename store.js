@@ -158,6 +158,7 @@ function migrateSchema(conn = getDb()) {
     const projectSchemaCols = conn.prepare('PRAGMA table_info(projects)').all().map(c => c.name);
     if (!projectSchemaCols.includes('location_json')) execWithRetry('ALTER TABLE projects ADD COLUMN location_json TEXT', 'projects.location_json');
     if (!projectSchemaCols.includes('merged_into')) execWithRetry('ALTER TABLE projects ADD COLUMN merged_into TEXT', 'projects.merged_into');
+    if (!notesSchemaCols.includes('hash')) execWithRetry('ALTER TABLE notes ADD COLUMN hash TEXT', 'notes.hash');
     if (!notesSchemaCols.includes('pin')) execWithRetry('ALTER TABLE notes ADD COLUMN pin INTEGER DEFAULT 0', 'notes.pin');
     if (!notesSchemaCols.includes('hit_count')) execWithRetry('ALTER TABLE notes ADD COLUMN hit_count INTEGER DEFAULT 0', 'notes.hit_count');
     if (!notesSchemaCols.includes('last_hit_at')) execWithRetry('ALTER TABLE notes ADD COLUMN last_hit_at TEXT', 'notes.last_hit_at');
@@ -1113,31 +1114,43 @@ function archiveProposalParams(proposal) {
   return {
     id: proposal.id, title: proposal.title, kind: proposal.kind, category: proposal.category || null,
     summary: proposal.summary, suggested_tags_json: stringifyJson(proposal.suggestedTags || []),
-    project_id: proposal.projectId || 'personal-vault', source: proposal.source,
+    project_id: proposal.projectId || proposal.project_id || null, source: proposal.source,
     trigger_event: proposal.triggerEvent, queries_json: stringifyJson(proposal.queries || []),
     should_archive: proposal.shouldArchive ? 1 : 0, status: proposal.status || 'pending',
     created_at: proposal.createdAt || new Date().toISOString(), fingerprint: proposal.fingerprint || null
   };
 }
 
+
+function updateArchiveProposalProject(id, projectId) {
+  const conn = getDb();
+  const proposal = conn.prepare("SELECT * FROM archive_queue WHERE id=?").get(id);
+  if (!proposal) return null;
+  const p = rowToArchiveProposal(proposal);
+  p.projectId = projectId;
+  const fp = calculateArchiveProposalFingerprint(p);
+  const result = conn.prepare("UPDATE archive_queue SET project_id=?, fingerprint=? WHERE id=?").run(projectId, fp, id);
+  return result.changes > 0 ? getArchiveProposal(id) : null;
+}
+
 function createOrReuseArchiveProposal(proposalData) {
   if (!proposalData) return { created: false, reused: false, changes: 0, proposal: null };
-  const pid = proposalData.projectId || proposalData.project_id || 'personal-vault';
+  const pid = proposalData.projectId || proposalData.project_id || null;
   const fp = proposalData.fingerprint || calculateArchiveProposalFingerprint({ ...proposalData, projectId: pid });
   
   const conn = getDb();
-  const existingPending = conn.prepare("SELECT * FROM archive_queue WHERE status='pending' AND project_id=? AND fingerprint=? ORDER BY datetime(created_at) DESC LIMIT 1").get(pid, fp);
+  const existingPending = conn.prepare("SELECT * FROM archive_queue WHERE status='pending' AND (project_id = ? OR (project_id IS NULL AND ? IS NULL)) AND fingerprint=? ORDER BY datetime(created_at) DESC LIMIT 1").get(pid, pid, fp);
   if (existingPending) {
     return { created: false, reused: true, changes: 0, reason: 'duplicate', proposal: rowToArchiveProposal(existingPending) };
   }
 
   const isAutoSource = ['auto-trigger', 'idle', 'no-save', 'auto-freshness-scan', 'auto-low-value-scan'].includes(proposalData.source);
   if (isAutoSource) {
-    const existingAccepted = conn.prepare("SELECT 1 FROM archive_queue WHERE status='accepted' AND project_id=? AND fingerprint=? LIMIT 1").get(pid, fp);
+    const existingAccepted = conn.prepare("SELECT 1 FROM archive_queue WHERE status='accepted' AND (project_id = ? OR (project_id IS NULL AND ? IS NULL)) AND fingerprint=? LIMIT 1").get(pid, pid, fp);
     if (existingAccepted) {
       return { created: false, reused: false, proposal: null, reason: 'already-accepted' };
     }
-    const recentRejected = conn.prepare("SELECT 1 FROM archive_queue WHERE status='rejected' AND project_id=? AND fingerprint=? AND datetime(created_at) >= datetime('now', '-30 days') LIMIT 1").get(pid, fp);
+    const recentRejected = conn.prepare("SELECT 1 FROM archive_queue WHERE status='rejected' AND (project_id = ? OR (project_id IS NULL AND ? IS NULL)) AND fingerprint=? AND datetime(created_at) >= datetime('now', '-30 days') LIMIT 1").get(pid, pid, fp);
     if (recentRejected) {
       return { created: false, reused: false, proposal: null, reason: 'recently-rejected-cooldown' };
     }
@@ -1146,7 +1159,7 @@ function createOrReuseArchiveProposal(proposalData) {
     if (proposalData.source === 'idle' || proposalData.source === 'no-save') {
       const IDLE_COOLDOWN_MIN = Math.max(0, Number.parseInt(process.env.AI_VAULT_IDLE_PROPOSAL_COOLDOWN_MIN || '60', 10) || 0);
       if (IDLE_COOLDOWN_MIN > 0) {
-        const lastIdle = conn.prepare("SELECT created_at FROM archive_queue WHERE project_id=? AND source IN ('idle','no-save') ORDER BY datetime(created_at) DESC LIMIT 1").get(pid);
+        const lastIdle = conn.prepare("SELECT created_at FROM archive_queue WHERE (project_id = ? OR (project_id IS NULL AND ? IS NULL)) AND source IN ('idle','no-save') ORDER BY datetime(created_at) DESC LIMIT 1").get(pid, pid);
         if (lastIdle && (Date.now() - new Date(lastIdle.created_at).getTime()) < IDLE_COOLDOWN_MIN * 60 * 1000) {
           return { created: false, reused: false, proposal: null, reason: 'idle-cooldown' };
         }
@@ -1334,6 +1347,7 @@ function refreshArchiveReviewCandidates(dbInstance) {
     .map(rowToArchiveProposal);
   const byProject = new Map();
   for (const proposal of pending) {
+    if (!proposal.projectId) continue;
     if (!byProject.has(proposal.projectId)) byProject.set(proposal.projectId, []);
     byProject.get(proposal.projectId).push(proposal);
   }
@@ -2494,7 +2508,7 @@ module.exports = {
   loadData, getIndexSummary, getNotesSummary, getNoteIssues, getOverviewNoteStats, saveData, saveNote, deleteNote, getNote, mergeNote, findSimilarPermanent, recordRetrievalHits,
   saveLink, clearLinks, deleteLinksForNotes, listLinks,
   listChunks, listChunksBatch, listNoteIdsWithChunks, saveChunkEmbedding, saveChunkEmbeddingVec, listVectorSyncFailures, checkVectorConsistency, searchVecKnn, deleteChunkEmbeddings, replaceChunks, getFirstChunkHashes,
-  loadArchiveProposals, getArchiveProposal, getArchiveProposalByFingerprint, createArchiveProposal, saveArchiveProposal, saveArchiveProposals, deleteArchiveProposal, acceptArchiveProposal, acceptArchiveProposalWithNote,
+  loadArchiveProposals, getArchiveProposal, updateArchiveProposalProject, getArchiveProposalByFingerprint, createArchiveProposal, saveArchiveProposal, saveArchiveProposals, deleteArchiveProposal, acceptArchiveProposal, acceptArchiveProposalWithNote,
   createArchiveProposalIfAbsent, createOrReuseArchiveProposal, calculateArchiveProposalFingerprint, canonicalizeArchiveProposalKind, archiveProposalMetadataSimilarity, dedupePendingProposals,
   refreshArchiveReviewCandidates, listArchiveReviewCandidates, resolveArchiveReviewCandidate, resolveArchiveReviewCandidateByKeeping, resolveArchiveReviewCandidatesByRecommendation, estimateArchiveProposalContextTokens, runArchiveQueueMaintenance, clearPendingAutoProposals,
   enqueueJob, claimJob, completeJob, failJob, recoverStaleJobs, listJobs, deleteEntityLinksForNote,

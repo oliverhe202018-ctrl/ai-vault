@@ -239,24 +239,130 @@ document.querySelector('#proof .card').insertAdjacentHTML('beforeend','<div clas
 document.getElementById('runBenchmarkSuite').onclick=async()=>{const btn=document.getElementById('runBenchmarkSuite');btn.disabled=true;btn.textContent='正在评测…';try{const r=await vaultJson('/api/benchmark/suite',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});const s=r.summary;$('benchmarkResult').innerHTML=`<div class="card" style="grid-column:1/-1"><h3>评测套件结果</h3><p class="muted">共 ${s.total} 条查询 · 关键词命中 ${s.keywordHits}/${s.total} · 向量命中 ${s.vectorHits}/${s.total} · 混合命中 ${s.hybridHits}/${s.total}</p><div style="margin-top:10px">${r.results.map(item=>`<div class="autolink-row"><span><b>${esc(item.query)}</b><br><small class="muted">期望：${esc(item.expectedNoteId)} · K:${item.hit.keyword?'✓':'✗'} · V:${item.hit.vector?'✓':'✗'} · H:${item.hit.hybrid?'✓':'✗'}</small></span></div>`).join('')}</div></div>`}catch(e){toast('评测套件失败：'+e.message)}finally{btn.disabled=false;btn.textContent='一键跑评测套件（8 条查询 × 3 模式）'}};
 // [P2-T5] 归档建议收件箱视图（追加到 inbox 卡片下方）
 const inboxCard=document.querySelector('#overview aside .card:last-child');if(inboxCard){inboxCard.insertAdjacentHTML('beforeend','<button class="btn" id="openArchiveInbox" style="margin-top:8px">查看归档建议草稿</button>');document.body.insertAdjacentHTML('beforeend','<dialog id="archiveInboxDialog"><section class="modal" style="max-width:760px"><h2>归档建议草稿</h2><p class="muted">由 Hook 自动触发或 Agent 主动调用 propose_archive 生成；确认后转为正式笔记。</p><div id="archiveInboxBatchActions" class="foot" style="margin:12px 0;align-items:center"><label class="muted" style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="selectAllArchiveProposals"> 全选</label><span class="muted" id="archiveInboxSelectionCount">已选择 0 条</span><button class="btn primary" id="acceptSelectedArchiveProposals" disabled>一键接受并入库</button></div><div id="archiveInboxList" style="max-height:50vh;overflow:auto"></div><div class="foot"><button class="btn" id="refreshArchiveInbox">刷新</button><button class="btn" data-close="archiveInboxDialog">关闭</button></div></section></dialog>');document.getElementById('openArchiveInbox').onclick=async()=>{document.getElementById('archiveInboxDialog').showModal();await loadArchiveInbox()};document.getElementById('refreshArchiveInbox').onclick=loadArchiveInbox;document.querySelectorAll('[data-close="archiveInboxDialog"]').forEach(b=>b.onclick=()=>document.getElementById('archiveInboxDialog').close())}
-async function loadArchiveInbox(){const list=document.getElementById('archiveInboxList'),selectAll=document.getElementById('selectAllArchiveProposals'),selectionCount=document.getElementById('archiveInboxSelectionCount'),acceptSelected=document.getElementById('acceptSelectedArchiveProposals');list.innerHTML='<div class="muted">读取中…</div>';selectAll.checked=false;selectAll.disabled=true;acceptSelected.disabled=true;try{const r=await vaultJson('/api/archive/proposals?project='+encodeURIComponent(state.project.id));const rawProposals=(r.proposals||[]).filter(p=>p.status==='pending');const seen=new Map();for(const p of rawProposals){const key=p.fingerprint||((p.projectId||state.project.id)+'|'+(p.title||'').trim()+'|'+(p.summary||'').trim());if(!seen.has(key)){seen.set(key,{proposal:p,ids:[p.id]})}else{seen.get(key).ids.push(p.id)}}const proposals=Array.from(seen.values());const selectedInputs=()=>Array.from(list.querySelectorAll('[data-proposal-ids]:checked'));const selectedIds=()=>selectedInputs().flatMap(input=>JSON.parse(input.dataset.proposalIds));const refreshBatchActions=()=>{const selected=selectedInputs(),selectedCount=selected.reduce((count,input)=>count+JSON.parse(input.dataset.proposalIds).length,0),total=rawProposals.length;selectionCount.textContent=`已选择 ${selectedCount} / ${total} 条`;selectAll.checked=selected.length===proposals.length&&proposals.length>0;selectAll.indeterminate=selected.length>0&&selected.length<proposals.length;acceptSelected.disabled=selectedCount===0;acceptSelected.textContent=selectedCount?`一键接受并入库（${selectedCount}）`:'一键接受并入库'};list.innerHTML=proposals.length?proposals.map(({proposal:p,ids})=>`<div class="archive-item"><div style="display:flex;gap:10px;align-items:flex-start"><input type="checkbox" data-proposal-ids="${esc(JSON.stringify(ids))}" aria-label="选择归档建议：${esc(p.title)}" checked><div style="min-width:0;flex:1"><h4>${esc(p.title)} <span class="badge">${esc(p.kind||'知识')}</span> ${ids.length>1?`<span class="badge" style="background:#555;color:#fff">已合并 ${ids.length} 条重复</span>`:''} <small class="muted">${p.source==='idle'?'10 分钟空闲触发':p.source==='no-save'?'有 retrieve 无 save':p.source==='agent-propose'?'Agent 主动归档':'未知'}</small></h4><p class="muted" style="margin:6px 0">${esc(p.summary||'').slice(0,300)}</p>${(p.suggestedTags||[]).map(t=>`<span class="kindpill">${esc(t)}</span>`).join('')}<div class="foot" style="margin-top:8px"><button class="btn primary" data-accept-ids="${esc(JSON.stringify(ids))}">接受并入库</button><button class="btn" data-reject="${esc(p.id)}">丢弃</button></div></div></div></div>`).join(''):'<div class="muted">暂无归档建议草稿。模拟会话：调用 retrieve_evidence 数次后不 save_memory，10 分钟后此处会出现草稿。</div>';const acceptProposalIds=async ids=>{let accepted=0;for(const proposalId of ids){await vaultJson('/api/archive/proposals/accept',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({proposalId,projectId:state.project.id})});accepted++}return accepted};list.querySelectorAll('[data-proposal-ids]').forEach(input=>input.onchange=refreshBatchActions);selectAll.disabled=!proposals.length;selectAll.onchange=()=>{list.querySelectorAll('[data-proposal-ids]').forEach(input=>{input.checked=selectAll.checked});refreshBatchActions()};acceptSelected.onclick=async()=>{const ids=selectedIds();if(!ids.length||!confirm(`确认将 ${ids.length} 条归档建议全部接受并入库？`))return;acceptSelected.disabled=true;selectAll.disabled=true;try{const accepted=await acceptProposalIds(ids);toast(`已将 ${accepted} 条建议转为正式笔记`);await loadSelectedProject(state.project.id);await loadArchiveInbox()}catch(e){toast('批量入库未完成：'+e.message+'；已完成的条目已保留。');await loadSelectedProject(state.project.id);await loadArchiveInbox()}};list.querySelectorAll('[data-accept-ids]').forEach(b=>b.onclick=async()=>{const ids=JSON.parse(b.dataset.acceptIds);b.disabled=true;try{const accepted=await acceptProposalIds(ids);toast(`已将 ${accepted} 条建议转为正式笔记`);await loadSelectedProject(state.project.id);await loadArchiveInbox()}catch(e){toast('入库未完成：'+e.message+'；已完成的条目已保留。');await loadSelectedProject(state.project.id);await loadArchiveInbox()}});list.querySelectorAll('[data-reject]').forEach(b=>b.onclick=async()=>{try{await fetch('/api/archive/proposals/'+encodeURIComponent(b.dataset.reject),{method:'DELETE'});toast('已丢弃');await loadArchiveInbox()}catch(e){toast('删除失败：'+e.message)}});refreshBatchActions()}catch(e){list.innerHTML='<div class="muted">读取失败：'+esc(e.message)+'</div>';selectionCount.textContent='已选择 0 条'}}
-// [P2-T4] autoLinks 建议链接 UI（编辑器底部追加）
-// [Archive maintenance] 近似重复仅基于摘要、类型和标签生成待复核候选；候选默认不参与批量入库。
-function archiveInboxErrorMessage(error){const message=String(error?.message||error||'未知错误');return /<!doctype|<html|not found|api route not found/i.test(message)?'归档批量接口不可用：前后端版本不一致。请重启 AI Vault 服务后重试。':message}
+async function loadArchiveInbox(){
+  const list=document.getElementById('archiveInboxList'),selectAll=document.getElementById('selectAllArchiveProposals'),selectionCount=document.getElementById('archiveInboxSelectionCount'),acceptSelected=document.getElementById('acceptSelectedArchiveProposals');
+  list.innerHTML='<div class="muted">读取中…</div>';
+  selectAll.checked=false;
+  selectAll.disabled=true;
+  acceptSelected.disabled=true;
+  try{
+    const projectsList = (state.data?.projects && state.data.projects.length) ? state.data.projects : (state.projects || []);
+    const r=await vaultJson('/api/archive/proposals?project='+encodeURIComponent(state.project.id));
+    const rawProposals=(r.proposals||[]).filter(p=>p.status==='pending');
+    const seen=new Map();
+    for(const p of rawProposals){
+      const key=p.fingerprint||((p.projectId||'unassigned')+'|'+(p.title||'').trim()+'|'+(p.summary||'').trim());
+      if(!seen.has(key)){seen.set(key,{proposal:p,ids:[p.id]})}else{seen.get(key).ids.push(p.id)}
+    }
+    const proposals=Array.from(seen.values());
+    const renderProjectOptions = (selectedPid) => {
+      const opts = projectsList.map(prj => '<option value="' + esc(prj.id) + '" ' + (prj.id === selectedPid ? 'selected' : '') + '>' + esc(prj.name) + ' (' + esc(prj.id) + ')</option>').join('');
+      if (!selectedPid) {
+        return '<option value="" selected disabled>⚠️ 归属未确定（请选择入库项目）</option>' + opts;
+      }
+      return opts;
+    };
+    list.innerHTML=proposals.length?proposals.map(({proposal:p,ids})=>'<div class="archive-item" data-proposal-card="' + esc(p.id) + '"><div style="display:flex;gap:10px;align-items:flex-start"><input type="checkbox" data-proposal-ids="' + esc(JSON.stringify(ids)) + '" aria-label="选择归档建议：' + esc(p.title) + '" checked><div style="min-width:0;flex:1"><h4>' + esc(p.title) + ' <span class="badge">' + esc(p.kind||'知识') + '</span> ' + (ids.length>1?'<span class="badge" style="background:#555;color:#fff">已合并 ' + ids.length + ' 条重复</span>':'') + ' <small class="muted">' + (p.source==='idle'?'10 分钟空闲触发':p.source==='no-save'?'有 retrieve 无 save':p.source==='agent-propose'?'Agent 主动归档':'未知') + '</small></h4><p class="muted" style="margin:6px 0">' + esc(p.summary||'').slice(0,300) + '</p><div style="margin:6px 0;display:flex;align-items:center;gap:8px;font-size:13px;flex-wrap:wrap"><span class="muted">目标入库项目：</span><select class="archive-project-select" data-proposal-ids="' + esc(JSON.stringify(ids)) + '" style="padding:2px 8px;border-radius:4px;background:#1e222b;color:#abb2bf;border:1px solid ' + (p.projectId ? '#28445a' : '#e06c75') + ';max-width:260px">' + renderProjectOptions(p.projectId) + '</select>' + (!p.projectId ? '<span class="badge unassigned-badge" style="background:#e06c75;color:#fff">⚠️ 归属未确定</span>' : '') + '</div>' + (p.suggestedTags||[]).map(t=>'<span class="kindpill">' + esc(t) + '</span>').join('') + '<div class="foot" style="margin-top:8px"><button class="btn primary" data-accept-ids="' + esc(JSON.stringify(ids)) + '">接受并入库</button><button class="btn" data-reject="' + esc(p.id) + '">丢弃</button></div></div></div></div>').join(''):'<div class="muted">暂无归档建议草稿。模拟会话：调用 retrieve_evidence 数次后不 save_memory，10 分钟后此处会出现草稿。</div>';
+    list.querySelectorAll('[data-reject]').forEach(b=>b.onclick=async()=>{try{await fetch('/api/archive/proposals/'+encodeURIComponent(b.dataset.reject),{method:'DELETE'});toast('已丢弃');await loadArchiveInbox()}catch(e){toast('删除失败：'+e.message)}});
+  }catch(e){list.innerHTML='<div class="muted">读取失败：'+esc(e.message)+'</div>';selectionCount.textContent='已选择 0 条'}
+}
+
+function archiveInboxErrorMessage(error){
+  const message=String(error?.message||error||'未知错误');
+  if(/Unexpected token </i.test(message)||/is not valid JSON/i.test(message)||/<!doctype|<html/i.test(message)||/not found|api route not found/i.test(message)){
+    return '归档批量接口不可用：前后端版本不一致，请重启服务后重试';
+  }
+  return message||'未知错误';
+}
+
 function wireArchiveBatchAcceptance(list){
   const selectAll=document.getElementById('selectAllArchiveProposals'),count=document.getElementById('archiveInboxSelectionCount'),batchButton=document.getElementById('acceptSelectedArchiveProposals');
   if(!list||!selectAll||!count||!batchButton)return;
   const inputs=()=>Array.from(list.querySelectorAll('[data-proposal-ids]'));
-  const selectedIds=()=>[...new Set(inputs().filter(input=>input.checked).flatMap(input=>JSON.parse(input.dataset.proposalIds)))];
-  const sync=()=>{const all=inputs(),selected=selectedIds();count.textContent=`已选择 ${selected.length} / ${all.reduce((total,input)=>total+JSON.parse(input.dataset.proposalIds).length,0)} 条`;selectAll.checked=all.length>0&&all.every(input=>input.checked);selectAll.indeterminate=all.some(input=>input.checked)&&!selectAll.checked;selectAll.disabled=all.length===0;batchButton.disabled=selected.length===0;batchButton.textContent=selected.length?`一键接受并入库（${selected.length}）`:'一键接受并入库'};
-  const accept=async ids=>{if(!ids.length)return null;return vaultJson('/api/archive/proposals/accept-batch',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({proposalIds:ids,projectId:state.project.id})})};
+  const selectedCheckboxes=()=>inputs().filter(input=>input.checked);
+  const sync=()=>{
+    const all=inputs(),selected=selectedCheckboxes();
+    const selectedTotalCount = selected.reduce((total,input)=>total+JSON.parse(input.dataset.proposalIds).length,0);
+    const totalCount = all.reduce((total,input)=>total+JSON.parse(input.dataset.proposalIds).length,0);
+    count.textContent='已选择 ' + selectedTotalCount + ' / ' + totalCount + ' 条';
+    selectAll.checked=all.length>0&&all.every(input=>input.checked);
+    selectAll.indeterminate=all.some(input=>input.checked)&&!selectAll.checked;
+    selectAll.disabled=all.length===0;
+    batchButton.disabled=selected.length===0;
+    batchButton.textContent=selectedTotalCount?'一键接受并入库（' + selectedTotalCount + '）':'一键接受并入库';
+  };
+  const accept=async items=>{
+    if(!items||!items.length)return null;
+    return vaultJson('/api/archive/proposals/accept-batch',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({items})});
+  };
   const finish=async()=>{try{await loadSelectedProject(state.project.id);await loadArchiveInbox()}catch(error){sync();toast('队列已更新，但刷新失败：'+archiveInboxErrorMessage(error))}};
   inputs().forEach(input=>input.onchange=sync);
   selectAll.onchange=()=>{inputs().forEach(input=>{input.checked=selectAll.checked});sync()};
-  batchButton.onclick=async()=>{const ids=selectedIds();if(!ids.length||batchButton.dataset.busy==='1'||!confirm(`确认将 ${ids.length} 条归档建议接受并入库？`))return;batchButton.dataset.busy='1';batchButton.disabled=true;selectAll.disabled=true;try{const result=await accept(ids);const accepted=(result.acceptedProposalIds||[]).length,skipped=(result.skippedProposalIds||[]).length,failed=(result.failed||[]).length;toast(failed?`已入库 ${accepted} 条；跳过 ${skipped} 条；失败 ${failed} 条`:`已入库 ${accepted} 条${skipped?`；跳过 ${skipped} 条（已处理或已过期）`:''}`)}catch(error){toast('批量入库失败：'+archiveInboxErrorMessage(error))}finally{batchButton.dataset.busy='';await finish()}};
-  list.querySelectorAll('[data-accept-ids]').forEach(button=>button.onclick=async()=>{if(button.dataset.busy==='1')return;const ids=JSON.parse(button.dataset.acceptIds);button.dataset.busy='1';button.disabled=true;try{const result=await accept(ids);toast((result.acceptedProposalIds||[]).length?'已转为正式笔记':'该草稿已被处理，已跳过')}catch(error){toast('入库失败：'+archiveInboxErrorMessage(error))}finally{button.dataset.busy='';await finish()}});
+  list.querySelectorAll('.archive-project-select').forEach(select => {
+    select.onchange = async () => {
+      const val = select.value;
+      if (val) {
+        select.style.borderColor = '#28445a';
+        const badge = select.parentElement?.querySelector('.unassigned-badge');
+        if (badge) badge.remove();
+        const ids = JSON.parse(select.dataset.proposalIds || '[]');
+        for (const pid of ids) {
+          try { await vaultJson('/api/archive/proposals/' + encodeURIComponent(pid) + '/project', { method: 'POST', body: JSON.stringify({ projectId: val }) }); } catch {}
+        }
+      }
+      sync();
+    };
+  });
+  batchButton.onclick=async()=>{
+    const checked = selectedCheckboxes();
+    if(!checked.length||batchButton.dataset.busy==='1')return;
+    const items = [];
+    for (const chk of checked) {
+      const card = chk.closest('.archive-item');
+      const select = card ? card.querySelector('.archive-project-select') : null;
+      const targetPid = select ? select.value : '';
+      if (!targetPid) {
+        toast('选中的草稿中有未确定归属项目的条目，请先选择入库项目');
+        select?.focus();
+        return;
+      }
+      const ids = JSON.parse(chk.dataset.proposalIds);
+      for (const id of ids) {
+        items.push({ id, projectId: targetPid });
+      }
+    }
+    if (!confirm('确认将选中的 ' + items.length + ' 条归档建议分别入库到对应项目？')) return;
+    batchButton.dataset.busy='1';
+    batchButton.disabled=true;
+    selectAll.disabled=true;
+    try{
+      const result=await accept(items);
+      const accepted=(result.acceptedProposalIds||[]).length,skipped=(result.skippedProposalIds||[]).length,failed=(result.failed||[]).length;
+      toast(failed?'已入库 ' + accepted + ' 条；跳过 ' + skipped + ' 条；失败 ' + failed + ' 条':'已入库 ' + accepted + ' 条' + (skipped?'；跳过 ' + skipped + ' 条（已处理或已过期）':''));
+    }catch(error){toast('批量入库失败：'+archiveInboxErrorMessage(error))}finally{batchButton.dataset.busy='';await finish()}
+  };
+  list.querySelectorAll('[data-accept-ids]').forEach(button=>button.onclick=async()=>{
+    if(button.dataset.busy==='1')return;
+    const card = button.closest('.archive-item');
+    const select = card ? card.querySelector('.archive-project-select') : null;
+    const targetPid = select ? select.value : '';
+    if (!targetPid) {
+      toast('请先选择该草稿的目标入库项目！');
+      select?.focus();
+      return;
+    }
+    const ids=JSON.parse(button.dataset.acceptIds);
+    button.dataset.busy='1';
+    button.disabled=true;
+    try{
+      const items = ids.map(id => ({ id, projectId: targetPid }));
+      const result=await accept(items);
+      toast((result.acceptedProposalIds||[]).length?'已转为正式笔记':'该草稿已被处理，已跳过');
+    }catch(error){toast('入库失败：'+archiveInboxErrorMessage(error))}finally{button.dataset.busy='';await finish()}
+  });
   sync();
 }
+
 const baseLoadArchiveInbox=loadArchiveInbox;
 loadArchiveInbox=async function(){
   await baseLoadArchiveInbox();

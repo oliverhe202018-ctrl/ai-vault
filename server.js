@@ -219,7 +219,11 @@ function resolveProjectId(data, projectHint) {
   throw new Error(`无法匹配到项目 "${requested}"。请确认项目名称或改用精确 projectId。可选项目：${available}`);
 }
 function archiveProposalToNote(proposal, data, requestedProjectId) {
-  const projectId = resolveProjectId(data, proposal.projectId || requestedProjectId);
+  const candidate = requestedProjectId || proposal.projectId || proposal.project_id;
+  if (!candidate || String(candidate).trim() === '') {
+    throw new Error('草稿归属项目未确定，请在接受前先指定目标入库项目。');
+  }
+  const projectId = resolveProjectId(data, candidate);
   const kind = ['决策', 'SOP', '项目背景', '研究', '知识'].includes(proposal.kind) ? proposal.kind : '知识';
   const now = new Date().toISOString();
   return {
@@ -2344,13 +2348,25 @@ const server = http.createServer(async (req, res) => {
   }
   // [P2-T5] 归档建议草稿管理（server 端路由；MCP 同名工具调用这些函数）
   if (pathname === '/api/archive/proposals' && method === 'GET') {
-    const projectId = resolveCompatProjectId(data, query.project, '/api/archive/proposals', req);
-    return sendJson(res, 200, { projectId, proposals: loadArchiveProposals(projectId), reviewCandidates: store.listArchiveReviewCandidates(projectId) });
+    const rawProject = query.project || query.projectId || query.project_id;
+    let filterProject = null;
+    if (rawProject && rawProject !== 'all') {
+      filterProject = resolveProjectId(data, rawProject);
+    }
+    return sendJson(res, 200, {
+      projectId: filterProject,
+      proposals: loadArchiveProposals(filterProject),
+      reviewCandidates: store.listArchiveReviewCandidates(filterProject)
+    });
   }
   if (pathname === '/api/archive/proposals' && method === 'POST') {
     try {
       const body = await parseJsonBody(req);
-      const projectId = resolveCompatProjectId(data, body.projectId, '/api/archive/proposals', req);
+      const rawProject = body.projectId || body.project_id;
+      let projectId = null;
+      if (rawProject) {
+        projectId = resolveProjectId(data, rawProject);
+      }
       const result = store.createOrReuseArchiveProposal({ ...body, projectId });
       return sendJson(res, result.created ? 201 : 200, {
         success: true,
@@ -2361,6 +2377,24 @@ const server = http.createServer(async (req, res) => {
         lastInsertRowid: result.lastInsertRowid || null,
         proposal: result.proposal
       });
+    } catch (e) { return sendJson(res, 400, { error: e.message || 'Invalid JSON' }); }
+  }
+  // [新增] 动态修改归档草稿的目标入库项目
+  const proposalProjectMatch = pathname.match(/^\/api\/archive\/proposals\/([^/]+)(?:\/project)?$/);
+  if (proposalProjectMatch && (method === 'PATCH' || (method === 'POST' && pathname.endsWith('/project')))) {
+    try {
+      const proposalId = decodeURIComponent(proposalProjectMatch[1]);
+      const body = await parseJsonBody(req);
+      const rawProject = body.projectId || body.project_id;
+      const resolvedProjectId = resolveProjectId(data, rawProject);
+      if (!resolvedProjectId) {
+        return sendJson(res, 400, { error: `无法识别目标项目标识: ${rawProject || '(未提供)'}` });
+      }
+      const updated = store.updateArchiveProposalProject(proposalId, resolvedProjectId);
+      if (!updated) {
+        return sendJson(res, 404, { error: 'Proposal not found' });
+      }
+      return sendJson(res, 200, { success: true, proposal: updated });
     } catch (e) { return sendJson(res, 400, { error: e.message || 'Invalid JSON' }); }
   }
   if (pathname.startsWith('/api/archive/proposals/review-candidates/') && pathname.endsWith('/resolve') && method === 'POST') {
@@ -2401,34 +2435,63 @@ const server = http.createServer(async (req, res) => {
     store.writeAudit({ tokenId: authInfo.id, tokenName: authInfo.name, action: 'archive_proposal_delete', ip: req.socket.remoteAddress, detail: id });
     return sendJson(res, 200, { success: true, deleted: true });
   }
-  // 批量接受：页面快照可能过期；已不再 pending 的项作为 skipped 返回，不能中断剩余入库。
+  // 批量接受：支持每条草稿独立指定入库项目；已不再 pending 的项作为 skipped 返回，不中断剩余入库。
   if (pathname === '/api/archive/proposals/accept-batch' && method === 'POST') {
     const t0 = Date.now();
     try {
       const body = await parseJsonBody(req);
-      const proposalIds = [...new Set((Array.isArray(body.proposalIds) ? body.proposalIds : []).map(id => String(id || '').trim()).filter(Boolean))].slice(0, 100);
-      if (!proposalIds.length) return sendJson(res, 400, { error: 'proposalIds is required' });
-      const requestedProjectId = resolveCompatProjectId(data, body.projectId, '/api/archive/proposals/accept-batch', req);
+      let rawItems = [];
+      if (Array.isArray(body.items)) {
+        rawItems = body.items.map(item => typeof item === 'string' ? { id: item } : item);
+      } else if (Array.isArray(body.proposalIds)) {
+        rawItems = body.proposalIds.map(id => ({
+          id,
+          projectId: (body.projectOverrides && body.projectOverrides[id]) || body.projectId || body.project_id
+        }));
+      } else if (Array.isArray(body.proposals)) {
+        rawItems = body.proposals.map(p => typeof p === 'string' ? { id: p } : p);
+      }
+
+      if (!rawItems.length) return sendJson(res, 400, { error: 'items or proposalIds is required' });
+
       const accepted = [];
       const skipped = [];
       const failed = [];
-      for (const proposalId of proposalIds) {
+
+      for (const item of rawItems) {
+        const proposalId = String(item.id || item.proposalId || '').trim();
+        if (!proposalId) continue;
         const proposal = getArchiveProposal(proposalId);
         if (!proposal) { skipped.push({ proposalId, reason: 'not-found' }); continue; }
-        if (proposal.projectId !== requestedProjectId) { skipped.push({ proposalId, reason: 'project-mismatch' }); continue; }
-        if (proposal.status !== 'pending') { skipped.push({ proposalId, reason: 'not-pending' }); continue; }
-        const note = archiveProposalToNote(proposal, data, requestedProjectId);
+        if (proposal.status !== 'pending') { skipped.push({ proposalId, reason: `already-${proposal.status}` }); continue; }
+
+        const candidateProject = item.projectId || item.project_id || (body.projectOverrides && body.projectOverrides[proposalId]) || body.projectId || body.project_id || proposal.projectId || proposal.project_id;
+        const targetProjectId = resolveProjectId(data, candidateProject);
+        if (!targetProjectId) {
+          failed.push({ proposalId, title: proposal.title, reason: '草稿归属项目未确定，请先指定入库项目' });
+          continue;
+        }
+
         try {
+          const note = archiveProposalToNote(proposal, data, targetProjectId);
           const result = store.acceptArchiveProposalWithNote(proposal.id, note);
           if (!result.accepted) { skipped.push({ proposalId, reason: 'not-pending' }); continue; }
           recordSaveMemoryEvent(note.id, note.title, note.projectId);
           store.recordUsageEvent({ eventType: 'archive', source: '/api/archive/proposals/accept-batch', projectId: note.projectId, noteId: note.id, success: 1, durationMs: Date.now() - t0, resultCount: 1 });
+          store.writeAudit({
+            tokenId: authInfo?.id,
+            tokenName: authInfo?.name,
+            action: 'archive_proposal_accept_batch',
+            ip: req.socket.remoteAddress,
+            detail: `Batch accepted proposal "${proposal.title}" as note "${note.id}" into project "${targetProjectId}"`
+          });
           accepted.push({ proposalId, note });
         } catch (error) {
           failed.push({ proposalId, error: error.message || 'archive failed' });
-          store.recordUsageEvent({ eventType: 'archive', source: '/api/archive/proposals/accept-batch', projectId: proposal.projectId, success: 0, durationMs: Date.now() - t0, resultCount: 0, errorCode: classifyGeneralError(error) });
+          store.recordUsageEvent({ eventType: 'archive', source: '/api/archive/proposals/accept-batch', projectId: targetProjectId, success: 0, durationMs: Date.now() - t0, resultCount: 0, errorCode: classifyGeneralError(error) });
         }
       }
+
       if (accepted.length) scheduleVectorAndLinksUpdate(loadData());
       return sendJson(res, 200, {
         success: failed.length === 0,
@@ -2454,7 +2517,12 @@ const server = http.createServer(async (req, res) => {
         store.recordUsageEvent({ eventType: 'archive', source: '/api/archive/proposals/accept', projectId: proposalObj.projectId, success: 0, durationMs: Date.now() - t0, resultCount: 0, errorCode: 'validation' });
         return sendJson(res, 409, { success: false, error: 'Proposal is not pending' });
       }
-      const note = archiveProposalToNote(proposalObj, data, body.projectId);
+      const targetCandidate = body.projectId || body.project_id || proposalObj.projectId || proposalObj.project_id;
+      const targetProjectId = resolveProjectId(data, targetCandidate);
+      if (!targetProjectId) {
+        return sendJson(res, 400, { success: false, error: '草稿归属项目未确定，请在接受前先指定目标入库项目。' });
+      }
+      const note = archiveProposalToNote(proposalObj, data, targetProjectId);
       const accepted = store.acceptArchiveProposalWithNote(proposalObj.id, note);
       if (!accepted.accepted) {
         store.recordUsageEvent({ eventType: 'archive', source: '/api/archive/proposals/accept', projectId: proposalObj.projectId, success: 0, durationMs: Date.now() - t0, resultCount: 0, errorCode: 'validation' });
@@ -2463,6 +2531,13 @@ const server = http.createServer(async (req, res) => {
       recordSaveMemoryEvent(note.id, note.title, note.projectId);
       scheduleVectorAndLinksUpdate(loadData());
       store.recordUsageEvent({ eventType: 'archive', source: '/api/archive/proposals/accept', projectId: note.projectId, noteId: note.id, success: 1, durationMs: Date.now() - t0, resultCount: 1 });
+      store.writeAudit({
+        tokenId: authInfo?.id,
+        tokenName: authInfo?.name,
+        action: 'archive_proposal_accept',
+        ip: req.socket.remoteAddress,
+        detail: `Accepted proposal "${proposalObj.title}" as note "${note.id}" into project "${targetProjectId}"`
+      });
       return sendJson(res, 201, { success: true, updated: true, changes: 1, note });
     } catch (error) {
       store.recordUsageEvent({ eventType: 'archive', source: '/api/archive/proposals/accept', projectId: proposalObj?.projectId, success: 0, durationMs: Date.now() - t0, resultCount: 0, errorCode: classifyGeneralError(error) });
@@ -3684,6 +3759,8 @@ setInterval(maybeRunDailyMaintenanceScans, 10 * 60 * 1000).unref();
 maybeRunDailyMaintenanceScans(); // 启动补跑：当天已过调度窗口且尚未执行时立即跑一次
 
 module.exports = {
+  resolveProjectId,
+  archiveProposalToNote,
   server,
   maybeTriggerArchiveProposal,
   archiveTriggerCheck,

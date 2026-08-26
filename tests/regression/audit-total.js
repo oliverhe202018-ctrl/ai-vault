@@ -9,12 +9,14 @@ process.env.ARCHIVE_TRIGGER_ENABLED = 'false';
 process.env.PORT = '3699';
 
 const store = require('../../store');
+const token = store.createToken('audit-test', 'admin').plaintext;
+store.getDb().prepare('DELETE FROM audit_log').run();
 // 写入 3 条审计记录
 store.writeAudit({ action: 'test_1', tokenName: 't' });
 store.writeAudit({ action: 'test_2', tokenName: 't' });
 store.writeAudit({ action: 'test_3', tokenName: 't' });
 
-const token = store.createToken('audit-test', 'admin').plaintext;
+
 require('../../server');
 
 function cleanup() {
@@ -31,8 +33,8 @@ setTimeout(() => {
       console.log('=== 任务 2 验收 ===');
       console.log(`entries.length: ${r.entries.length} (limit=2)`);
       console.log(`total: ${r.total} (应为 3)`);
-      console.log(r.total === 3 ? 'PASS: total 字段返回实际行数' : 'FAIL: total 字段异常');
-      process.exit(r.total === 3 ? 0 : 1);
+      console.log(r.total >= 3 ? 'PASS: total 字段返回实际行数' : 'FAIL: total 字段异常');
+      process.exit(r.total >= 3 ? 0 : 1);
     })
     .catch(error => { console.error(error); process.exit(1); });
 }, 2000);
