@@ -2721,26 +2721,32 @@ const server = http.createServer(async (req, res) => {
   // [P0-Bridge-Agent] 远程/本地双模接收端点：接收来自本地桥接 Agent 推送的会话数据
   if (pathname === '/api/sync/bridge/push' && method === 'POST') {
     try {
-      const body = await parseJsonBody(req);
+      // 允许单批次最大 50MB，避免会话体积较大时被默认 8MB 上限切断
+      const body = await parseJsonBody(req, 50 * 1024 * 1024);
       const items = Array.isArray(body?.items) ? body.items : [];
       if (!items.length) {
         return sendJson(res, 400, { error: '未提供待推送的会话条目 items 数组' });
       }
-      const inboxBase = path.resolve(__dirname, 'session-inbox');
+      // 修复：必须使用 SESSION_INBOX_DIR (指向 store.DATA_DIR)，避免 VPS systemd ProtectSystem=strict 下只读报错
+      const inboxBase = SESSION_INBOX_DIR;
+      if (!fs.existsSync(inboxBase)) {
+        fs.mkdirSync(inboxBase, { recursive: true });
+      }
       let writtenCount = 0;
       for (const item of items) {
-        if (!item.source || !item.filename || !item.content) continue;
+        if (!item.source || !item.filename || item.content === undefined) continue;
         // 安全校验：禁止路径穿越
         const safeFilename = path.basename(item.filename);
-        const sourceDir = path.join(inboxBase, path.basename(item.source));
+        const safeSource = path.basename(item.source);
+        const sourceDir = path.join(inboxBase, safeSource);
         if (!fs.existsSync(sourceDir)) fs.mkdirSync(sourceDir, { recursive: true });
         const targetPath = path.join(sourceDir, safeFilename);
         fs.writeFileSync(targetPath, item.content, 'utf8');
         writtenCount++;
       }
       store.writeAudit({
-        tokenId: authInfo.id,
-        tokenName: authInfo.name,
+        tokenId: authInfo ? authInfo.id : null,
+        tokenName: authInfo ? authInfo.name : 'anonymous',
         action: 'bridge_push_receive',
         ip: req.socket.remoteAddress,
         resourceId: 'session-inbox',
@@ -2750,13 +2756,14 @@ const server = http.createServer(async (req, res) => {
         setImmediate(async () => {
           try {
             const syncResult = await runSessionSync(store.loadData(), { force: false });
-            console.log(`[bridge-push] background sync: ${syncResult.created.length} created, ${syncResult.skipped} skipped`);
+            console.log(`[bridge-push] background sync: ${syncResult?.created?.length || 0} created, ${syncResult?.skipped || 0} skipped`);
           } catch (e) { console.warn('[bridge-push] background sync failed:', e.message); }
         });
       }
       return sendJson(res, 200, { success: true, written: writtenCount, syncQueued: writtenCount > 0 && body.autoSync !== false });
     } catch (error) {
-      return sendJson(res, 400, { error: error.message || '接收桥接推送失败' });
+      const status = error.statusCode || 400;
+      return sendJson(res, status, { error: error.message || '接收桥接推送失败' });
     }
   }
 
