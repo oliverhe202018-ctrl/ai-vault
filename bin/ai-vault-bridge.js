@@ -200,19 +200,32 @@ async function sendBatchWithRetry(urlStr, payload, token, timeoutMs, maxRetries 
 
 async function pushToBackend(config, items) {
   const urlStr = config.targetServer.replace(/\/+$/, "") + "/api/sync/bridge/push";
-  const batchSize = Math.max(1, parseInt(config.batchSize, 10) || 10);
-  const totalBatches = Math.ceil(items.length / batchSize);
+  const maxItems = Math.max(1, parseInt(config.batchSize, 10) || 10);
+  const maxBytes = parseInt(config.maxBatchBytes, 10) || (1.2 * 1024 * 1024);
+  const batches = [];
+  let curBatch = [];
+  let curBytes = 0;
+  for (const item of items) {
+    const itemBytes = Buffer.byteLength(item.content || "", "utf8");
+    if (curBatch.length > 0 && (curBatch.length >= maxItems || curBytes + itemBytes > maxBytes)) {
+      batches.push(curBatch);
+      curBatch = [];
+      curBytes = 0;
+    }
+    curBatch.push(item);
+    curBytes += itemBytes;
+  }
+  if (curBatch.length > 0) batches.push(curBatch);
+  const totalBatches = batches.length;
   let totalWritten = 0;
   let syncQueued = false;
-
   if (totalBatches > 1) {
-    console.log("[bridge-cli] 会话数量达 " + items.length + " 个，分批推送中 (共 " + totalBatches + " 批，每批最多 " + batchSize + " 个) -> " + urlStr);
+    console.log("[bridge-cli] 共 " + items.length + " 个本地会话，智能分批推送中 (共 " + totalBatches + " 批) -> " + urlStr);
   } else {
     console.log("[bridge-cli] 正在推送 " + items.length + " 个本地会话 -> " + urlStr);
   }
-
   for (let b = 0; b < totalBatches; b++) {
-    const batch = items.slice(b * batchSize, (b + 1) * batchSize);
+    const batch = batches[b];
     const isLastBatch = (b === totalBatches - 1);
     const shouldTriggerSync = isLastBatch && (config.autoSync !== false);
 
