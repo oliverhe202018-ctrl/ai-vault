@@ -183,7 +183,7 @@ async function sendBatchWithRetry(urlStr, payload, token, timeoutMs, maxRetries 
   let lastErr = null;
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
     try {
-      return await sendBatchRequest(urlStr, payload, token, timeoutMs);
+      return await sendBatchRequest(urlStr, payload, token, timeoutMs, true);
     } catch (err) {
       lastErr = err;
       const isTransient = /socket hang up|ECONNRESET|ETIMEDOUT|timeout|EPIPE|502|503|504/i.test(err.message);
@@ -241,7 +241,7 @@ async function pushToBackend(config, items) {
 
     console.log("[bridge-cli] [" + (b + 1) + "/" + totalBatches + "] 正在推送 " + batch.length + " 个会话 (" + rawMbStr + " MB -> " + gzKbStr + " KB gzip)...");
 
-    const res = await sendBatchRequest(urlStr, gzipBuffer, config.bridgeToken, config.timeout || 120000, true);
+    const res = await sendBatchWithRetry(urlStr, gzipBuffer, config.bridgeToken, config.timeout || 120000, 3);
     const written = res.written || 0;
     totalWritten += written;
     if (res.syncQueued) syncQueued = true;
