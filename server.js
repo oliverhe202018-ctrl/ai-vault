@@ -1008,7 +1008,61 @@ function loadSyncState() {
   return { files: state.files || {}, lastRunAt: state.lastRunAt || '', lastResult: state.lastResult || null };
 }
 
+
+function pruneProcessedInboxFiles(state, maxAgeDays = 7, maxZombieDays = 30) {
+  try {
+    const files = listSessionFiles();
+    const now = Date.now();
+    const maxAgeMs = maxAgeDays * 24 * 60 * 60 * 1000;
+    const maxZombieMs = maxZombieDays * 24 * 60 * 60 * 1000;
+    let prunedCount = 0;
+    let zombieCount = 0;
+    let quarantinedCount = 0;
+    const deadLetterDir = path.join(SESSION_INBOX_DIR, '.dead-letter');
+
+    for (const filePath of files) {
+      if (filePath.includes('.dead-letter')) continue;
+      const relativePath = path.relative(SESSION_INBOX_DIR, filePath).replace(/\\/g, '/');
+      const record = state.files?.[relativePath];
+      try {
+        const stat = fs.statSync(filePath);
+        const fileAgeMs = now - stat.mtimeMs;
+
+        if (record && record.noteId) {
+          // 场景 1：已成功同步入库，超过 7 天正常清理
+          if (fileAgeMs > maxAgeMs) {
+            fs.unlinkSync(filePath);
+            prunedCount++;
+          }
+        } else {
+          // 场景 2：未成功提炼（解析失败/LLM超时等）
+          // 超过 30 天仍未生成 noteId 的僵尸文件：隔离至 .dead-letter 目录，并发出审计告警
+          if (fileAgeMs > maxZombieMs) {
+            if (!fs.existsSync(deadLetterDir)) fs.mkdirSync(deadLetterDir, { recursive: true });
+            const deadLetterPath = path.join(deadLetterDir, path.basename(filePath));
+            fs.renameSync(filePath, deadLetterPath);
+            quarantinedCount++;
+            console.warn(`[session-inbox:dead-letter] Quarantined zombie session file: ${relativePath} (age: ${Math.round(fileAgeMs/86400000)}d)`);
+          } else if (fileAgeMs > maxAgeMs) {
+            zombieCount++;
+          }
+        }
+      } catch {}
+    }
+    if (prunedCount > 0) {
+      console.log(`[session-inbox] Pruned ${prunedCount} processed inbox files older than ${maxAgeDays} days`);
+    }
+    if (quarantinedCount > 0) {
+      console.warn(`[session-inbox] Quarantined ${quarantinedCount} zombie files (> ${maxZombieDays} days) to .dead-letter directory for inspection`);
+    }
+  } catch (e) {
+    console.warn('[session-inbox] Pruning failed:', e.message);
+  }
+}
+
 function saveSyncState(state) {
+  pruneProcessedInboxFiles(state);
+
   store.saveSyncState({ files: state.files || {}, lastRunAt: state.lastRunAt, lastResult: state.lastResult });
 }
 
@@ -2663,6 +2717,48 @@ const server = http.createServer(async (req, res) => {
     } catch (error) { return sendJson(res, 400, { error: error.message || '会话同步失败' }); }
   }
   // [P3-auto-bridge] 自动桥接：扫描 Codex/Trae/Hermes 本地存储 → session-inbox → 异步入库
+  // [P0-Bridge-Agent] 远程/本地双模接收端点：接收来自本地桥接 Agent 推送的会话数据
+  if (pathname === '/api/sync/bridge/push' && method === 'POST') {
+    try {
+      const body = await parseJsonBody(req);
+      const items = Array.isArray(body?.items) ? body.items : [];
+      if (!items.length) {
+        return sendJson(res, 400, { error: '未提供待推送的会话条目 items 数组' });
+      }
+      const inboxBase = path.resolve(__dirname, 'session-inbox');
+      let writtenCount = 0;
+      for (const item of items) {
+        if (!item.source || !item.filename || !item.content) continue;
+        // 安全校验：禁止路径穿越
+        const safeFilename = path.basename(item.filename);
+        const sourceDir = path.join(inboxBase, path.basename(item.source));
+        if (!fs.existsSync(sourceDir)) fs.mkdirSync(sourceDir, { recursive: true });
+        const targetPath = path.join(sourceDir, safeFilename);
+        fs.writeFileSync(targetPath, item.content, 'utf8');
+        writtenCount++;
+      }
+      store.writeAudit({
+        tokenId: authInfo.id,
+        tokenName: authInfo.name,
+        action: 'bridge_push_receive',
+        ip: req.socket.remoteAddress,
+        resourceId: 'session-inbox',
+        detail: JSON.stringify({ received: items.length, written: writtenCount })
+      });
+      if (writtenCount > 0 && body.autoSync !== false) {
+        setImmediate(async () => {
+          try {
+            const syncResult = await runSessionSync(store.loadData(), { force: false });
+            console.log(`[bridge-push] background sync: ${syncResult.created.length} created, ${syncResult.skipped} skipped`);
+          } catch (e) { console.warn('[bridge-push] background sync failed:', e.message); }
+        });
+      }
+      return sendJson(res, 200, { success: true, written: writtenCount, syncQueued: writtenCount > 0 && body.autoSync !== false });
+    } catch (error) {
+      return sendJson(res, 400, { error: error.message || '接收桥接推送失败' });
+    }
+  }
+
   if (pathname === '/api/sync/auto-bridge' && method === 'POST') {
     try {
       const body = await parseJsonBody(req);
@@ -3495,7 +3591,7 @@ async function maybeTriggerArchiveProposal() {
   const sessionSummary = recentQueries.join('\n');
   const data = loadData();
   const settings = modelSettings(data);
-  const projectId = lastRetrieve.projectId || 'personal-vault';
+  const projectId = resolveProjectId(lastRetrieve.projectId) || (lastRetrieve.projectId === 'personal-vault' ? 'personal-vault' : null);
   let proposal = { id: `prop-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`, source: idleTriggered ? 'idle' : 'no-save', triggerEvent: lastAny.tool, projectId, queries: recentQueries, createdAt: new Date().toISOString(), status: 'pending' };
   if (settings.activeConnectionId) {
     try {
@@ -3532,8 +3628,8 @@ async function maybeTriggerArchiveProposal() {
 // [P1-T4-fix] 仅由 60s 空闲巡检调用；触发条件可配置；fingerprint 稳定计算，由 SQLite 唯一索引 + 事务保证去重；只写 pending 建议。
 function archiveTriggerCheck(projectId) {
   if (!ARCHIVE_TRIGGER_ENABLED) return;
-  const pid = projectId || 'personal-vault';
-  const events = loadMcpEvents().filter(e => (e.projectId || 'personal-vault') === pid);
+  const pid = resolveProjectId(projectId) || (projectId === 'personal-vault' ? 'personal-vault' : null);
+  const events = loadMcpEvents().filter(e => (resolveProjectId(e.projectId) || (e.projectId === 'personal-vault' ? 'personal-vault' : null)) === pid);
   const retrieveEvents = events.filter(e => e.tool === 'retrieve_evidence');
   if (retrieveEvents.length === 0) return;
   if (!retrieveEvents.some(e => e.found)) return; // 条件 1：近期存在命中检索

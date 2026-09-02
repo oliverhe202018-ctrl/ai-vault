@@ -199,3 +199,18 @@ node scripts/backfill-content-hash.js            # 执行回填
 ## 未来工作
 
 更多平台连接器（Codex/Cursor/Windsurf 原生集成）、移动端友好界面、加密备份，详见 [ROADMAP.md](ROADMAP.md)。
+
+
+## 自动桥接本地开发会话到云端 (Bridge Agent)
+
+当 AI Vault 主服务部署在远程 VPS 时，通过本地运行桥接代理将本机 Codex CLI、Trae CN / SOLO、Hermes Desktop 的会话安全同步至远程主库：
+
+```bash
+# 本机运行桥接同步
+npm run bridge
+
+# 或指定云端地址与令牌
+node bin/ai-vault-bridge.js --target https://avv.6543666.xyz --token YOUR_TOKEN
+```
+
+配置文件 `bridge-config.json` 自动存储目标地址与凭证，已在 `.gitignore` 中默认排除。

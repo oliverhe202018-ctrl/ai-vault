@@ -68,3 +68,7 @@ scripts/_*.js
 scripts/_*.sh
 
 .mcp.json.backup.*
+
+# Local Bridge configuration & credentials
+bridge-config.json
+*.bridge.token

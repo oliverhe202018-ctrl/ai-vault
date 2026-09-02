@@ -1,0 +1,2474 @@
+[
+  {
+    "id": "note-1",
+    "project_id": "personal-vault",
+    "category": "指南",
+    "kind": "知识",
+    "title": "欢迎使用 AI Vault",
+    "created_at": "2026-07-30T09:46:43.320Z"
+  },
+  {
+    "id": "note-1785404823927",
+    "project_id": "personal-vault",
+    "category": "General",
+    "kind": "知识",
+    "title": "新 AI 笔记",
+    "created_at": "2026-07-30T09:47:03.927Z"
+  },
+  {
+    "id": "note-1785417696202-17",
+    "project_id": "personal-vault",
+    "category": "项目资料",
+    "kind": "研究",
+    "title": "package-lock",
+    "created_at": "2026-07-30T13:21:36.202Z"
+  },
+  {
+    "id": "note-1785417696202-13",
+    "project_id": "personal-vault",
+    "category": "项目资料",
+    "kind": "研究",
+    "title": "android/app/src/main/assets/public/locales/zh-CN",
+    "created_at": "2026-07-30T13:21:36.202Z"
+  },
+  {
+    "id": "note-1785417696202-12",
+    "project_id": "personal-vault",
+    "category": "项目资料",
+    "kind": "研究",
+    "title": "android/app/src/main/assets/public/locales/en-US",
+    "created_at": "2026-07-30T13:21:36.202Z"
+  },
+  {
+    "id": "note-1785417696202-8",
+    "project_id": "personal-vault",
+    "category": "项目资料",
+    "kind": "知识",
+    "title": "accounts/tests/architecture_flow",
+    "created_at": "2026-07-30T13:21:36.202Z"
+  },
+  {
+    "id": "note-1785417696202-20",
+    "project_id": "personal-vault",
+    "category": "项目资料",
+    "kind": "研究",
+    "title": "www/manifest",
+    "created_at": "2026-07-30T13:21:36.202Z"
+  },
+  {
+    "id": "note-1785417696202-10",
+    "project_id": "personal-vault",
+    "category": "项目资料",
+    "kind": "知识",
+    "title": "android/app/src/main/assets/capacitor.config",
+    "created_at": "2026-07-30T13:21:36.202Z"
+  },
+  {
+    "id": "note-1785417696202-3",
+    "project_id": "personal-vault",
+    "category": "项目档案",
+    "kind": "知识",
+    "title": "requirements",
+    "created_at": "2026-07-30T13:21:36.202Z"
+  },
+  {
+    "id": "note-1785417696202-1",
+    "project_id": "personal-vault",
+    "category": "项目档案",
+    "kind": "项目背景",
+    "title": "README",
+    "created_at": "2026-07-30T13:21:36.202Z"
+  },
+  {
+    "id": "note-1785417696202-9",
+    "project_id": "personal-vault",
+    "category": "项目资料",
+    "kind": "知识",
+    "title": "accounts/tests/coverage_report",
+    "created_at": "2026-07-30T13:21:36.202Z"
+  },
+  {
+    "id": "note-1785417696202-4",
+    "project_id": "personal-vault",
+    "category": "项目资料",
+    "kind": "知识",
+    "title": "docs/phase2_3_progress",
+    "created_at": "2026-07-30T13:21:36.202Z"
+  },
+  {
+    "id": "note-1785417696202-7",
+    "project_id": "personal-vault",
+    "category": "项目资料",
+    "kind": "知识",
+    "title": ".trae/documents/tech_arch",
+    "created_at": "2026-07-30T13:21:36.202Z"
+  },
+  {
+    "id": "note-1785417696202-14",
+    "project_id": "personal-vault",
+    "category": "项目资料",
+    "kind": "研究",
+    "title": "android/app/src/main/assets/public/manifest",
+    "created_at": "2026-07-30T13:21:36.202Z"
+  },
+  {
+    "id": "note-1785417696202-11",
+    "project_id": "personal-vault",
+    "category": "项目资料",
+    "kind": "知识",
+    "title": "android/app/src/main/assets/capacitor.plugins",
+    "created_at": "2026-07-30T13:21:36.202Z"
+  },
+  {
+    "id": "note-1785417696202-18",
+    "project_id": "personal-vault",
+    "category": "项目资料",
+    "kind": "研究",
+    "title": "www/locales/en-US",
+    "created_at": "2026-07-30T13:21:36.202Z"
+  },
+  {
+    "id": "note-1785417696202-2",
+    "project_id": "personal-vault",
+    "category": "项目档案",
+    "kind": "知识",
+    "title": "package",
+    "created_at": "2026-07-30T13:21:36.202Z"
+  },
+  {
+    "id": "note-1785417696202-15",
+    "project_id": "personal-vault",
+    "category": "项目资料",
+    "kind": "研究",
+    "title": "capacitor.config",
+    "created_at": "2026-07-30T13:21:36.202Z"
+  },
+  {
+    "id": "note-1785417696202-6",
+    "project_id": "personal-vault",
+    "category": "项目资料",
+    "kind": "项目背景",
+    "title": ".trae/documents/prd",
+    "created_at": "2026-07-30T13:21:36.202Z"
+  },
+  {
+    "id": "note-1785417696202-0",
+    "project_id": "personal-vault",
+    "category": "项目档案",
+    "kind": "知识",
+    "title": ".pytest_cache/README",
+    "created_at": "2026-07-30T13:21:36.202Z"
+  },
+  {
+    "id": "note-1785417696202-19",
+    "project_id": "personal-vault",
+    "category": "项目资料",
+    "kind": "研究",
+    "title": "www/locales/zh-CN",
+    "created_at": "2026-07-30T13:21:36.202Z"
+  },
+  {
+    "id": "note-1785417696202-16",
+    "project_id": "personal-vault",
+    "category": "项目资料",
+    "kind": "研究",
+    "title": "docker-compose",
+    "created_at": "2026-07-30T13:21:36.202Z"
+  },
+  {
+    "id": "note-1785417696202-5",
+    "project_id": "personal-vault",
+    "category": "项目资料",
+    "kind": "知识",
+    "title": ".github/workflows/ci-cd",
+    "created_at": "2026-07-30T13:21:36.202Z"
+  },
+  {
+    "id": "note-1785487360200",
+    "project_id": "personal-vault",
+    "category": "研究",
+    "kind": "知识",
+    "title": "向量检索方案选型",
+    "created_at": "2026-07-31T08:42:40.200Z"
+  },
+  {
+    "id": "note-1785491439471",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "知识",
+    "title": "Phase 2 ????????",
+    "created_at": "2026-07-31T09:50:39.471Z"
+  },
+  {
+    "id": "note-1785695214872",
+    "project_id": "personal-vault",
+    "category": "研究",
+    "kind": "研究",
+    "title": "AI Vault 架构深度审查报告",
+    "created_at": "2026-08-02T18:26:54.872Z"
+  },
+  {
+    "id": "note-1785696041400",
+    "project_id": "personal-vault",
+    "category": "架构升级",
+    "kind": "研究",
+    "title": "研究：AI Vault 架构深度审查 Phase 1/2/3 实施进度",
+    "created_at": "2026-08-02T18:40:41.400Z"
+  },
+  {
+    "id": "note-1785696430452",
+    "project_id": "personal-vault",
+    "category": "架构升级",
+    "kind": "SOP",
+    "title": "SOP：AI Vault Phase 1/2/3 完整实施",
+    "created_at": "2026-08-02T18:47:10.452Z"
+  },
+  {
+    "id": "note-1785746629524",
+    "project_id": "personal-vault",
+    "category": "Live Map 架构",
+    "kind": "决策",
+    "title": "决策：Live Map 采用确定性 SVG 折叠架构（方案 B）",
+    "created_at": "2026-08-03T08:43:49.524Z"
+  },
+  {
+    "id": "note-1785785626815",
+    "project_id": "personal-vault",
+    "category": "向量完整性审计",
+    "kind": "研究",
+    "title": "向量完整性基准：598 notes / 2,319 semantic edges",
+    "created_at": "2026-08-03T19:33:46.815Z"
+  },
+  {
+    "id": "note-1785790480870",
+    "project_id": "personal-vault",
+    "category": "测试完整性",
+    "kind": "SOP",
+    "title": "SOP：异步初始化回归测试使用 readiness 信号而非固定 sleep",
+    "created_at": "2026-08-03T20:54:40.869Z"
+  },
+  {
+    "id": "note-1785792911221",
+    "project_id": "personal-vault",
+    "category": "集成发布",
+    "kind": "项目背景",
+    "title": "项目状态：2026-08-04 五提交集成已推送",
+    "created_at": "2026-08-03T21:35:11.221Z"
+  },
+  {
+    "id": "note-1785793066619",
+    "project_id": "personal-vault",
+    "category": "阶段归档",
+    "kind": "项目背景",
+    "title": "AI Vault 集成归档：Live Map、数据完整性与任务闭环收口",
+    "created_at": "2026-08-03T21:37:46.619Z"
+  },
+  {
+    "id": "note-1785819019897",
+    "project_id": "personal-vault",
+    "category": "MCP????",
+    "kind": "SOP",
+    "title": "SOP?MCP ??????????????",
+    "created_at": "2026-08-04T04:50:19.897Z"
+  },
+  {
+    "id": "note-1785819706673",
+    "project_id": "personal-vault",
+    "category": "????",
+    "kind": "知识",
+    "title": "???.mcp.json ???? Git ????????",
+    "created_at": "2026-08-04T05:01:46.673Z"
+  },
+  {
+    "id": "note-1785820380590",
+    "project_id": "personal-vault",
+    "category": "????",
+    "kind": "知识",
+    "title": "???MCP ?????? GitHub ?????????",
+    "created_at": "2026-08-04T05:13:00.590Z"
+  },
+  {
+    "id": "note-1785822492031",
+    "project_id": "personal-vault",
+    "category": "安全与凭据治理",
+    "kind": "研究",
+    "title": "研究：AI Vault Git 历史清理已在独立副本验证",
+    "created_at": "2026-08-04T05:48:12.031Z"
+  },
+  {
+    "id": "note-1785839113869",
+    "project_id": "personal-vault",
+    "category": "安全与凭据治理",
+    "kind": "项目背景",
+    "title": "项目状态：AI Vault 远端 Git 历史清理完成",
+    "created_at": "2026-08-04T10:25:13.869Z"
+  },
+  {
+    "id": "note-1785840237118",
+    "project_id": "personal-vault",
+    "category": "项目治理",
+    "kind": "决策",
+    "title": "决策：Onboarding 自动化检测采用手动提案闸门",
+    "created_at": "2026-08-04T10:43:57.118Z"
+  },
+  {
+    "id": "note-1785860270238",
+    "project_id": "personal-vault",
+    "category": "SOP",
+    "kind": "SOP",
+    "title": "[SOP] Onboarding遇到疑似真实交易/资金/敏感操作代码时的处理流程",
+    "created_at": "2026-08-04T16:17:50.238Z"
+  },
+  {
+    "id": "note-1785881031354",
+    "project_id": "personal-vault",
+    "category": "安全与基础设施记录",
+    "kind": "知识",
+    "title": "[记录] AI Vault与city-lord安全加固时间线（2026-08）",
+    "created_at": "2026-08-04T22:03:51.354Z"
+  },
+  {
+    "id": "note-1785963275895",
+    "project_id": "personal-vault",
+    "category": "未分类",
+    "kind": "决策",
+    "title": "决策：导入弹窗 AI 自动识别三项降级设计",
+    "created_at": "2026-08-05T20:54:35.894Z"
+  },
+  {
+    "id": "note-1785963276488",
+    "project_id": "personal-vault",
+    "category": "未分类",
+    "kind": "项目背景",
+    "title": "项目背景：Vault Curation Standard 全部阶段落地完成",
+    "created_at": "2026-08-05T20:54:36.488Z"
+  },
+  {
+    "id": "note-1786086091354",
+    "project_id": "personal-vault",
+    "category": "Milestone Release",
+    "kind": "决策",
+    "title": "PlantProfile 智能运维系统 v1.0 正式发布归档",
+    "created_at": "2026-08-07T07:01:31.354Z"
+  },
+  {
+    "id": "note-1786086152203",
+    "project_id": "personal-vault",
+    "category": "Milestone Release",
+    "kind": "决策",
+    "title": "PlantProfile 智能运维系统 v1.0 正式发布与归档",
+    "created_at": "2026-08-07T07:02:32.202Z"
+  },
+  {
+    "id": "note-1786153258936",
+    "project_id": "personal-vault",
+    "category": "架构决策",
+    "kind": "决策",
+    "title": "决策：升级 AI Vault Phase 2 使用统计与埋点架构",
+    "created_at": "2026-08-08T01:40:58.935Z"
+  },
+  {
+    "id": "note-1786154567154",
+    "project_id": "personal-vault",
+    "category": "决策",
+    "kind": "决策",
+    "title": "决策：Live Map 大节点渐进展开与系统总览首页架构",
+    "created_at": "2026-08-08T02:02:47.154Z"
+  },
+  {
+    "id": "note-1786274161866",
+    "project_id": "personal-vault",
+    "category": "AI Vault 运维与稳定性",
+    "kind": "研究",
+    "title": "AI Vault 网页稳定性、开机守护与向量索引修复总览",
+    "created_at": "2026-08-09T11:16:01.849Z"
+  },
+  {
+    "id": "note-1786370344931",
+    "project_id": "personal-vault",
+    "category": "SOP",
+    "kind": "SOP",
+    "title": "SOP：在 Codex 中配置 AI Vault MCP 服务器",
+    "created_at": "2026-08-10T13:59:04.931Z"
+  },
+  {
+    "id": "note-1786370511560",
+    "project_id": "personal-vault",
+    "category": "SOP",
+    "kind": "SOP",
+    "title": "SOP：在 Codex GUI 界面中添加 AI Vault MCP 服务器",
+    "created_at": "2026-08-10T14:01:51.560Z"
+  },
+  {
+    "id": "note-1786370923409",
+    "project_id": "personal-vault",
+    "category": "SOP",
+    "kind": "SOP",
+    "title": "SOP：在 Codex 中配置全局规则（检索优先与自动归档）",
+    "created_at": "2026-08-10T14:08:43.409Z"
+  },
+  {
+    "id": "note-1786412598155",
+    "project_id": "personal-vault",
+    "category": "架构/数据治理/前端诚实化",
+    "kind": "决策",
+    "title": "Phase E1.y-part2/E1.z紧急修正/补丁/扫描脚本：知识沉淀闭环、达标率真实化、持久化守卫扩展、Mock标注与能力扫描",
+    "created_at": "2026-08-11T01:43:18.154Z"
+  },
+  {
+    "id": "note-1786413197800",
+    "project_id": "personal-vault",
+    "category": "SOP/决策",
+    "kind": "SOP",
+    "title": "SOP：AI Vault 归档建议草稿幂等去重与历史清理规范",
+    "created_at": "2026-08-11T01:53:17.774Z"
+  },
+  {
+    "id": "note-1786413280242",
+    "project_id": "personal-vault",
+    "category": "技术决策",
+    "kind": "决策",
+    "title": "决策：AI Vault 归档建议草稿稳定指纹与 Partial Unique Index 幂等去重",
+    "created_at": "2026-08-11T01:54:40.229Z"
+  },
+  {
+    "id": "note-1786705929070",
+    "project_id": "personal-vault",
+    "category": "infrastructure",
+    "kind": "SOP",
+    "title": "FRP + Dashboard + WWTP 开机自启架构决策",
+    "created_at": "2026-08-14T11:12:09.036Z"
+  },
+  {
+    "id": "note-1786706452128",
+    "project_id": "personal-vault",
+    "category": "决策",
+    "kind": "决策",
+    "title": "决策：统一 ai-vault MCP 的项目级与用户级 Node 运行时",
+    "created_at": "2026-08-14T11:20:52.127Z"
+  },
+  {
+    "id": "note-1786708734825",
+    "project_id": "personal-vault",
+    "category": "技术决策",
+    "kind": "决策",
+    "title": "决策：归档队列定期自检与元数据近似重复复核",
+    "created_at": "2026-08-14T11:58:54.825Z"
+  },
+  {
+    "id": "note-1786708781638",
+    "project_id": "personal-vault",
+    "category": "技术决策",
+    "kind": "决策",
+    "title": "决策草案：归档队列定期自检与元数据近似匹配边界",
+    "created_at": "2026-08-14T11:59:41.638Z"
+  },
+  {
+    "id": "note-1786708790028",
+    "project_id": "personal-vault",
+    "category": "技术决策",
+    "kind": "决策",
+    "title": "决策草案：归档建议保持人工确认并支持批量入库",
+    "created_at": "2026-08-14T11:59:50.028Z"
+  },
+  {
+    "id": "note-1786708797972",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "WWTP 项目部署与架构决策",
+    "created_at": "2026-08-14T11:59:57.972Z"
+  },
+  {
+    "id": "note-1786708800149",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "WWTP 系统部署与核心功能方案设计",
+    "created_at": "2026-08-14T12:00:00.149Z"
+  },
+  {
+    "id": "note-1786708802726",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "WWTP项目技术架构与部署规范",
+    "created_at": "2026-08-14T12:00:02.726Z"
+  },
+  {
+    "id": "note-1786708810644",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "项目背景",
+    "title": "WWTP 项目架构与部署决策汇总",
+    "created_at": "2026-08-14T12:00:10.644Z"
+  },
+  {
+    "id": "note-1786708818017",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "WWTP 项目技术决策汇总",
+    "created_at": "2026-08-14T12:00:18.016Z"
+  },
+  {
+    "id": "note-1786708820278",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "WWTP 废水处理厂系统技术方案与部署决策",
+    "created_at": "2026-08-14T12:00:20.278Z"
+  },
+  {
+    "id": "note-1786708828010",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "WWTP 废水处理厂系统：通知/部署/同步/报表技术方案",
+    "created_at": "2026-08-14T12:00:28.010Z"
+  },
+  {
+    "id": "note-1786708835273",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "项目背景",
+    "title": "WWTP 平台架构与部署关键技术决策",
+    "created_at": "2026-08-14T12:00:35.273Z"
+  },
+  {
+    "id": "note-1786708842607",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "WWTP 系统生产部署与数据架构决策",
+    "created_at": "2026-08-14T12:00:42.607Z"
+  },
+  {
+    "id": "note-1786708851364",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "WWTP系统生产部署与通知/报表模块技术方案",
+    "created_at": "2026-08-14T12:00:51.364Z"
+  },
+  {
+    "id": "note-1786708858881",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "WWTP 系统架构与部署决策",
+    "created_at": "2026-08-14T12:00:58.881Z"
+  },
+  {
+    "id": "note-1786708866993",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "项目背景",
+    "title": "WWTP系统架构与技术决策汇总",
+    "created_at": "2026-08-14T12:01:06.993Z"
+  },
+  {
+    "id": "note-1786708875061",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "项目背景",
+    "title": "WWTP系统架构与部署方案汇总",
+    "created_at": "2026-08-14T12:01:15.061Z"
+  },
+  {
+    "id": "note-1786708877301",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "项目背景",
+    "title": "WWTP系统架构设计与部署方案",
+    "created_at": "2026-08-14T12:01:17.301Z"
+  },
+  {
+    "id": "note-1786708879481",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "项目背景",
+    "title": "WWTP 项目关键模块技术决策与部署方案",
+    "created_at": "2026-08-14T12:01:19.481Z"
+  },
+  {
+    "id": "note-1786708888341",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "项目背景",
+    "title": "WWTP污水处理平台技术架构与功能设计",
+    "created_at": "2026-08-14T12:01:28.341Z"
+  },
+  {
+    "id": "note-1786708912264",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "WWTP系统架构与部署关键技术决策",
+    "created_at": "2026-08-14T12:01:52.264Z"
+  },
+  {
+    "id": "note-1786708919851",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "WWTP废水处理厂系统部署与功能实现记录",
+    "created_at": "2026-08-14T12:01:59.851Z"
+  },
+  {
+    "id": "note-1786708927572",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "项目背景",
+    "title": "WWTP 项目技术架构与关键决策摘要",
+    "created_at": "2026-08-14T12:02:07.572Z"
+  },
+  {
+    "id": "note-1786708934503",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "项目背景",
+    "title": "WWTP项目技术架构与部署方案",
+    "created_at": "2026-08-14T12:02:14.503Z"
+  },
+  {
+    "id": "note-1786709208521",
+    "project_id": "personal-vault",
+    "category": "问题修复",
+    "kind": "决策",
+    "title": "修复：归档批量入库的过期草稿与按钮状态",
+    "created_at": "2026-08-14T12:06:48.521Z"
+  },
+  {
+    "id": "note-1786710101344",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "归档队列系统设计决策与自动归档流程",
+    "created_at": "2026-08-14T12:21:41.343Z"
+  },
+  {
+    "id": "note-1786710105221",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "归档队列系统设计规范与运行机制",
+    "created_at": "2026-08-14T12:21:45.221Z"
+  },
+  {
+    "id": "note-1786710112932",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "归档队列与任务调度系统操作规范",
+    "created_at": "2026-08-14T12:21:52.932Z"
+  },
+  {
+    "id": "note-1786710115167",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "归档队列自检与批量归档操作规范",
+    "created_at": "2026-08-14T12:21:55.167Z"
+  },
+  {
+    "id": "note-1786710117237",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "WWTP项目关键功能模块设计与部署记录",
+    "created_at": "2026-08-14T12:21:57.237Z"
+  },
+  {
+    "id": "note-1786710119391",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "WWTP 生产部署与运维流程",
+    "created_at": "2026-08-14T12:21:59.391Z"
+  },
+  {
+    "id": "note-1786710121539",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "项目背景",
+    "title": "WWTP项目通知系统与自动报表架构设计",
+    "created_at": "2026-08-14T12:22:01.539Z"
+  },
+  {
+    "id": "note-1786710129873",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "项目背景",
+    "title": "WWTP废水处理厂系统开发与部署关键技术决策",
+    "created_at": "2026-08-14T12:22:09.873Z"
+  },
+  {
+    "id": "note-1786710141837",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "WWTP 项目技术架构与迁移决策",
+    "created_at": "2026-08-14T12:22:21.837Z"
+  },
+  {
+    "id": "note-1786710148924",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "项目背景",
+    "title": "WWTP 系统架构与部署关键决策",
+    "created_at": "2026-08-14T12:22:28.924Z"
+  },
+  {
+    "id": "note-1786710156325",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "WWTP 项目关键技术决策汇总",
+    "created_at": "2026-08-14T12:22:36.325Z"
+  },
+  {
+    "id": "note-1786710158302",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "WWTP多端数据同步与自动化报表部署方案",
+    "created_at": "2026-08-14T12:22:38.302Z"
+  },
+  {
+    "id": "note-1786710165215",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "WWTP系统核心模块设计决策与部署方案",
+    "created_at": "2026-08-14T12:22:45.215Z"
+  },
+  {
+    "id": "note-1786710217608-4551867a",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "归档队列管理系统设计与操作规范",
+    "created_at": "2026-08-14T12:23:37.608Z"
+  },
+  {
+    "id": "note-1786710224312-60c0b374",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "WWTP 系统部署与数据架构技术方案",
+    "created_at": "2026-08-14T12:23:44.312Z"
+  },
+  {
+    "id": "note-1786710231988-6898539e",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "WWTP项目关键技术决策汇总",
+    "created_at": "2026-08-14T12:23:51.988Z"
+  },
+  {
+    "id": "note-1786710238352-1a31e9b0",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "项目背景",
+    "title": "WWTP 系统通知与报表模块设计与部署",
+    "created_at": "2026-08-14T12:23:58.352Z"
+  },
+  {
+    "id": "note-1786710246996-78b5ad85",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "WWTP 系统通知、备份与报表模块架构决策",
+    "created_at": "2026-08-14T12:24:06.996Z"
+  },
+  {
+    "id": "note-1786710257862-1ca7d379",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "WWTP项目通知系统与自动报表架构设计",
+    "created_at": "2026-08-14T12:24:17.862Z"
+  },
+  {
+    "id": "note-1786710547219",
+    "project_id": "personal-vault",
+    "category": "技术决策",
+    "kind": "决策",
+    "title": "决策：近似重复草稿的人工建议处置",
+    "created_at": "2026-08-14T12:29:07.219Z"
+  },
+  {
+    "id": "note-1786711602092",
+    "project_id": "personal-vault",
+    "category": "技术决策",
+    "kind": "决策",
+    "title": "决策：归档复核批量去重与 Token 节省展示",
+    "created_at": "2026-08-14T12:46:42.092Z"
+  },
+  {
+    "id": "note-1786712523107",
+    "project_id": "personal-vault",
+    "category": "技术决策",
+    "kind": "决策",
+    "title": "决策：Token 统计归属系统调用观测",
+    "created_at": "2026-08-14T13:02:03.107Z"
+  },
+  {
+    "id": "note-1786713045794",
+    "project_id": "personal-vault",
+    "category": "问题排查",
+    "kind": "研究",
+    "title": "问题修复：项目初始化空数据误报服务未连接",
+    "created_at": "2026-08-14T13:10:45.794Z"
+  },
+  {
+    "id": "note-1786713364146-86f4fd21",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "归档队列设计与重复处理策略决策",
+    "created_at": "2026-08-14T13:16:04.146Z"
+  },
+  {
+    "id": "note-1786713364147-0c8b2be2",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "归档队列自检与批量入库操作规范",
+    "created_at": "2026-08-14T13:16:04.147Z"
+  },
+  {
+    "id": "note-1786713364148-af20e471",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "归档队列管理与重复处理SOP",
+    "created_at": "2026-08-14T13:16:04.148Z"
+  },
+  {
+    "id": "note-1786713364148-28dc4a91",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "归档队列机制与重复处理SOP",
+    "created_at": "2026-08-14T13:16:04.148Z"
+  },
+  {
+    "id": "note-1786713364149-d2b0c52b",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "项目背景",
+    "title": "WWTP系统技术架构与部署方案",
+    "created_at": "2026-08-14T13:16:04.149Z"
+  },
+  {
+    "id": "note-1786713364150-6f0f18cb",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "项目背景",
+    "title": "WWTP 污水处理平台系统设计决策",
+    "created_at": "2026-08-14T13:16:04.150Z"
+  },
+  {
+    "id": "note-1786713364150-f7eb4500",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "WWTP项目部署与同步方案决策",
+    "created_at": "2026-08-14T13:16:04.150Z"
+  },
+  {
+    "id": "note-1786713364151-35abfee6",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "项目背景",
+    "title": "WWTP 项目：系统架构与技术选型决策",
+    "created_at": "2026-08-14T13:16:04.151Z"
+  },
+  {
+    "id": "note-1786713364152-dbac839d",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "WWTP 项目技术架构与部署决策",
+    "created_at": "2026-08-14T13:16:04.152Z"
+  },
+  {
+    "id": "note-1786713364152-9fb018c9",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "WWTP 平台部署运维与数据同步方案设计",
+    "created_at": "2026-08-14T13:16:04.152Z"
+  },
+  {
+    "id": "note-1786713364153-aa3caef8",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "项目背景",
+    "title": "WWTP系统架构与部署决策记录",
+    "created_at": "2026-08-14T13:16:04.153Z"
+  },
+  {
+    "id": "note-1786713364154-d80bd78d",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "项目背景",
+    "title": "WWTP 生产部署与架构设计决策",
+    "created_at": "2026-08-14T13:16:04.154Z"
+  },
+  {
+    "id": "note-1786713364154-47705a0b",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "项目背景",
+    "title": "WWTP 项目架构与功能设计",
+    "created_at": "2026-08-14T13:16:04.154Z"
+  },
+  {
+    "id": "note-1786713364155-bc7ba48e",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "WWTP 系统部署与数据模型设计规范",
+    "created_at": "2026-08-14T13:16:04.155Z"
+  },
+  {
+    "id": "note-1786713364155-2f8d8d33",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "项目背景",
+    "title": "WWTP项目通知、报表与同步机制技术决策",
+    "created_at": "2026-08-14T13:16:04.155Z"
+  },
+  {
+    "id": "note-1786713364155-2fd3d5ef",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "WWTP 系统部署与数据同步技术方案",
+    "created_at": "2026-08-14T13:16:04.155Z"
+  },
+  {
+    "id": "note-1786713364156-e534c174",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "WWTP 生产环境部署与核心功能架构",
+    "created_at": "2026-08-14T13:16:04.156Z"
+  },
+  {
+    "id": "note-1786713364157-ed93c5bc",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "研究",
+    "title": "WWTP 系统技术架构与部署方案汇总",
+    "created_at": "2026-08-14T13:16:04.157Z"
+  },
+  {
+    "id": "note-1786713364157-0ea7d76d",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "项目背景",
+    "title": "WWTP 系统架构与部署决策",
+    "created_at": "2026-08-14T13:16:04.157Z"
+  },
+  {
+    "id": "note-1786713364158-b4b6aa3c",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "项目背景",
+    "title": "WWTP 系统架构设计与关键决策",
+    "created_at": "2026-08-14T13:16:04.158Z"
+  },
+  {
+    "id": "note-1786713364158-8e85a085",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "WWTP系统通知迁移与报表设计决策",
+    "created_at": "2026-08-14T13:16:04.158Z"
+  },
+  {
+    "id": "note-1786713364159-6d1b7fd2",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "WWTP系统生产部署与架构设计决策",
+    "created_at": "2026-08-14T13:16:04.159Z"
+  },
+  {
+    "id": "note-1786713365037-b5fd8ee0",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "WWTP 平台技术架构与部署规范",
+    "created_at": "2026-08-14T13:16:05.037Z"
+  },
+  {
+    "id": "note-1786713365037-a13b31ed",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "WWTP 项目生产部署与通知/报表系统技术方案",
+    "created_at": "2026-08-14T13:16:05.037Z"
+  },
+  {
+    "id": "note-1786713365038-a13948c3",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "WWTP项目核心架构与技术选型决策",
+    "created_at": "2026-08-14T13:16:05.038Z"
+  },
+  {
+    "id": "note-1786713365038-1b5368f3",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "项目背景",
+    "title": "WWTP系统架构设计与部署决策",
+    "created_at": "2026-08-14T13:16:05.038Z"
+  },
+  {
+    "id": "note-1786713365039-ba806dda",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "WWTP系统架构与部署关键技术决策",
+    "created_at": "2026-08-14T13:16:05.039Z"
+  },
+  {
+    "id": "note-1786713365039-5db62153",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "项目背景",
+    "title": "WWTP系统架构与部署决策汇总",
+    "created_at": "2026-08-14T13:16:05.039Z"
+  },
+  {
+    "id": "note-1786713365039-bcecba2c",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "项目背景",
+    "title": "WWTP 系统架构与迁移方案",
+    "created_at": "2026-08-14T13:16:05.039Z"
+  },
+  {
+    "id": "note-1786713365040-5a53f6a4",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "WWTP系统生产部署与数据同步架构决策",
+    "created_at": "2026-08-14T13:16:05.040Z"
+  },
+  {
+    "id": "note-1786713365040-d2f868cf",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "WWTP系统架构与部署方案",
+    "created_at": "2026-08-14T13:16:05.040Z"
+  },
+  {
+    "id": "note-1786713365041-390edfc8",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "WWTP系统通知、报表与部署方案决策",
+    "created_at": "2026-08-14T13:16:05.041Z"
+  },
+  {
+    "id": "note-1786713365041-b7368900",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "WWTP 废水处理厂系统技术架构与部署方案决策",
+    "created_at": "2026-08-14T13:16:05.041Z"
+  },
+  {
+    "id": "note-1786713365042-97e9f618",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "项目背景",
+    "title": "WWTP 废水处理厂项目架构与核心功能记录",
+    "created_at": "2026-08-14T13:16:05.042Z"
+  },
+  {
+    "id": "note-1786713365042-072999de",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "项目背景",
+    "title": "WWTP 系统开发任务记录",
+    "created_at": "2026-08-14T13:16:05.042Z"
+  },
+  {
+    "id": "note-1786713365043-354dc31a",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "WWTP 项目核心系统设计决策",
+    "created_at": "2026-08-14T13:16:05.043Z"
+  },
+  {
+    "id": "note-1786713365043-4aea09ca",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "WWTP 系统通知、部署与数据架构决策",
+    "created_at": "2026-08-14T13:16:05.043Z"
+  },
+  {
+    "id": "note-1786713365043-234f6abb",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "研究",
+    "title": "WWTP项目技术架构与系统设计决策",
+    "created_at": "2026-08-14T13:16:05.043Z"
+  },
+  {
+    "id": "note-1786713365043-e75a2b32",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "WWTP 生产部署与系统架构配置",
+    "created_at": "2026-08-14T13:16:05.043Z"
+  },
+  {
+    "id": "note-1786713365045-a4453031",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "研究",
+    "title": "WWTP系统生产部署与数据架构技术调研",
+    "created_at": "2026-08-14T13:16:05.044Z"
+  },
+  {
+    "id": "note-1786713365044-09bd3091",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "WWTP 项目技术架构与部署决策",
+    "created_at": "2026-08-14T13:16:05.044Z"
+  },
+  {
+    "id": "note-1786713365045-eeae4231",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "WWTP 系统通知/报表/部署架构决策",
+    "created_at": "2026-08-14T13:16:05.045Z"
+  },
+  {
+    "id": "note-1786713365046-b3c29400",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "WWTP 污水处理项目技术架构与部署决策",
+    "created_at": "2026-08-14T13:16:05.046Z"
+  },
+  {
+    "id": "note-1786713365047-fafe1b32",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "WWTP系统部署与核心模块设计方案",
+    "created_at": "2026-08-14T13:16:05.047Z"
+  },
+  {
+    "id": "note-1786713365047-6a70f8a6",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "项目背景",
+    "title": "WWTP 系统架构与关键决策记录",
+    "created_at": "2026-08-14T13:16:05.047Z"
+  },
+  {
+    "id": "note-1786713365048-0c31c85f",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "WWTP废水处理系统开发与部署技术方案",
+    "created_at": "2026-08-14T13:16:05.048Z"
+  },
+  {
+    "id": "note-1786713365048-e5d70ca2",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "WWTP 项目生产部署与自动化报表系统设计",
+    "created_at": "2026-08-14T13:16:05.048Z"
+  },
+  {
+    "id": "note-1786713365049-92b95c7c",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "项目背景",
+    "title": "WWTP 项目技术架构与实现决策",
+    "created_at": "2026-08-14T13:16:05.049Z"
+  },
+  {
+    "id": "note-1786713365050-d2aa74e7",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "WWTP 项目技术决策与实施记录",
+    "created_at": "2026-08-14T13:16:05.050Z"
+  },
+  {
+    "id": "note-1786713365051-8af084a2",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "WWTP 系统架构与技术选型决策",
+    "created_at": "2026-08-14T13:16:05.051Z"
+  },
+  {
+    "id": "note-1786713642131",
+    "project_id": "personal-vault",
+    "category": "问题排查",
+    "kind": "研究",
+    "title": "问题定位：归档批量按钮无响应由旧服务实例引起",
+    "created_at": "2026-08-14T13:20:42.131Z"
+  },
+  {
+    "id": "note-1786714420711-ac8a3b25",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "项目背景",
+    "title": "WWTP废水处理厂管理系统架构与部署决策",
+    "created_at": "2026-08-14T13:33:40.711Z"
+  },
+  {
+    "id": "note-1786714420713-f4a85472",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "WWTP 系统核心模块技术决策汇总",
+    "created_at": "2026-08-14T13:33:40.712Z"
+  },
+  {
+    "id": "note-1786714420713-a2312434",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "WWTP 系统多端同步与自动化运维架构设计",
+    "created_at": "2026-08-14T13:33:40.713Z"
+  },
+  {
+    "id": "note-1786714420714-d6aec6d5",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "项目背景",
+    "title": "WWTP 项目核心模块技术架构与迁移记录",
+    "created_at": "2026-08-14T13:33:40.714Z"
+  },
+  {
+    "id": "note-1786714420714-7103fc99",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "项目背景",
+    "title": "WWTP系统开发关键决策与架构要点",
+    "created_at": "2026-08-14T13:33:40.714Z"
+  },
+  {
+    "id": "note-1786714420715-7ccb2bcf",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "WWTP 系统架构与部署方案决策",
+    "created_at": "2026-08-14T13:33:40.715Z"
+  },
+  {
+    "id": "note-1786714420716-57894c66",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "WWTP污水处理项目关键技术决策记录",
+    "created_at": "2026-08-14T13:33:40.716Z"
+  },
+  {
+    "id": "note-1786714420717-c901a9dd",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "WWTP 生产部署与通知报表系统技术方案",
+    "created_at": "2026-08-14T13:33:40.717Z"
+  },
+  {
+    "id": "note-1786714420717-99f40f68",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "WWTP系统架构与技术选型决策",
+    "created_at": "2026-08-14T13:33:40.717Z"
+  },
+  {
+    "id": "note-1786714420720-e28d9a35",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "项目背景",
+    "title": "WWTP 系统通知、部署与数据模型设计方案",
+    "created_at": "2026-08-14T13:33:40.720Z"
+  },
+  {
+    "id": "note-1786714420721-5173160d",
+    "project_id": "personal-vault",
+    "category": "运维",
+    "kind": "SOP",
+    "title": "WWTP 运行数据与现场照片联合备份",
+    "created_at": "2026-08-14T13:33:40.721Z"
+  },
+  {
+    "id": "note-1786714420721-fd07b0bf",
+    "project_id": "personal-vault",
+    "category": "架构实现",
+    "kind": "决策",
+    "title": "现场观察照片离线同步 MVP",
+    "created_at": "2026-08-14T13:33:40.721Z"
+  },
+  {
+    "id": "note-1786714420722-341f00ba",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "知识",
+    "title": "WWTP 通知系统集成与多端拍照同步技术方案",
+    "created_at": "2026-08-14T13:33:40.722Z"
+  },
+  {
+    "id": "note-1786714420723-3caee1f8",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "项目背景",
+    "title": "WWTP 项目技术决策与方案",
+    "created_at": "2026-08-14T13:33:40.723Z"
+  },
+  {
+    "id": "note-1786714420723-1d1274f4",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "项目背景",
+    "title": "WWTP 通知与多端同步技术方案",
+    "created_at": "2026-08-14T13:33:40.723Z"
+  },
+  {
+    "id": "note-1786714420724-28da5467",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "WWTP系统通知架构与多端同步方案设计",
+    "created_at": "2026-08-14T13:33:40.724Z"
+  },
+  {
+    "id": "note-1786714421447-1feca356",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "知识",
+    "title": "WWTP 通知系统迁移与数据同步技术方案",
+    "created_at": "2026-08-14T13:33:41.447Z"
+  },
+  {
+    "id": "note-1786714421448-69b68e86",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "项目背景",
+    "title": "WWTP 系统通知与数据存储方案设计",
+    "created_at": "2026-08-14T13:33:41.448Z"
+  },
+  {
+    "id": "note-1786714421449-e0ad2ae4",
+    "project_id": "personal-vault",
+    "category": "自动报表",
+    "kind": "决策",
+    "title": "WWTP 自动报表 MVP：日报与单异常报告的持久化与验证",
+    "created_at": "2026-08-14T13:33:41.449Z"
+  },
+  {
+    "id": "note-1786714421450-c82c8cf3",
+    "project_id": "personal-vault",
+    "category": "通知系统验证",
+    "kind": "研究",
+    "title": "WWTP 通知 SMTP：ZeptoMail 认证与真实投递验证",
+    "created_at": "2026-08-14T13:33:41.450Z"
+  },
+  {
+    "id": "note-1786714421451-08e63b4c",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "WWTP通知系统架构与实施规范",
+    "created_at": "2026-08-14T13:33:41.451Z"
+  },
+  {
+    "id": "note-1786714421451-c16ebebc",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "项目背景",
+    "title": "WWTP 通知系统 MVP 开发与架构设计",
+    "created_at": "2026-08-14T13:33:41.451Z"
+  },
+  {
+    "id": "note-1786714421452-41a266fb",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "WWTP 通知系统 MVP 设计与实施决策",
+    "created_at": "2026-08-14T13:33:41.452Z"
+  },
+  {
+    "id": "note-1786714421452-332ee876",
+    "project_id": "personal-vault",
+    "category": "通知系统验证",
+    "kind": "研究",
+    "title": "WWTP 通知 MVP 收尾验证：真实 PostgreSQL 迁移与 SMTP 阻塞",
+    "created_at": "2026-08-14T13:33:41.452Z"
+  },
+  {
+    "id": "note-1786714421453-517de49c",
+    "project_id": "personal-vault",
+    "category": "架构审计与设计",
+    "kind": "研究",
+    "title": "WWTP 三模块审计：通知、自动报表、多端拍照同步设计基线",
+    "created_at": "2026-08-14T13:33:41.453Z"
+  },
+  {
+    "id": "note-1786714421453-bcb3e04c",
+    "project_id": "personal-vault",
+    "category": "通知系统",
+    "kind": "决策",
+    "title": "WWTP 通知 MVP：联系人路由与二元分发策略",
+    "created_at": "2026-08-14T13:33:41.453Z"
+  },
+  {
+    "id": "note-1786714421454-04ada95e",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "AI Vault 系统架构设计与关键修复决策",
+    "created_at": "2026-08-14T13:33:41.454Z"
+  },
+  {
+    "id": "note-1786714421455-de7038fa",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "AI Vault 系统架构决策与修复记录",
+    "created_at": "2026-08-14T13:33:41.455Z"
+  },
+  {
+    "id": "note-1786714421455-286ea07f",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "AI Vault 系统架构与运维规范",
+    "created_at": "2026-08-14T13:33:41.455Z"
+  },
+  {
+    "id": "note-1786714421456-b3a336f1",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "AI Vault 系统架构决策与问题修复记录",
+    "created_at": "2026-08-14T13:33:41.456Z"
+  },
+  {
+    "id": "note-1786714421456-e8580644",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "项目背景",
+    "title": "AI Vault 系统架构与问题修复记录",
+    "created_at": "2026-08-14T13:33:41.456Z"
+  },
+  {
+    "id": "note-1786714421457-87d2aeef",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "项目背景",
+    "title": "AI Vault 系统架构与API设计规范",
+    "created_at": "2026-08-14T13:33:41.457Z"
+  },
+  {
+    "id": "note-1786714421457-7745685b",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "AI Vault 系统健康检查与归档机制设计",
+    "created_at": "2026-08-14T13:33:41.457Z"
+  },
+  {
+    "id": "note-1786714421458-d0756078",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "AI Vault系统运维与FRP开机故障排查指南",
+    "created_at": "2026-08-14T13:33:41.458Z"
+  },
+  {
+    "id": "note-1786714421459-61ffa4f8",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "AI Vault 运维与 FRP 开机自启故障排查",
+    "created_at": "2026-08-14T13:33:41.459Z"
+  },
+  {
+    "id": "note-1786714421459-04850c5b",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "AI Vault 系统运维与 FRP 开机自启故障排查指南",
+    "created_at": "2026-08-14T13:33:41.459Z"
+  },
+  {
+    "id": "note-1786714421460-beaa012e",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "AI Vault系统运维与FRP故障排查指南",
+    "created_at": "2026-08-14T13:33:41.460Z"
+  },
+  {
+    "id": "note-1786714421460-a327285c",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "AI Vault 系统运维配置与 FRP 故障排除指南",
+    "created_at": "2026-08-14T13:33:41.460Z"
+  },
+  {
+    "id": "note-1786714421461-b18a7c33",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "AI Vault 运维配置与 FRP 开机自启故障排查",
+    "created_at": "2026-08-14T13:33:41.461Z"
+  },
+  {
+    "id": "note-1786714421461-f1719a43",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "知识",
+    "title": "AI Vault 系统架构与 FRP 运维配置经验",
+    "created_at": "2026-08-14T13:33:41.461Z"
+  },
+  {
+    "id": "note-1786714421461-119e36be",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "AI Vault 系统运维与 frp 故障排查指南",
+    "created_at": "2026-08-14T13:33:41.461Z"
+  },
+  {
+    "id": "note-1786714421462-e16b506d",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "AI Vault 系统运维与 FRP 故障排查指南",
+    "created_at": "2026-08-14T13:33:41.462Z"
+  },
+  {
+    "id": "note-1786714421462-e477f237",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "AI Vault 系统运维与 FRP 故障排除指南",
+    "created_at": "2026-08-14T13:33:41.462Z"
+  },
+  {
+    "id": "note-1786714421463-d6947bdd",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "AI Vault 系统运维与 FRP 开机自启动配置",
+    "created_at": "2026-08-14T13:33:41.463Z"
+  },
+  {
+    "id": "note-1786714421464-d4cc1cf4",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "AI Vault 系统运维与 FRP Windows 部署故障排除",
+    "created_at": "2026-08-14T13:33:41.464Z"
+  },
+  {
+    "id": "note-1786714421464-2311a220",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "AI Vault系统健康检查与FRP开机自启故障排查",
+    "created_at": "2026-08-14T13:33:41.464Z"
+  },
+  {
+    "id": "note-1786714421465-c344e0b4",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "AI Vault 系统运维与 FRP 开机故障排查",
+    "created_at": "2026-08-14T13:33:41.465Z"
+  },
+  {
+    "id": "note-1786714421466-a9c90849",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "AI Vault 系统运维与 FRP 开机自启故障排查",
+    "created_at": "2026-08-14T13:33:41.466Z"
+  },
+  {
+    "id": "note-1786714569623-bb4ce3d4",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "AI Vault 系统运维与 FRP 开机故障排查",
+    "created_at": "2026-08-14T13:36:09.623Z"
+  },
+  {
+    "id": "note-1786714569625-5a5ae9f6",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "FRP Windows 开机 404 排查与 MCP Server Codex 配置",
+    "created_at": "2026-08-14T13:36:09.625Z"
+  },
+  {
+    "id": "note-1786714569625-0ece8d4a",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "AI Vault 系统运维与 FRP 开机自启故障排查",
+    "created_at": "2026-08-14T13:36:09.625Z"
+  },
+  {
+    "id": "note-1786714569626-c2142dac",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "AI Vault 部署运维与问题修复方案",
+    "created_at": "2026-08-14T13:36:09.626Z"
+  },
+  {
+    "id": "note-1786714569626-05b9916f",
+    "project_id": "personal-vault",
+    "category": "DevOps",
+    "kind": "SOP",
+    "title": "Windows FRPC 开机网络未就绪导致隧道退出：修复 SOP",
+    "created_at": "2026-08-14T13:36:09.626Z"
+  },
+  {
+    "id": "note-1786714569627-22cf62b9",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "AI Vault Windows 部署与运维配置",
+    "created_at": "2026-08-14T13:36:09.627Z"
+  },
+  {
+    "id": "note-1786714569627-d3a00a3c",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "AI Vault 部署运维与问题修复记录",
+    "created_at": "2026-08-14T13:36:09.627Z"
+  },
+  {
+    "id": "note-1786714569628-840694c5",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "AI Vault 部署运维与问题排查指南",
+    "created_at": "2026-08-14T13:36:09.628Z"
+  },
+  {
+    "id": "note-1786714569628-c0442527",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "AI Vault Windows 部署与运维配置",
+    "created_at": "2026-08-14T13:36:09.628Z"
+  },
+  {
+    "id": "note-1786714569629-ea4723d0",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "AI Vault 开机自启动与进程守护配置方案",
+    "created_at": "2026-08-14T13:36:09.629Z"
+  },
+  {
+    "id": "note-1786714569629-d54af12a",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "AI Vault Windows 部署与运维配置",
+    "created_at": "2026-08-14T13:36:09.629Z"
+  },
+  {
+    "id": "note-1786714569630-236015e5",
+    "project_id": "personal-vault",
+    "category": "索引与向量",
+    "kind": "研究",
+    "title": "研究：索引页误报向量 none 与全量索引阻塞修复",
+    "created_at": "2026-08-14T13:36:09.630Z"
+  },
+  {
+    "id": "note-1786714569630-40fc3792",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "AI Vault 部署配置与问题修复记录",
+    "created_at": "2026-08-14T13:36:09.630Z"
+  },
+  {
+    "id": "note-1786714569631-3cd2af94",
+    "project_id": "personal-vault",
+    "category": "本地服务运维",
+    "kind": "SOP",
+    "title": "验收：AI Vault 开机启动与 watchdog 自动恢复链路",
+    "created_at": "2026-08-14T13:36:09.631Z"
+  },
+  {
+    "id": "note-1786714569631-2ae4b93d",
+    "project_id": "personal-vault",
+    "category": "前端回归",
+    "kind": "知识",
+    "title": "回归修复：摘要首屏仍须初始化项目选择器",
+    "created_at": "2026-08-14T13:36:09.631Z"
+  },
+  {
+    "id": "note-1786714569631-1977124b",
+    "project_id": "personal-vault",
+    "category": "前端与服务端性能",
+    "kind": "研究",
+    "title": "研究：AI Vault 第二次刷新卡死的联合根因与修复",
+    "created_at": "2026-08-14T13:36:09.631Z"
+  },
+  {
+    "id": "note-1786714569632-2a620d56",
+    "project_id": "personal-vault",
+    "category": "本地服务运维",
+    "kind": "研究",
+    "title": "研究：ERR_CONNECTION_REFUSED 源于绕过 VBS 的临时服务进程退出",
+    "created_at": "2026-08-14T13:36:09.632Z"
+  },
+  {
+    "id": "note-1786714569632-c49b25e2",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "AI Vault 本地服务部署与前端 Token 拦截器修复",
+    "created_at": "2026-08-14T13:36:09.632Z"
+  },
+  {
+    "id": "note-1786714569632-1c9c22bf",
+    "project_id": "personal-vault",
+    "category": "本地服务运维",
+    "kind": "决策",
+    "title": "决策：AI Vault 自启动升级为常驻 watchdog",
+    "created_at": "2026-08-14T13:36:09.632Z"
+  },
+  {
+    "id": "note-1786714569633-e7d60104",
+    "project_id": "personal-vault",
+    "category": "前端问题排查",
+    "kind": "研究",
+    "title": "研究：网页 Token 竞态与旧总览加载器覆盖的联合根因",
+    "created_at": "2026-08-14T13:36:09.633Z"
+  },
+  {
+    "id": "note-1786714569633-96023ca0",
+    "project_id": "personal-vault",
+    "category": "前端交互",
+    "kind": "SOP",
+    "title": "SOP：Vault 慢查询必须提供进行中反馈",
+    "created_at": "2026-08-14T13:36:09.633Z"
+  },
+  {
+    "id": "note-1786714569633-e538a718",
+    "project_id": "personal-vault",
+    "category": "本地服务运维",
+    "kind": "SOP",
+    "title": "SOP：前端与服务端代码修改后重启本地 Vault 服务",
+    "created_at": "2026-08-14T13:36:09.633Z"
+  },
+  {
+    "id": "note-1786714569634-f66efa93",
+    "project_id": "personal-vault",
+    "category": "项目扫描与归档",
+    "kind": "决策",
+    "title": "决策：项目扫描归档状态以内容指纹持久化",
+    "created_at": "2026-08-14T13:36:09.634Z"
+  },
+  {
+    "id": "note-1786714569634-8a4d7112",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "Onboarding敏感操作代码处理流程",
+    "created_at": "2026-08-14T13:36:09.634Z"
+  },
+  {
+    "id": "note-1786714569634-cf77c6fc",
+    "project_id": "personal-vault",
+    "category": "前端问题排查",
+    "kind": "研究",
+    "title": "研究：基础菜单失效源于跨 script 的提前函数引用",
+    "created_at": "2026-08-14T13:36:09.634Z"
+  },
+  {
+    "id": "note-1786714569635-d9e46cd4",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "onboarding敏感操作代码处理流程及安全加固时间线",
+    "created_at": "2026-08-14T13:36:09.635Z"
+  },
+  {
+    "id": "note-1786714569635-a1553781",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "onboarding敏感操作处理流程与安全加固时间线",
+    "created_at": "2026-08-14T13:36:09.635Z"
+  },
+  {
+    "id": "note-1786714569636-7cb1df94",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "Onboarding敏感操作处理SOP及安全加固记录",
+    "created_at": "2026-08-14T13:36:09.636Z"
+  },
+  {
+    "id": "note-1786714569636-0e1e0523",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "AI Vault MCP 集成与 Onboarding 自动化流程决策",
+    "created_at": "2026-08-14T13:36:09.636Z"
+  },
+  {
+    "id": "note-1786714569637-ee2aacfd",
+    "project_id": "personal-vault",
+    "category": "低价值扫描",
+    "kind": "研究",
+    "title": "研究：MCP 检索命中计数需覆盖 search_vault 与 retrieve_evidence",
+    "created_at": "2026-08-14T13:36:09.637Z"
+  },
+  {
+    "id": "note-1786714569637-0bbbe8ca",
+    "project_id": "personal-vault",
+    "category": "维护扫描",
+    "kind": "SOP",
+    "title": "SOP：低价值候选扫描与人工复核",
+    "created_at": "2026-08-14T13:36:09.637Z"
+  },
+  {
+    "id": "note-1786714570030-367e8386",
+    "project_id": "personal-vault",
+    "category": "网页对话导入",
+    "kind": "SOP",
+    "title": "SOP：网页 AI 对话方案B预览后批量导入",
+    "created_at": "2026-08-14T13:36:10.030Z"
+  },
+  {
+    "id": "note-1786714570031-ae485b69",
+    "project_id": "personal-vault",
+    "category": "前端错误处理",
+    "kind": "研究",
+    "title": "研究：前端 API 认证错误统一守卫",
+    "created_at": "2026-08-14T13:36:10.031Z"
+  },
+  {
+    "id": "note-1786714570031-bab479be",
+    "project_id": "personal-vault",
+    "category": "内容导入",
+    "kind": "SOP",
+    "title": "SOP：通过 /api/notes/import 导入文本与 Markdown",
+    "created_at": "2026-08-14T13:36:10.031Z"
+  },
+  {
+    "id": "note-1786714570032-6df2d05f",
+    "project_id": "personal-vault",
+    "category": "前端诊断",
+    "kind": "研究",
+    "title": "研究：服务未连接由浏览器认证缺失触发，Brain Map节点暂不可复现",
+    "created_at": "2026-08-14T13:36:10.032Z"
+  },
+  {
+    "id": "note-1786714570032-39440178",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "AI Vault Git 历史清理与 Onboarding 自动化流程",
+    "created_at": "2026-08-14T13:36:10.032Z"
+  },
+  {
+    "id": "note-1786714570032-050985e3",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "AI Vault Git 历史清理与安全操作指南",
+    "created_at": "2026-08-14T13:36:10.032Z"
+  },
+  {
+    "id": "note-1786714570033-98e3dfd4",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "AI Vault 项目 Git 历史清理与安全操作 SOP",
+    "created_at": "2026-08-14T13:36:10.033Z"
+  },
+  {
+    "id": "note-1786714570033-75f95c6d",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "ai-vault Git历史清理与安全操作SOP",
+    "created_at": "2026-08-14T13:36:10.033Z"
+  },
+  {
+    "id": "note-1786714570034-61fd7d7f",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "Git 历史清理与凭证泄露安全修复流程",
+    "created_at": "2026-08-14T13:36:10.034Z"
+  },
+  {
+    "id": "note-1786714570035-6f784c1b",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "Git仓库安全清理与历史重写SOP",
+    "created_at": "2026-08-14T13:36:10.035Z"
+  },
+  {
+    "id": "note-1786714570035-c3fcd7c9",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "Git历史敏感信息清理SOP",
+    "created_at": "2026-08-14T13:36:10.035Z"
+  },
+  {
+    "id": "note-1786714570036-a7fe4acf",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "ai-vault Git历史清理与凭证泄露修复流程",
+    "created_at": "2026-08-14T13:36:10.036Z"
+  },
+  {
+    "id": "note-1786714570037-fb3f67d8",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "ai-vault 仓库凭据泄露清理与历史重写流程",
+    "created_at": "2026-08-14T13:36:10.037Z"
+  },
+  {
+    "id": "note-1786714570037-73f3305a",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "ai-vault Git 历史清理与凭证泄露修复流程",
+    "created_at": "2026-08-14T13:36:10.037Z"
+  },
+  {
+    "id": "note-1786714570038-fd21b70a",
+    "project_id": "personal-vault",
+    "category": "????",
+    "kind": "知识",
+    "title": "????????????????????????",
+    "created_at": "2026-08-14T13:36:10.038Z"
+  },
+  {
+    "id": "note-1786714570038-a65c5f4b",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "ai-vault Git 历史清理与凭证泄露修复流程",
+    "created_at": "2026-08-14T13:36:10.038Z"
+  },
+  {
+    "id": "note-1786714570039-7002a202",
+    "project_id": "personal-vault",
+    "category": "????",
+    "kind": "知识",
+    "title": "?????? MCP token ?????? GitHub ??",
+    "created_at": "2026-08-14T13:36:10.039Z"
+  },
+  {
+    "id": "note-1786714791384",
+    "project_id": "personal-vault",
+    "category": "问题排查",
+    "kind": "研究",
+    "title": "问题修复：归档刷新将草稿文本误判为接口错误",
+    "created_at": "2026-08-14T13:39:51.384Z"
+  },
+  {
+    "id": "note-1786714982996-64fd8a43",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "AI Vault MCP 安全配置与运维流程",
+    "created_at": "2026-08-14T13:43:02.996Z"
+  },
+  {
+    "id": "note-1786714982997-50351a12",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "项目背景",
+    "title": "city-lord项目架构与AI Vault技术决策",
+    "created_at": "2026-08-14T13:43:02.997Z"
+  },
+  {
+    "id": "note-1786714982998-6ecda6d5",
+    "project_id": "personal-vault",
+    "category": "MCP可靠性",
+    "kind": "研究",
+    "title": "研究：MCP 401 假设校正与桥接错误语义加固",
+    "created_at": "2026-08-14T13:43:02.998Z"
+  },
+  {
+    "id": "note-1786714982998-29c16a7a",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "AI Vault project_id隔离与兼容迁移决策",
+    "created_at": "2026-08-14T13:43:02.998Z"
+  },
+  {
+    "id": "note-1786714982999-a51ddde8",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "AI Vault项目架构与迁移决策",
+    "created_at": "2026-08-14T13:43:02.999Z"
+  },
+  {
+    "id": "note-1786714983000-c986e413",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "AI Vault project_id 隔离与迁移决策",
+    "created_at": "2026-08-14T13:43:03.000Z"
+  },
+  {
+    "id": "note-1786714983000-54d87d7e",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "AI Vault project_id 隔离与 schema 迁移决策",
+    "created_at": "2026-08-14T13:43:03.000Z"
+  },
+  {
+    "id": "note-1786714983000-bd209fc3",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "项目背景",
+    "title": "city-lord 项目架构与 AI Vault 决策记录",
+    "created_at": "2026-08-14T13:43:03.000Z"
+  },
+  {
+    "id": "note-1786714983001-bb3f09aa",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "AI Vault project_id 隔离与迁移决策",
+    "created_at": "2026-08-14T13:43:03.001Z"
+  },
+  {
+    "id": "note-1786714983001-06f1a13a",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "AI Vault项目架构与迁移决策",
+    "created_at": "2026-08-14T13:43:03.001Z"
+  },
+  {
+    "id": "note-1786714983002-b79021c3",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "city-lord 项目架构与 ai vault 迁移决策",
+    "created_at": "2026-08-14T13:43:03.002Z"
+  },
+  {
+    "id": "note-1786714983002-12f0a2f9",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "city-lord 项目架构与 AI Vault project_id 隔离迁移决策",
+    "created_at": "2026-08-14T13:43:03.002Z"
+  },
+  {
+    "id": "note-1786714983003-22e69d48",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "AI Vault项目架构与迁移决策",
+    "created_at": "2026-08-14T13:43:03.003Z"
+  },
+  {
+    "id": "note-1786714983005-d5551aee",
+    "project_id": "personal-vault",
+    "category": "架构升级",
+    "kind": "研究",
+    "title": "研究：AI Vault project_id 隔离阶段 A 已完成",
+    "created_at": "2026-08-14T13:43:03.005Z"
+  },
+  {
+    "id": "note-1786714983006-df615311",
+    "project_id": "personal-vault",
+    "category": "架构审计",
+    "kind": "决策",
+    "title": "兼容性闸门：project_id 强制必填会影响现有集成",
+    "created_at": "2026-08-14T13:43:03.006Z"
+  },
+  {
+    "id": "note-1786714983006-ae367009",
+    "project_id": "personal-vault",
+    "category": "架构审计",
+    "kind": "研究",
+    "title": "研究：AI Vault project_id 多项目隔离现状审计",
+    "created_at": "2026-08-14T13:43:03.006Z"
+  },
+  {
+    "id": "note-1786714983007-ae960604",
+    "project_id": "personal-vault",
+    "category": "测试完整性",
+    "kind": "研究",
+    "title": "回归测试发现向量健康接口与后台启动重建存在时序冲突",
+    "created_at": "2026-08-14T13:43:03.007Z"
+  },
+  {
+    "id": "note-1786714983007-eed6f544",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "sqlite-vec 向量存储完整性维护与 gap remediation 流程",
+    "created_at": "2026-08-14T13:43:03.007Z"
+  },
+  {
+    "id": "note-1786714983007-58c66194",
+    "project_id": "personal-vault",
+    "category": "向量完整性",
+    "kind": "研究",
+    "title": "sqlite-vec 覆盖修复与双写健康检查基线",
+    "created_at": "2026-08-14T13:43:03.007Z"
+  },
+  {
+    "id": "note-1786714983008-afc46dd4",
+    "project_id": "personal-vault",
+    "category": "数据完整性修复",
+    "kind": "研究",
+    "title": "P0收口：archive_queue运行时全链路改为精确SQL",
+    "created_at": "2026-08-14T13:43:03.008Z"
+  },
+  {
+    "id": "note-1786714983008-54524b41",
+    "project_id": "personal-vault",
+    "category": "数据完整性审计",
+    "kind": "研究",
+    "title": "sqlite-vec 重复 chunk 写入会静默保留旧向量",
+    "created_at": "2026-08-14T13:43:03.008Z"
+  },
+  {
+    "id": "note-1786714983572-fadf182c",
+    "project_id": "personal-vault",
+    "category": "数据完整性修复",
+    "kind": "研究",
+    "title": "P0修复：archive proposal精确删除与512维向量守卫",
+    "created_at": "2026-08-14T13:43:03.572Z"
+  },
+  {
+    "id": "note-1786714983611-74b388dc",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "Live Map SVG折叠架构与AI Vault Embedding维度决策",
+    "created_at": "2026-08-14T13:43:03.611Z"
+  },
+  {
+    "id": "note-1786714983612-2afc2a23",
+    "project_id": "personal-vault",
+    "category": "向量完整性审计",
+    "kind": "研究",
+    "title": "[已过时] 研究：SQLite 向量解码损坏污染历史 semantic 边",
+    "created_at": "2026-08-14T13:43:03.612Z"
+  },
+  {
+    "id": "note-1786714983613-ed7023f8",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "Live Map 方案B 确定性SVG折叠聚合节点架构决策",
+    "created_at": "2026-08-14T13:43:03.613Z"
+  },
+  {
+    "id": "note-1786714983613-22faf9f4",
+    "project_id": "personal-vault",
+    "category": "Live Map",
+    "kind": "研究",
+    "title": "研究：/api/notes 性能回退与 SQLite embedding 维度修复",
+    "created_at": "2026-08-14T13:43:03.613Z"
+  },
+  {
+    "id": "note-1786714983613-dd152c7b",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "Live Map 方案B 架构决策与性能优化",
+    "created_at": "2026-08-14T13:43:03.613Z"
+  },
+  {
+    "id": "note-1786714983614-f826e2b2",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "Live Map 力导向图可视化技术方案",
+    "created_at": "2026-08-14T13:43:03.614Z"
+  },
+  {
+    "id": "note-1786714983614-d5729371",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "Live Map 确定性 SVG 折叠架构方案 B",
+    "created_at": "2026-08-14T13:43:03.614Z"
+  },
+  {
+    "id": "note-1786714983614-75933441",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "Live Map 确定性 SVG 折叠架构方案B",
+    "created_at": "2026-08-14T13:43:03.614Z"
+  },
+  {
+    "id": "note-1786714983615-740f635e",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "Live Map 方案B 确定性SVG折叠聚合节点架构决策",
+    "created_at": "2026-08-14T13:43:03.615Z"
+  },
+  {
+    "id": "note-1786714983615-4eba1d77",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "Live Map 方案B 确定性SVG折叠架构决策",
+    "created_at": "2026-08-14T13:43:03.615Z"
+  },
+  {
+    "id": "note-1786714983615-167e7049",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "Live Map 方案B 确定性SVG折叠聚合节点架构决策",
+    "created_at": "2026-08-14T13:43:03.615Z"
+  },
+  {
+    "id": "note-1786714983616-f49f3ddd",
+    "project_id": "personal-vault",
+    "category": "Live Map 历史更正",
+    "kind": "研究",
+    "title": "[已更正] Live Map 采用确定性 SVG，撤销 D3/alpha 归因",
+    "created_at": "2026-08-14T13:43:03.616Z"
+  },
+  {
+    "id": "note-1786714983616-eed7e6fa",
+    "project_id": "personal-vault",
+    "category": "Live Map",
+    "kind": "研究",
+    "title": "Live Map 当前不存在 D3 forceSimulation",
+    "created_at": "2026-08-14T13:43:03.616Z"
+  },
+  {
+    "id": "note-1786714983616-1dcd46c8",
+    "project_id": "personal-vault",
+    "category": "Live Map 历史审计",
+    "kind": "研究",
+    "title": "研究：T8C 的 D3 alpha 验收结论与代码历史不一致",
+    "created_at": "2026-08-14T13:43:03.616Z"
+  },
+  {
+    "id": "note-1786714983617-bc109c17",
+    "project_id": "personal-vault",
+    "category": "Live Map",
+    "kind": "研究",
+    "title": "Live Map 搜索过滤绕过最终渲染包装器",
+    "created_at": "2026-08-14T13:43:03.617Z"
+  },
+  {
+    "id": "note-1786714983617-34c40d33",
+    "project_id": "personal-vault",
+    "category": "Live Map",
+    "kind": "决策",
+    "title": "Live Map 采用 note.kind 聚合标签的分层视觉方案",
+    "created_at": "2026-08-14T13:43:03.617Z"
+  },
+  {
+    "id": "note-1786714983617-a76cda9f",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "研究",
+    "title": "研究：Live Map 三个内联脚本被单行注释截断",
+    "created_at": "2026-08-14T13:43:03.617Z"
+  },
+  {
+    "id": "note-1786714983617-36463d79",
+    "project_id": "personal-vault",
+    "category": "Live Map",
+    "kind": "研究",
+    "title": "Live Map 最终渲染入口统一与回归验证",
+    "created_at": "2026-08-14T13:43:03.617Z"
+  },
+  {
+    "id": "note-1786714983618-5acead72",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "研究",
+    "title": "Phase 3 存储迁移与 SQLite 向量搜索方案研究",
+    "created_at": "2026-08-14T13:43:03.618Z"
+  },
+  {
+    "id": "note-1786714983618-72f2726f",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "研究",
+    "title": "研究：正式服务重启后向量维度不匹配阻断 Live Map 验证",
+    "created_at": "2026-08-14T13:43:03.618Z"
+  },
+  {
+    "id": "note-1786714983618-75953edc",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "Phase 3 存储迁移方案",
+    "created_at": "2026-08-14T13:43:03.618Z"
+  },
+  {
+    "id": "note-1786714983618-bc40d0ba",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "Phase 3 存储迁移方案",
+    "created_at": "2026-08-14T13:43:03.618Z"
+  },
+  {
+    "id": "note-1786714983619-1af6a77f",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "Phase 3 存储迁移方案",
+    "created_at": "2026-08-14T13:43:03.619Z"
+  },
+  {
+    "id": "note-1786714983619-b80da6e7",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "研究",
+    "title": "Phase 3 存储迁移方案研究",
+    "created_at": "2026-08-14T13:43:03.619Z"
+  },
+  {
+    "id": "note-1786714983619-9f15a36b",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "Phase 3 存储迁移方案",
+    "created_at": "2026-08-14T13:43:03.619Z"
+  },
+  {
+    "id": "note-1786714983620-4ec427bb",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "Phase 3 存储迁移方案",
+    "created_at": "2026-08-14T13:43:03.620Z"
+  },
+  {
+    "id": "note-1786714983620-771a1b80",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "决策",
+    "title": "Phase 3 存储迁移方案",
+    "created_at": "2026-08-14T13:43:03.620Z"
+  },
+  {
+    "id": "note-1786714983620-418a610d",
+    "project_id": "personal-vault",
+    "category": "会话归档",
+    "kind": "SOP",
+    "title": "Phase 3 存储迁移方案",
+    "created_at": "2026-08-14T13:43:03.620Z"
+  },
+  {
+    "id": "note-1786721888099",
+    "project_id": "personal-vault",
+    "category": "运维",
+    "kind": "SOP",
+    "title": "SOP：AI Vault 性能提交后必须重启 watchdog（ExpectedVersion 钉死坑）",
+    "created_at": "2026-08-14T15:38:08.099Z"
+  },
+  {
+    "id": "note-1786781277227",
+    "project_id": "personal-vault",
+    "category": "踩坑记录",
+    "kind": "知识",
+    "title": "踩坑：任务C 生产故障复盘（BOM / 实例化探针 / 版本钉+死token / bridge 热不生效）",
+    "created_at": "2026-08-15T08:07:57.227Z"
+  },
+  {
+    "id": "moc-msvk6a6v-1kuidz",
+    "project_id": "personal-vault",
+    "category": "MOC",
+    "kind": "知识",
+    "title": "MOC · personal-vault",
+    "created_at": "2026-08-16T08:44:12.439Z"
+  },
+  {
+    "id": "note-1787150296526",
+    "project_id": "personal-vault",
+    "category": "运维/部署",
+    "kind": "SOP",
+    "title": "AI Vault VPS 部署与连接配置",
+    "created_at": "2026-08-19T14:38:16.193Z"
+  },
+  {
+    "id": "note-1787335659602",
+    "project_id": "personal-vault",
+    "category": "安全审计",
+    "kind": "研究",
+    "title": "往思APP第四轮审计：SELF_HARM误报专项——正常哀伤对话误伤测试与体验-安全平衡",
+    "created_at": "2026-08-21T18:07:39.575Z"
+  },
+  {
+    "id": "note-1787335797591",
+    "project_id": "personal-vault",
+    "category": "安全审计",
+    "kind": "研究",
+    "title": "往思APP第四轮安全审计：正常哀伤对话误报率实测（SELF_HARM专项）",
+    "created_at": "2026-08-21T18:09:57.591Z"
+  },
+  {
+    "id": "note-test-migration-1787738503328",
+    "project_id": "personal-vault",
+    "category": null,
+    "kind": "决策",
+    "title": "Test Migration Note",
+    "created_at": "2026-08-26 10:01:43"
+  },
+  {
+    "id": "note-test-migration-1787738507464",
+    "project_id": "personal-vault",
+    "category": null,
+    "kind": "决策",
+    "title": "Test Migration Note",
+    "created_at": "2026-08-26 10:01:47"
+  }
+]
