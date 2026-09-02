@@ -2406,7 +2406,7 @@ const server = http.createServer(async (req, res) => {
     const rawProject = query.project || query.projectId || query.project_id;
     let filterProject = null;
     if (rawProject && rawProject !== 'all') {
-      filterProject = resolveProjectId(data, rawProject);
+      try { filterProject = resolveProjectId(data, rawProject); } catch { filterProject = rawProject; }
     }
     return sendJson(res, 200, {
       projectId: filterProject,
