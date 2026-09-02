@@ -32,11 +32,15 @@ const SOURCES = {
   }
 };
 
+const DEFAULT_BATCH_SIZE = 10;
+const DEFAULT_MAX_BATCH_BYTES = 1.2 * 1024 * 1024;
+
 function loadConfig() {
   let conf = {
     targetServer: "http://localhost:3000",
     bridgeToken: "",
-    batchSize: 10,
+    batchSize: DEFAULT_BATCH_SIZE,
+    maxBatchBytes: DEFAULT_MAX_BATCH_BYTES,
     autoSync: true,
     sources: ["codex", "trae", "hermes"]
   };
@@ -200,8 +204,8 @@ async function sendBatchWithRetry(urlStr, payload, token, timeoutMs, maxRetries 
 
 async function pushToBackend(config, items) {
   const urlStr = config.targetServer.replace(/\/+$/, "") + "/api/sync/bridge/push";
-  const maxItems = Math.max(1, parseInt(config.batchSize, 10) || 10);
-  const maxBytes = parseInt(config.maxBatchBytes, 10) || (1.2 * 1024 * 1024);
+  const maxItems = Math.max(1, parseInt(config.batchSize, 10) || DEFAULT_BATCH_SIZE);
+  const maxBytes = parseInt(config.maxBatchBytes, 10) || DEFAULT_MAX_BATCH_BYTES;
   const batches = [];
   let curBatch = [];
   let curBytes = 0;
@@ -293,6 +297,9 @@ if (require.main === module) {
 }
 
 module.exports = {
-  scanLocalSessions: scanLocalSessions,
-  pushToBackend: pushToBackend
+  DEFAULT_BATCH_SIZE,
+  DEFAULT_MAX_BATCH_BYTES,
+  loadConfig,
+  scanLocalSessions,
+  pushToBackend
 };
