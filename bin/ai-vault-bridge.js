@@ -179,6 +179,25 @@ function sendBatchRequest(urlStr, payloadBuffer, token, timeoutMs, isGzip = fals
   });
 }
 
+async function sendBatchWithRetry(urlStr, payload, token, timeoutMs, maxRetries = 3) {
+  let lastErr = null;
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    try {
+      return await sendBatchRequest(urlStr, payload, token, timeoutMs);
+    } catch (err) {
+      lastErr = err;
+      const isTransient = /socket hang up|ECONNRESET|ETIMEDOUT|timeout|EPIPE|502|503|504/i.test(err.message);
+      if (attempt < maxRetries && isTransient) {
+        console.warn(`[bridge-cli] 批次推送遇到网络波动 (${err.message})，将在 2 秒后进行第 ${attempt + 1}/${maxRetries} 次重试...`);
+        await new Promise(r => setTimeout(r, 2000));
+      } else {
+        throw err;
+      }
+    }
+  }
+  throw lastErr;
+}
+
 async function pushToBackend(config, items) {
   const urlStr = config.targetServer.replace(/\/+$/, "") + "/api/sync/bridge/push";
   const batchSize = Math.max(1, parseInt(config.batchSize, 10) || 10);
