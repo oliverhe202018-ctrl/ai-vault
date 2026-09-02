@@ -2118,7 +2118,8 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (pathname.startsWith('/api/')) {
-    const token = req.headers['x-vault-token'];
+    const authHeader = req.headers['authorization'];
+    const token = req.headers['x-vault-token'] || (authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : authHeader);
     authInfo = store.findTokenByValue(token);
     if (!authInfo) {
       store.writeAudit({ action: 'auth_failed', ip: req.socket.remoteAddress, detail: `path=${pathname} method=${method}` }); // [P3-T2] 认证失败入审计
