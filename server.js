@@ -113,7 +113,11 @@ const USE_TLS = Boolean(TLS_CERT && TLS_KEY && fs.existsSync(TLS_CERT) && fs.exi
 const BIND_HOST = process.env.AI_VAULT_HOST || (USE_TLS ? '0.0.0.0' : '127.0.0.1');
 // [P3-T2] 限流：每 token 每 IP 60 req/min 滑动窗口
 const RATE_LIMIT_PER_MIN = 60;
-const rateLimitMap = new Map(); // key: `${tokenId}:${ip}` → [timestamps]
+const rateLimitMap = new Map(); // key: ${tokenId}: → [timestamps]
+// [P0-Bridge-Security] Bridge Push 纵深防御限流：每 Token/IP 默认 60 请求/分钟，累计上限 100MB/分钟
+const BRIDGE_PUSH_RATE_LIMIT_PER_MIN = parseInt(process.env.BRIDGE_PUSH_RATE_LIMIT_PER_MIN, 10) || 60;
+const BRIDGE_PUSH_MAX_BYTES_PER_MIN = parseInt(process.env.BRIDGE_PUSH_MAX_BYTES_PER_MIN, 10) || (100 * 1024 * 1024);
+const bridgePushRateMap = new Map(); // key: tokenId/ip -> [{ time, bytes }] // key: `${tokenId}:${ip}` → [timestamps]
 const clientLocalArchiveInFlight = new Set();
 const vectorInitializationState = {
   phase: 'not_started',
@@ -2735,6 +2739,47 @@ const server = http.createServer(async (req, res) => {
   // [P3-auto-bridge] 自动桥接：扫描 Codex/Trae/Hermes 本地存储 → session-inbox → 异步入库
   // [P0-Bridge-Agent] 远程/本地双模接收端点：接收来自本地桥接 Agent 推送的会话数据
   if (pathname === '/api/sync/bridge/push' && method === 'POST') {
+    // 纵深防御：在解析 50MB 巨型请求体前先进行令牌频次与累计流量拦截
+    const now = Date.now();
+    const tokenKey = authInfo ? authInfo.id : req.socket.remoteAddress;
+    const bridgeHits = (bridgePushRateMap.get(tokenKey) || []).filter(h => now - h.time < 60000);
+    if (bridgeHits.length >= BRIDGE_PUSH_RATE_LIMIT_PER_MIN) {
+      store.writeAudit({
+        tokenId: authInfo ? authInfo.id : null,
+        tokenName: authInfo ? authInfo.name : 'anonymous',
+        action: 'bridge_push_rate_limited',
+        ip: req.socket.remoteAddress,
+        resourceId: 'session-inbox',
+        detail: "rate limit exceeded: " + bridgeHits.length + " reqs/min"
+      });
+      res.setHeader('Retry-After', '60');
+      return sendJson(res, 429, {
+        error: 'Too Many Requests: bridge push rate limit exceeded',
+        retryAfter: 60
+      });
+    }
+
+    const contentLength = parseInt(req.headers['content-length'] || '0', 10);
+    const recentBytes = bridgeHits.reduce((acc, h) => acc + (h.bytes || 0), 0);
+    if (recentBytes + contentLength > BRIDGE_PUSH_MAX_BYTES_PER_MIN) {
+      store.writeAudit({
+        tokenId: authInfo ? authInfo.id : null,
+        tokenName: authInfo ? authInfo.name : 'anonymous',
+        action: 'bridge_push_bandwidth_limited',
+        ip: req.socket.remoteAddress,
+        resourceId: 'session-inbox',
+        detail: "bandwidth limit exceeded: " + ((recentBytes + contentLength) / 1024 / 1024).toFixed(1) + " MB/min"
+      });
+      res.setHeader('Retry-After', '60');
+      return sendJson(res, 429, {
+        error: 'Too Many Requests: bridge push bandwidth limit exceeded',
+        retryAfter: 60
+      });
+    }
+
+    bridgeHits.push({ time: now, bytes: contentLength });
+    bridgePushRateMap.set(tokenKey, bridgeHits);
+
     try {
       // 允许单批次最大 50MB，避免会话体积较大时被默认 8MB 上限切断
       const body = await parseJsonBody(req, 50 * 1024 * 1024);

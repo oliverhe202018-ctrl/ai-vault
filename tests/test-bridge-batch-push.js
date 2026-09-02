@@ -129,6 +129,25 @@ async function runTest() {
     assert.strictEqual(largeResp.body.success, true, "Large payload should succeed");
     console.log(`✅ Large payload (>8MB) accepted with 200 OK, written: ${largeResp.body.written}`);
 
+    console.log("Testing Bridge Push Rate Limiting & Bandwidth Defense (HTTP 429)...");
+    const rateLimitResp = await new Promise((resolve) => {
+      const dummyReq = http.request(`http://127.0.0.1:${port}/api/sync/bridge/push`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": (105 * 1024 * 1024).toString(),
+          "Authorization": `Bearer ${token}`
+        }
+      }, res => {
+        let b = "";
+        res.on("data", c => b += c);
+        res.on("end", () => resolve({ status: res.statusCode, body: b }));
+      });
+      dummyReq.end();
+    });
+    assert.strictEqual(rateLimitResp.status, 429, `Over-bandwidth request should return 429, got ${rateLimitResp.status}`);
+    console.log("✅ Bridge push rate limit & bandwidth defense verified (HTTP 429 returned as expected)");
+
     console.log("🎉 ALL 80+ BATCH AND ECONNRESET REGRESSION TESTS PASSED!");
   } finally {
     // 清理创建的测试会话文件
