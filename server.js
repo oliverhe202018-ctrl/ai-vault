@@ -1889,23 +1889,38 @@ function parseJsonBody(req, maxBytes = 8 * 1024 * 1024, options = {}) {
       report('body_complete');
       resolve(value);
     };
-    req.on('data', chunk => {
+
+    const encoding = (req.headers['content-encoding'] || '').toLowerCase();
+    let stream = req;
+    if (encoding.includes('gzip')) {
+      const gunzip = zlib.createGunzip();
+      gunzip.on('error', fail);
+      stream = req.pipe(gunzip);
+    } else if (encoding.includes('deflate')) {
+      const inflate = zlib.createInflate();
+      inflate.on('error', fail);
+      stream = req.pipe(inflate);
+    }
+
+    stream.on('data', chunk => {
       if (settled) return;
       if (firstChunkAt === null) firstChunkAt = Date.now();
       total += chunk.length;
       if (total > maxBytes) {
-        fail(new Error('请求体过大'));
+        const err = new Error('请求体过大');
+        err.statusCode = 413;
+        fail(err);
         req.destroy();
         return;
       }
       body += chunk;
     });
-    req.on('end', () => {
+    stream.on('end', () => {
       if (settled) return;
       if (!body) return complete({});
       try { complete(JSON.parse(body)); } catch { fail(new Error('Invalid JSON')); }
     });
-    req.on('aborted', () => fail(new Error('请求在上传完成前中断')));
+    req.on('aborted', () => fail(new Error('请求体上传提前中断')));
     req.on('error', fail);
   });
 }
