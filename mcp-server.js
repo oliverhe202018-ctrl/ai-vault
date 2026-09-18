@@ -189,6 +189,7 @@ function compactEvidencePayload(result, options = {}) {
     truncated: items.length < (result.excerpts || []).length,
     evidenceCount: items.length,
     ...(result.adaptive ? { adaptive: result.adaptive } : {}),
+    ...(result.retrievalDecision ? { retrievalDecision: result.retrievalDecision } : {}),
     proof: result.proof ? {
       reductionPercent: result.proof.reductionPercent,
       optimizedBytes: result.proof.optimizedBytes,
@@ -259,7 +260,8 @@ async function contextPack(task, projectId, limit, intent) {
     confidence: retrieval.confidence,
     found: retrieval.found,
     mode: retrieval.mode,
-    adaptive: retrieval.adaptive || null
+    adaptive: retrieval.adaptive || null,
+    retrievalDecision: retrieval.retrievalDecision || null
   };
 }
 

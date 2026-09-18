@@ -25,6 +25,7 @@ const PORT = process.env.PORT || 3000;
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const SERVER_STARTED_AT = new Date().toISOString();
 const API_CONTRACT_VERSION = 1;
+const latestRetrievalByProject = {};
 
 function resolveBuildVersion() {
   try {
@@ -962,6 +963,127 @@ function multiSignalRerank(candidates, notes, scores, mode = 'hybrid') {
   });
 }
 
+// [EvoX] citationTrace 技术性表述转译为自然语言
+function humanizeHitReason(hitReason, matchedKeywords = [], matchMode = '', score = 0, options = {}) {
+  if (typeof hitReason === 'object' && hitReason !== null && !Array.isArray(hitReason)) {
+    options = hitReason;
+    hitReason = options.hitReason || '';
+    matchedKeywords = options.matchedKeywords || [];
+    matchMode = options.matchMode || '';
+    score = options.score || 0;
+  }
+
+  const raw = typeof hitReason === 'string' ? hitReason : '';
+  let kws = Array.isArray(matchedKeywords) ? matchedKeywords : [];
+  if (kws.length === 0 && raw) {
+    const kwMatch = raw.match(/匹配关键词\s*\[([^\]]+)\]/);
+    if (kwMatch) {
+      kws = kwMatch[1].split(',').map(s => s.trim()).filter(Boolean);
+    }
+  }
+
+  let mode = matchMode;
+  if (!mode && raw) {
+    if (raw.includes('宽泛探索召回')) mode = '宽泛探索召回';
+    else if (raw.includes('精准匹配召回')) mode = '精准匹配召回';
+  }
+
+  const vectorScore = options.vectorScore ?? (raw.match(/语义相似度\s*([\d.]+)/) ? parseFloat(raw.match(/语义相似度\s*([\d.]+)/)[1]) : 0);
+  const ceScore = options.ceScore ?? (raw.match(/(?:精排得分|交叉重排分)\s*([\d.]+)/) ? parseFloat(raw.match(/(?:精排得分|交叉重排分)\s*([\d.]+)/)[1]) : 0);
+
+  let primaryDesc = '';
+  if (kws.length > 0) {
+    const kwFormatted = kws.slice(0, 3).map(k => `「${k}」`).join('');
+    primaryDesc = `因为任务里提到了${kwFormatted}，与这条内容高度相关`;
+  } else if (vectorScore > 0 || ceScore > 0 || raw.includes('语义相似度') || raw.includes('精排得分') || raw.includes('交叉重排分')) {
+    primaryDesc = '内容主题和当前任务的语义高度吻合';
+  } else {
+    primaryDesc = '内容与当前任务的上下文高度吻合';
+  }
+
+  let suffix = '';
+  if (mode === '精准匹配召回') {
+    suffix = '且是精确匹配到的结果';
+  } else if (mode === '宽泛探索召回') {
+    suffix = '并在广泛探索中被关联召回';
+  }
+
+  return suffix ? `${primaryDesc}，${suffix}` : primaryDesc;
+}
+
+// [EvoX] 检索决策过程 (topK 自适应截断与模式判定) 结构化与自然语言转译
+function buildRetrievalDecision(adaptiveMeta, query = '', totalCandidates = 0, options = {}) {
+  const meta = adaptiveMeta || {};
+  const intent = meta.intent || 'precise';
+  const chosenK = meta.chosenK ?? 0;
+  const minK = meta.minK ?? (intent === 'broad' ? 6 : 3);
+  const maxK = meta.maxK ?? (intent === 'broad' ? 12 : 6);
+  const elbowAt = meta.elbowAt ?? null;
+  const reason = meta.reason || 'max_reached';
+
+  const q = String(query || '').trim().toLowerCase();
+  const broadPatterns = [
+    /速览|概览|全貌|总结|架构|设计|背景|现状|历史|规划|复盘|治理|脉络|演进|清单/,
+    /\b(overview|summary|digest|architecture|design|background|roadmap|status|history|evolution|list)\b/i
+  ];
+  const matchedBroad = broadPatterns.some(pattern => pattern.test(q));
+  const isHeuristicBroad = !options.explicitIntent && matchedBroad;
+
+  let intentReason = '';
+  if (intent === 'broad') {
+    intentReason = isHeuristicBroad
+      ? '根据你的问题包含概览/汇总类词汇，采用了更宽泛的检索模式'
+      : (options.callerContext === 'context_pack' ? '针对上下文构建任务，采用了宽泛探索模式' : '按设定采用了宽泛探索检索模式');
+  } else {
+    intentReason = '针对具体明确的目标任务，采用了精准匹配检索模式';
+  }
+
+  let cutoffReason = '';
+  let summary = '';
+
+  if (reason === 'elbow_cliff_drop') {
+    cutoffReason = `检索到第 ${chosenK} 条时，相关性明显下降（在第 ${elbowAt} 条后出现断崖），所以在这里停住了`;
+    summary = `检索到第 ${chosenK} 条时，相关性明显下降，所以在这里停住了`;
+  } else if (reason === 'retention_ratio_drop') {
+    cutoffReason = `检索到第 ${chosenK} 条时，相对相关度衰减超过阈值，已自动在此截断以保证经验精准度`;
+    summary = `检索到第 ${chosenK} 条时，相关性衰减过大，已自动截断以保持经验质量`;
+  } else if (reason === 'max_reached') {
+    if (intent === 'broad') {
+      cutoffReason = `这是一个综合性问题，检索放宽到了 ${chosenK} 条以覆盖更全面的信息`;
+      summary = `这是一个综合性问题，检索放宽到了 ${chosenK} 条以覆盖更全面的信息`;
+    } else {
+      cutoffReason = `按精准模式检索并达到了上限（${chosenK} 条），相关经验已全部呈现`;
+      summary = `按精准模式检索，已为你呈现最相关的 ${chosenK} 条经验`;
+    }
+  } else if (reason === 'candidates_le_min_k') {
+    if (chosenK === 0) {
+      cutoffReason = '未检索到与当前问题足够相关的候选经验记录';
+      summary = '未检索到高置信度的候选经验记录';
+    } else {
+      cutoffReason = `候选经验数量较少（共 ${chosenK} 条），已全部保留展示`;
+      summary = `候选经验数量较少（共 ${chosenK} 条），已全部保留展示`;
+    }
+  } else {
+    cutoffReason = `自适应筛选完成，共保留 ${chosenK} 条最相关经验`;
+    summary = `已自适应检索并呈现 ${chosenK} 条经验`;
+  }
+
+  const detail = `${intentReason}；${cutoffReason}（自适应范围: ${minK}~${maxK} 条${elbowAt ? `，断崖截断点: 第 ${elbowAt} 条` : ''}）。`;
+
+  return {
+    intent,
+    chosenK,
+    minK,
+    maxK,
+    elbowAt,
+    reason,
+    summary,
+    detail,
+    intentReason,
+    cutoffReason
+  };
+}
+
 // [EvoX] 构建引用解释性条目 (为何命中 + 凭什么可信)
 function buildCitationItem(doc, query, terms = [], mode = 'hybrid', intent = null) {
   const reasons = [];
@@ -1010,11 +1132,11 @@ function buildCitationItem(doc, query, terms = [], mode = 'hybrid', intent = nul
   if (helpfulCount > 0) {
     trustSummary = `已验证 · ${approvalRate}%好评 (${helpfulCount}/${totalFeedback}) · 累计复用 ${hitCount} 次`;
   } else if (tier === 'permanent') {
-    trustSummary = `高信度核心经验 · 累计复用 ${hitCount} 次`;
+    trustSummary = `高信度核心经验 · 累计复用 ${hitCount} 次，暂无用户反馈`;
   } else if (doc.kind === 'SOP' || doc.kind === '决策') {
-    trustSummary = `权威${doc.kind} · 累计复用 ${hitCount} 次`;
+    trustSummary = `权威${doc.kind} · 累计复用 ${hitCount} 次，暂无用户反馈`;
   } else {
-    trustSummary = `${tierLabel} · 累计复用 ${hitCount} 次`;
+    trustSummary = `${tierLabel} · 累计复用 ${hitCount} 次，暂无用户反馈`;
   }
 
   const trustBadge = {
@@ -1027,6 +1149,13 @@ function buildCitationItem(doc, query, terms = [], mode = 'hybrid', intent = nul
     summary: trustSummary
   };
 
+  const matchMode = intent === 'broad' ? '宽泛探索召回' : (intent === 'precise' ? '精准匹配召回' : '');
+  const humanHitReason = humanizeHitReason(hitReason, matchedTerms, matchMode, doc.score, {
+    bm25Score: doc.bm25Score,
+    vectorScore: doc.vectorScore,
+    ceScore: doc.ceScore
+  });
+
   return {
     noteId: doc.id,
     title: doc.title,
@@ -1034,6 +1163,7 @@ function buildCitationItem(doc, query, terms = [], mode = 'hybrid', intent = nul
     kindTier: tier,
     score: Number((doc.score || 0).toFixed(4)),
     hitReason,
+    humanHitReason,
     trustBadge
   };
 }
@@ -1142,6 +1272,10 @@ async function hybridRetrieve(data, query, projectId, limit, mode = 'hybrid', op
     callerContext: options.callerContext
   });
   const candidateDocuments = adaptiveResult.selected;
+  const retrievalDecision = buildRetrievalDecision(adaptiveResult.meta, query, reranked.length, {
+    explicitIntent: options.intent,
+    callerContext: options.callerContext
+  });
 
   // [P1-T3] 置信度校准：sigmoid 替代 Math.min(topScore, 1)
   const topScore = candidateDocuments[0]?.score || 0;
@@ -1154,7 +1288,7 @@ async function hybridRetrieve(data, query, projectId, limit, mode = 'hybrid', op
     const matchedChunks = document.chunks.filter(chunk => terms.some(term => chunk.tokens.includes(term)));
     const chunks = (matchedChunks.length ? matchedChunks.slice(0, 3) : (document.vectorScore > 0.5 ? document.chunks.slice(0, 1) : []))
       .map(chunk => ({ id: chunk.id, heading: chunk.heading, text: chunk.text, bytes: chunk.bytes }));
-    const citation = buildCitationItem(document, query, terms, mode, options.intent);
+    const citation = buildCitationItem(document, query, terms, mode, adaptiveResult.meta.intent);
     return {
       id: document.id,
       title: document.title,
@@ -1164,6 +1298,7 @@ async function hybridRetrieve(data, query, projectId, limit, mode = 'hybrid', op
       score: document.score,
       scores: document.scores,
       hitReason: citation.hitReason,
+      humanHitReason: citation.humanHitReason,
       trustBadge: citation.trustBadge,
       chunks,
       bytesRead: chunks.reduce((sum, chunk) => sum + chunk.bytes, 0)
@@ -1177,6 +1312,7 @@ async function hybridRetrieve(data, query, projectId, limit, mode = 'hybrid', op
     kindTier: excerpt.kindTier,
     score: excerpt.score,
     hitReason: excerpt.hitReason,
+    humanHitReason: excerpt.humanHitReason,
     trustBadge: excerpt.trustBadge,
     matchedChunks: excerpt.chunks.map(c => c.heading || c.id)
   }));
@@ -1190,7 +1326,8 @@ async function hybridRetrieve(data, query, projectId, limit, mode = 'hybrid', op
     index: { generatedAt: index.generatedAt, documents: documents.map(({ id, title, kind, category, tags, source, bytes, hash }) => ({ id, title, kind, category, tags, source, bytes, hash })) },
     candidates: candidateDocuments.map(({ id, title, kind, category, tags, source, bytes, score, scores, pureRelevance }) => ({ id, title, kind, category, tags, source, bytes, score, scores, pureRelevance })),
     excerpts, citationTrace, proof, trace, confidence, found, mode, vectorAvailable,
-    adaptive: adaptiveResult.meta
+    adaptive: adaptiveResult.meta,
+    retrievalDecision
   };
   if (!found) result.message = 'Vault 中没有足够相关的记录，请补充笔记或更换查询词';
   store.recordUsageEvent({
@@ -1211,6 +1348,16 @@ async function hybridRetrieve(data, query, projectId, limit, mode = 'hybrid', op
       adaptive: adaptiveResult.meta
     }
   });
+  if (projectId) {
+    latestRetrievalByProject[projectId] = {
+      query: query || '',
+      found: Boolean(found),
+      confidence,
+      citationTrace,
+      retrievalDecision,
+      timestamp: new Date().toISOString()
+    };
+  }
   return result;
 }
 
@@ -2540,7 +2687,7 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/memory' && method === 'GET') {
     const project = data.projects.find(item => item.id === query.project);
     const notes = getMemoryContext(data, query.q, query.limit, query.project); // [P1-T7]
-    return sendJson(res, 200, { query: query.q || '', project, notes, markdown: memoryMarkdown(notes, query.q, project) });
+    return sendJson(res, 200, { query: query.q || '', project: projectId, notes, markdown: memoryMarkdown(notes, query.q, project) });
   }
   if (pathname === '/api/index' && method === 'GET') {
     const index = ensureVaultIndex(data);
@@ -2582,6 +2729,11 @@ const server = http.createServer(async (req, res) => {
       chunkIds: (retrieval.excerpts || []).flatMap(excerpt => (excerpt.chunks || []).map(chunk => chunk.id)).filter(Boolean)
     });
     return sendJson(res, 200, { projectId, found: retrieval.found, confidence: retrieval.confidence, ...(retrieval.message ? { message: retrieval.message } : {}), ...retrieval });
+  }
+  if (pathname === '/api/evox/last-retrieval' && method === 'GET') {
+    const projectId = resolveCompatProjectId(data, query.project, '/api/evox/last-retrieval', req);
+    const last = latestRetrievalByProject[projectId] || null;
+    return sendJson(res, 200, { projectId, lastRetrieval: last });
   }
   if (pathname === '/api/proofs' && method === 'GET') return sendJson(res, 200, { runs: (data.proofRuns || []).filter(run => !query.project || run.projectId === query.project).slice(0, 30) });
   // [P2-T3] /api/benchmark 三模式 + suite 评测
@@ -2644,7 +2796,7 @@ const server = http.createServer(async (req, res) => {
     } else {
       answer = retrieval.message || '我在当前 Vault 中没有找到足够相关的资料（置信度不足），因此不能可靠回答。请补充笔记、换一个查询词，或选择其他项目。';
     }
-    return sendJson(res, 200, { query: query.q || '', project, found, confidence, answer, citations: retrieval.candidates.map(note => ({ id: note.id, title: note.title, relevance: note.score, scores: note.scores })), retrieval });
+    return sendJson(res, 200, { query: query.q || '', project: projectId, found, confidence, answer, citations: retrieval.candidates.map(note => ({ id: note.id, title: note.title, relevance: note.score, scores: note.scores })), retrieval });
   }
   // [P2-T4] 接受/忽略/否决 autoLinks 候选
   if (pathname === '/api/notes/auto-links' && method === 'POST') {
@@ -4261,5 +4413,7 @@ module.exports = {
   computeAdaptiveCutoff,
   hybridRetrieve,
   retrieveKeywordMode,
-  buildCitationItem
+  buildCitationItem,
+  humanizeHitReason,
+  buildRetrievalDecision
 };

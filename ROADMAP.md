@@ -2,6 +2,14 @@
 
 对标「理想 AI Vault」7 大核心机制的三阶段实施计划。**v3 版：三个阶段已全部交付（commit 85b21b0），剩余工作为部署联调与改进项。**
 
+## 后续待办：经验复用可解释性友好化与全链路检索透明度
+
+- **背景与来源**：EvoX 经验复用可解释性能力落地（commit `5666538` / `e922857`）收尾确认的两项跟进事项，留待下一次前端展示迭代窗口处理。
+- **待办项**：
+  1. `citationTrace` 可解释性文案的人类友好化转译（将技术性 `hitReason` 转为自然语言说明）。
+  2. 检索全链路决策过程透明度延伸（结合自适应截断 `chosenK`/`elbowAt`/模式分流，展示 AI 决策与检索停止依据）。
+- **详细设计文档**：见 `docs/explainability-and-transparency-backlog.md`。
+
 ## 后续可选任务：容器型项目 onboarding 豁免
 
 - 评估结论：personal-vault 是 AI Vault 的全局通用知识容器，不应纳入常规项目 onboarding 两件套。

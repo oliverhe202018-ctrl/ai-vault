@@ -61,7 +61,7 @@ async function saveProject(){const body={name:$('projectName').value,description
 async function importFolder(files){const allowed=new Set(['md','txt','json','yaml','yml','js','jsx','ts','tsx','py','html','css','sql']);const bad=/(^|\/)(node_modules|\.git|dist|build|\.next|coverage)(\/|$)|\.env|\.(pem|key)$/i;const list=[...files].filter(f=>allowed.has(f.name.split('.').pop().toLowerCase())&&!bad.test(f.webkitRelativePath||f.name)&&f.size<150000).slice(0,150);if(!list.length)return toast('没有可导入的安全文本文件');if(!confirm(`将导入 ${list.length} 个文件并生成关联记忆，继续吗？`))return;const notes=await Promise.all(list.map(async f=>{const raw=(await f.text()).slice(0,120000),src=f.webkitRelativePath||f.name,ext=f.name.split('.').pop().toLowerCase(),kind=ext==='md'?'知识':'项目背景';return{title:src.split('/').slice(-2).join(' · ').replace(/\.[^.]+$/,''),kind,category:ext==='md'?'项目文档':'项目代码',tags:[`类型:${ext}`,...src.split('/').slice(1,-1).slice(-2)],content:`# ${src}\n\n> 来源：${src}\n\n## 内容摘要\n${raw.split(/\r?\n/).filter(Boolean).slice(0,24).join('\n')}\n\n## 原始内容\n${raw}`}}));const r=await fetch('/api/notes/batch',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({projectId:state.project.id,notes})});if(!r.ok)return toast('导入失败');toast(`已生成 ${notes.length} 条项目记忆`);await load()}
 document.querySelectorAll('.nav button').forEach(b=>b.onclick=()=>{document.querySelectorAll('.nav button').forEach(x=>x.classList.toggle('active',x===b));document.querySelectorAll('.view').forEach(x=>x.classList.toggle('active',x.id===b.dataset.view))});document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>$(b.dataset.close).close());$('newNote').onclick=()=>openEditor();$('editContext').onclick=()=>{openEditor();$('kind').value='项目背景';$('content').value=templates['项目背景']};document.querySelectorAll('[data-action]').forEach(b=>b.onclick=()=>{if(b.dataset.action==='source')$('folderInput').click();else if(b.dataset.action==='brain')document.querySelector('[data-view="brain"]').click();else $('editContext').click()});$('importProject').onclick=()=>$('folderInput').click();$('folderInput').onchange=e=>importFolder(e.target.files);$('kind').onchange=()=>{if(!$('content').value)$('content').value=templates[$('kind').value]};$('editorForm').onsubmit=async e=>{e.preventDefault();const id=$('noteId').value,body={projectId:state.project.id,kind:$('kind').value,title:$('noteTitle').value,category:$('category').value,tags:$('tags').value,content:$('content').value};const r=await fetch(id?'/api/notes/'+encodeURIComponent(id):'/api/notes',{method:id?'PUT':'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});if(!r.ok)return toast('保存失败');$('editor').close();toast('记忆已保存');await load()};$('openAsk').onclick=()=>$('ask').showModal();$('askRun').onclick=async()=>{const q=$('question').value;if(!q)return;const r=await fetch('/api/ask?q='+encodeURIComponent(q)+'&project='+encodeURIComponent(state.project.id)),d=await r.json();$('answer').innerHTML=`<b>${esc(d.answer)}</b><div style="margin-top:12px">${d.citations.map(c=>`<button class="note" data-cite="${esc(c.id)}">${esc(c.title)} · 相关度 ${c.relevance}</button>`).join('')||'<span class="muted">没有可引用笔记</span>'}</div>`;$('answer').querySelectorAll('[data-cite]').forEach(e=>e.onclick=()=>{openEditor(state.notes.find(n=>n.id===e.dataset.cite));$('ask').close()})};$('mapSearch').oninput=e=>{state.mapQuery=e.target.value;renderMap()};$('layout').onchange=e=>{state.layout=e.target.value;renderMap()};$('density').oninput=e=>{state.density=+e.target.value;renderMap()};$('recall').onclick=()=>{$('mapSearch').value='';state.mapQuery='';renderMap()};$('saveSettings').onclick=saveProject;$('projectName').onchange=saveProject;$('projectDescription').onchange=()=>{$('settingsDescription').value=$('projectDescription').value;saveProject()};$('copyMcp').onclick=()=>navigator.clipboard.writeText('本项目 MCP：node D:\\project\\ai-vault\\mcp-server.js\n工具：search_vault、get_context_pack、save_memory、get_archive_queue').then(()=>toast('MCP 接入说明已复制'));window.addEventListener('DOMContentLoaded',()=>load(),{once:true});
 </script><script>
-$('askRun').onclick=async()=>{const q=$('question').value;if(!q)return;const r=await fetch('/api/ask?q='+encodeURIComponent(q)+'&project='+encodeURIComponent(state.project.id)),d=await r.json(),p=d.retrieval.proof;$('answer').innerHTML=`<b>${esc(d.answer)}</b><p class="muted" style="margin:12px 0">检索证明：索引 ${p.indexedFiles} 份 → 候选 ${p.candidateFiles} 份 → 萃取 ${p.bytesRead}/${p.totalBytes} bytes，少读 ${p.reductionPercent}%</p><div>${d.citations.map(c=>`<button class="note" data-cite="${esc(c.id)}">${esc(c.title)} · 相关度 ${c.relevance}</button>`).join('')||'<span class="muted">没有可引用笔记</span>'}</div>`;$('answer').querySelectorAll('[data-cite]').forEach(e=>e.onclick=()=>{openEditor(state.notes.find(n=>n.id===e.dataset.cite));$('ask').close()})};
+$('askRun').onclick=async()=>{const q=$('question').value;if(!q)return;const r=await fetch('/api/ask?q='+encodeURIComponent(q)+'&project='+encodeURIComponent(state.project.id)),d=await r.json(),p=d.retrieval?.proof;if(d.retrieval){state.lastRetrieval=d.retrieval;renderEvoxExperience(d.retrieval);}$('answer').innerHTML=`<b>${esc(d.answer)}</b><p class="muted" style="margin:12px 0">检索证明：索引 ${p.indexedFiles} 份 → 候选 ${p.candidateFiles} 份 → 萃取 ${p.bytesRead}/${p.totalBytes} bytes，少读 ${p.reductionPercent}%</p><div>${d.citations.map(c=>`<button class="note" data-cite="${esc(c.id)}">${esc(c.title)} · 相关度 ${c.relevance}</button>`).join('')||'<span class="muted">没有可引用笔记</span>'}</div>`;$('answer').querySelectorAll('[data-cite]').forEach(e=>e.onclick=()=>{openEditor(state.notes.find(n=>n.id===e.dataset.cite));$('ask').close()})};
 </script><script>
 const extraStyle=document.createElement('style');extraStyle.textContent=`.indexgrid,.proofgrid{display:grid;grid-template-columns:1fr 1fr;gap:16px}.trace{display:flex;gap:8px;align-items:center;margin:14px 0}.trace span{border:1px solid #33506e;background:#0e1d2d;color:#cce6ff;padding:7px 10px;border-radius:8px}.mapinspector{position:absolute;z-index:3;right:20px;top:20px;width:290px;max-height:calc(100vh - 210px);overflow:auto;background:#0a1421ee;border:1px solid #34516e;border-radius:12px;padding:16px}.mapinspector h3{margin:0 0 7px}.mapinspector .preview{white-space:pre-wrap;line-height:1.55;max-height:170px;overflow:auto;color:#c7d8e9;font-size:12px}.mapinspector .adj{display:block;width:100%;text-align:left;background:#101f30;border:1px solid #294661;color:#eaf5ff;border-radius:7px;margin:6px 0;padding:7px}.proofnum{font-size:28px;color:#70ddea;font-weight:700}.kindpill{display:inline-block;border:1px solid #31506d;color:#add5ff;border-radius:12px;padding:3px 7px;font-size:11px;margin-right:5px}@media(max-width:900px){.indexgrid,.proofgrid{grid-template-columns:1fr}.mapinspector{display:none}}`;document.head.append(extraStyle);
 document.querySelector('.nav').insertAdjacentHTML('beforeend','<button data-view="index">索引</button><button data-view="proof">证明 A/B</button>');document.querySelector('.app').insertAdjacentHTML('beforeend','<section class="view" id="index"><h2>索引</h2><p class="muted">索引在本地预先建立；查询时只读取目录与候选段落，不把所有资料交给 AI。</p><div class="indexgrid"><div class="card"><h3>索引状态</h3><div id="indexStatus" class="muted">读取中…</div><div class="foot"><button class="btn" id="rebuildIndex">重建索引</button></div></div><div class="card"><h3>索引目录</h3><div id="indexDocs"></div></div></div></section><section class="view" id="proof"><h2>证明 · A/B</h2><p class="muted">同一问题、同一项目：A 读取全部资料；B 依次使用索引、候选和段落萃取。每次运行都保存真实结果。</p><div class="card"><label class="field">测试问题<input id="benchmarkQuery" placeholder="例如：项目的关键约束是什么？"></label><div class="foot"><button class="btn primary" id="runBenchmark">运行 A/B 证明</button></div></div><div id="benchmarkResult" class="proofgrid" style="margin-top:16px"></div><div class="card" style="margin-top:16px"><h3>历史运行</h3><div id="proofHistory"></div></div></section>');
@@ -745,26 +745,234 @@ const origOpenEditor=window.openEditor;window.openEditor=function(note){origOpen
     try{const result=await vaultJson('/api/moc/generate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({projectId})});toast(result.generated?'MOC 导航已生成':'内容未变化，沿用现有 MOC')}catch(error){toast('生成 MOC 失败：'+(error.message||'未知错误'))}finally{generateMoc.disabled=false;generateMoc.textContent=label}
   };
   const originalRender=window.render;window.render=function(){const result=originalRender();loadDigest();return result};
-  const originalLoadSelectedProject=window.loadSelectedProject;window.loadSelectedProject=async function(...args){const result=await originalLoadSelectedProject(...args);await loadDigest();return result};
+  const originalLoadSelectedProject=window.loadSelectedProject;window.loadSelectedProject=async function(...args){const result=await originalLoadSelectedProject(...args);await loadDigest();try{if(state.project&&state.project.id){const r=await fetch("/api/evox/last-retrieval?project="+encodeURIComponent(state.project.id));if(r.ok){const d=await r.json();if(d.lastRetrieval){state.lastRetrieval=d.lastRetrieval;renderEvoxExperience(d.lastRetrieval);}}}}catch(_){}return result};
 })();
-</script></body></html>
+</script>
 
 <script>
-function renderEvoxExperience(){
-  const expList=$('evoxExperienceList');
-  if(!expList)return;
-  const expNotes=state.notes.filter(n=>(n.hitCount>0||n.helpfulCount>0||n.kind==='SOP'||n.kind==='决策')).sort((a,b)=>(b.hitCount||0)-(a.hitCount||0)).slice(0,5);
-  expList.innerHTML=expNotes.length?expNotes.map(n=>{
-    const helpful=Number(n.helpfulCount||0),unhelpful=Number(n.unhelpfulCount||0),total=helpful+unhelpful,rate=total>0?((helpful/total)*100).toFixed(0)+'%':'未评价',tier=n.kindTier||'literature',tierName=tier==='permanent'?'永久经验':(tier==='fleeting'?'临时':'参考知识');
-    return `<div class="archive-item" style="margin:8px 0;padding:10px;border:1px solid #274059;background:#0d1927;border-radius:8px">
-      <div style="display:flex;justify-content:space-between;align-items:flex-start"><b>${esc(getSmartNoteTitle(n))}</b><span class="kindpill" style="font-size:10px">${esc(tierName)}</span></div>
-      <div style="color:#7f848e;font-size:11px;margin:4px 0">✦ <b>复用了什么</b>: [${esc(n.kind||'经验')}] <code style="color:#7f848e">${esc(n.id)}</code></div>
-      <div style="color:#98c379;font-size:11px;margin:3px 0">✦ <b>凭什么可信</b>: 累计复用 <b>${n.hitCount||0}</b> 次 · 好评率 <b>${rate}</b> (👍${helpful}/👎${unhelpful})</div>
-      <div style="color:#61afef;font-size:11px;margin:3px 0">✦ <b>为何命中</b>: ${esc(n.kind==='SOP'?'SOP 规范导向':(n.kind==='决策'?'架构决策约束':'高频复用知识'))}</div>
-      <div style="display:flex;gap:6px;margin-top:6px"><button class="btn" data-exp-fb="${esc(n.id)}" data-exp-val="helpful" style="padding:2px 8px;font-size:11px">👍 有效</button><button class="btn" data-exp-fb="${esc(n.id)}" data-exp-val="unhelpful" style="padding:2px 8px;font-size:11px">👎 无效</button><button class="btn" data-exp-sop="${esc(n.id)}" style="padding:2px 8px;font-size:11px;margin-left:auto">⚡ 提炼规则</button></div>
-    </div>`;
-  }).join(''):'<div class="empty">暂无经验复用记录。当 Agent 引用 SOP/决策并触发效果反馈时在此聚合展示。</div>';
-  expList.querySelectorAll('[data-exp-fb]').forEach(btn=>{btn.onclick=async()=>{const id=btn.dataset.expFb,val=btn.dataset.expVal;btn.disabled=true;try{const r=await apiJson('/api/notes/'+encodeURIComponent(id)+'/feedback',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({feedback:val})});toast(`已记录反馈：${val==='helpful'?'👍 有效':'👎 无效'} (好评率 ${r.stats.approvalRate}%)`);await load()}catch(e){toast('反馈失败: '+e.message);btn.disabled=false}}});
-  expList.querySelectorAll('[data-exp-sop]').forEach(btn=>{btn.onclick=async()=>{const n=state.notes.find(x=>x.id===btn.dataset.expSop);if(!n)return;const t=prompt('提炼 SOP 规则标题：','SOP：'+getSmartNoteTitle(n));if(!t)return;try{const r=await apiJson('/api/notes/distill-sop',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({projectId:state.project.id,title:t,summary:n.content,context:'基于笔记 ['+n.title+'] 提炼通用经验规则',tags:['SOP','自进化',...(n.tags||[])]})});toast(r.message||'SOP 草稿已提交！')}catch(e){toast('提炼失败: '+e.message)}}});
+function humanizeHitReasonFrontend(hitReason, matchedKeywords, matchMode) {
+  const raw = typeof hitReason === 'string' ? hitReason : '';
+  let kws = Array.isArray(matchedKeywords) ? matchedKeywords : [];
+  if (!kws.length && raw) {
+    const m = raw.match(/匹配关键词\s*\[([^\]]+)\]/);
+    if (m) kws = m[1].split(',').map(s => s.trim()).filter(Boolean);
+  }
+  let mode = matchMode || '';
+  if (!mode && raw) {
+    if (raw.includes('宽泛探索召回')) mode = '宽泛探索召回';
+    else if (raw.includes('精准匹配召回')) mode = '精准匹配召回';
+  }
+  let p = '';
+  if (kws.length) {
+    p = '因为任务里提到了' + kws.slice(0, 3).map(k => '「' + k + '」').join('') + '，与这条内容高度相关';
+  } else if (raw.includes('语义相似度') || raw.includes('精排得分') || raw.includes('交叉重排分')) {
+    p = '内容主题和当前任务的语义高度吻合';
+  } else {
+    p = '内容与当前任务的上下文高度吻合';
+  }
+  const s = mode === '精准匹配召回' ? '且是精确匹配到的结果' : (mode === '宽泛探索召回' ? '并在广泛探索中被关联召回' : '');
+  return s ? (p + '，' + s) : p;
+}
+
+function renderEvoxExperience(retrievalData){
+  const expList = $('evoxExperienceList');
+  if (!expList) return;
+
+  const currentRetrieval = retrievalData || state.lastRetrieval;
+  const decision = currentRetrieval?.retrievalDecision || (currentRetrieval?.adaptive ? {
+    intent: currentRetrieval.adaptive.intent,
+    chosenK: currentRetrieval.adaptive.chosenK,
+    minK: currentRetrieval.adaptive.minK,
+    maxK: currentRetrieval.adaptive.maxK,
+    elbowAt: currentRetrieval.adaptive.elbowAt,
+    reason: currentRetrieval.adaptive.reason,
+    summary: currentRetrieval.adaptive.reason === 'elbow_cliff_drop'
+      ? ('检索到第 ' + currentRetrieval.adaptive.chosenK + ' 条时，相关性明显下降，所以在这里停住了')
+      : (currentRetrieval.adaptive.intent === 'broad'
+        ? ('这是一个综合性问题，检索放宽到了 ' + currentRetrieval.adaptive.chosenK + ' 条以覆盖更全面的信息')
+        : ('按精准模式检索，已为你呈现最相关的 ' + currentRetrieval.adaptive.chosenK + ' 条经验')),
+    detail: '检索模式: ' + currentRetrieval.adaptive.intent + '；截断原因: ' + currentRetrieval.adaptive.reason
+  } : null);
+
+  const traces = currentRetrieval?.citationTrace;
+  const hasTraces = Array.isArray(traces) && traces.length > 0;
+
+  // 上半部分：检索决策说明
+  let decisionHtml = '';
+  if (decision) {
+    const isBroad = decision.intent === 'broad';
+    decisionHtml = `
+      <div class="evox-decision-card" style="margin-bottom:12px;padding:10px 12px;border:1px solid #1f4068;background:#101e30;border-radius:8px">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+          <span style="font-size:12px;font-weight:bold;color:#61afef;display:flex;align-items:center;gap:5px">
+            <span>🔍 检索决策说明</span>
+          </span>
+          <span class="kindpill" style="font-size:10px;background:#1b2d42;color:#98c379">
+            ${isBroad ? '宽泛探索' : '精准匹配'} · 召回 ${decision.chosenK} 条
+          </span>
+        </div>
+        <div style="font-size:12px;color:#abb2bf;line-height:1.5;margin-bottom:6px">
+          ${esc(decision.summary || '自适应检索完成')}
+        </div>
+        <details style="font-size:11px;color:#7f848e;cursor:pointer">
+          <summary style="outline:none;user-select:none;color:#5c6370">⚙️ 决策技术细节</summary>
+          <div style="margin-top:6px;padding:6px;background:#0a1320;border-radius:4px;font-family:monospace;font-size:10.5px;color:#7f848e;line-height:1.4">
+            <div><b>模式依据</b>: ${esc(decision.intentReason || (isBroad ? '启发式宽泛探索' : '精准匹配'))}</div>
+            <div><b>截断原因</b>: <code>${esc(decision.reason || 'none')}</code>${decision.elbowAt ? (' (断崖点: 第 ' + decision.elbowAt + ' 条)') : ''}</div>
+            <div><b>区间约束</b>: minK=${decision.minK} / maxK=${decision.maxK} / 实际选取=${decision.chosenK}</div>
+            ${currentRetrieval?.query ? ('<div><b>检索查询</b>: "' + esc(currentRetrieval.query) + '"</div>') : ''}
+          </div>
+        </details>
+      </div>`;
+  } else {
+    decisionHtml = `
+      <div class="evox-decision-card" style="margin-bottom:12px;padding:10px 12px;border:1px solid #1e2836;background:#101824;border-radius:8px">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+          <span style="font-size:12px;font-weight:bold;color:#61afef;display:flex;align-items:center;gap:5px">
+            <span>🎯 检索机制就绪</span>
+          </span>
+          <span class="kindpill" style="font-size:10px">自适应 TopK</span>
+        </div>
+        <div style="font-size:11.5px;color:#abb2bf;line-height:1.4">
+          系统在 Agent 调用或本地查询时，会根据问题意图（精准/宽泛）动态自适应截断。下方聚合展示本项目的高频与核心经验。
+        </div>
+      </div>`;
+  }
+
+  // 下半部分：具体引用内容列表
+  let itemsHtml = '';
+  if (hasTraces) {
+    itemsHtml = traces.map(item => {
+      const hitNatural = item.humanHitReason || humanizeHitReasonFrontend(item.hitReason);
+      const trustText = item.trustBadge?.summary || '高信度核心经验 · 暂无用户反馈';
+      const tierName = item.trustBadge?.tierLabel || (item.kindTier === 'permanent' ? '永久经验' : '参考知识');
+      const matchedChunksStr = (item.matchedChunks || []).join(', ');
+      return `<div class="archive-item" style="margin:8px 0;padding:10px;border:1px solid #274059;background:#0d1927;border-radius:8px">
+        <div style="display:flex;justify-content:space-between;align-items:flex-start">
+          <b style="cursor:pointer;color:#e5c07b" data-open-exp-note="${esc(item.noteId)}">${esc(item.title || item.noteId)}</b>
+          <span class="kindpill" style="font-size:10px">${esc(tierName)}</span>
+        </div>
+        <div style="color:#7f848e;font-size:11px;margin:4px 0">✦ <b>复用了什么</b>: [${esc(item.kind||'经验')}] <code style="color:#7f848e">${esc(item.noteId)}</code></div>
+        <div style="color:#61afef;font-size:11px;margin:3px 0">✦ <b>为何命中</b>: ${esc(hitNatural)}</div>
+        <div style="color:#98c379;font-size:11px;margin:3px 0">✦ <b>凭什么可信</b>: ${esc(trustText)}</div>
+        <details style="font-size:11px;color:#7f848e;margin-top:4px;cursor:pointer">
+          <summary style="color:#5c6370;outline:none">⚙️ 命中技术细节</summary>
+          <div style="margin-top:4px;padding:6px;background:#08101a;border-radius:4px;font-family:monospace;font-size:10.5px;color:#7f848e;line-height:1.4">
+            <div><b>原始规则</b>: ${esc(item.hitReason || '无')}</div>
+            <div><b>综合得分</b>: ${typeof item.score === 'number' ? item.score.toFixed(4) : '无'}</div>
+            ${matchedChunksStr ? ('<div><b>命中段落</b>: ' + esc(matchedChunksStr) + '</div>') : ''}
+          </div>
+        </details>
+        <div style="display:flex;gap:6px;margin-top:6px">
+          <button class="btn" data-exp-fb="${esc(item.noteId)}" data-exp-val="helpful" style="padding:2px 8px;font-size:11px">👍 有效</button>
+          <button class="btn" data-exp-fb="${esc(item.noteId)}" data-exp-val="unhelpful" style="padding:2px 8px;font-size:11px">👎 无效</button>
+          <button class="btn" data-exp-sop="${esc(item.noteId)}" style="padding:2px 8px;font-size:11px;margin-left:auto">⚡ 提炼规则</button>
+        </div>
+      </div>`;
+    }).join('');
+  } else if (currentRetrieval && currentRetrieval.found === false) {
+    itemsHtml = '<div class="empty" style="padding:12px;text-align:center;color:#7f848e">本次检索未命中达到置信度阈值 (≥0.35) 的过往经验。</div>';
+  } else {
+    // Fallback to top notes from state.notes
+    const expNotes = (state.notes || []).filter(n => (n.hitCount > 0 || n.helpfulCount > 0 || n.kind === 'SOP' || n.kind === '决策')).sort((a,b) => (b.hitCount||0) - (a.hitCount||0)).slice(0, 5);
+    if (expNotes.length) {
+      itemsHtml = expNotes.map(n => {
+        const helpful = Number(n.helpfulCount||0), unhelpful = Number(n.unhelpfulCount||0), total = helpful + unhelpful;
+        const rate = total > 0 ? ((helpful / total) * 100).toFixed(0) + '%' : null;
+        const tier = n.kindTier || 'literature';
+        const tierName = tier === 'permanent' ? '永久经验' : (tier === 'fleeting' ? '临时记录' : '参考知识');
+        let trustSummary = '';
+        if (total > 0 && rate !== null) {
+          trustSummary = `已验证 · ${rate}好评 (${helpful}/${total}) · 累计复用 ${n.hitCount||0} 次`;
+        } else if (tier === 'permanent') {
+          trustSummary = `高信度核心经验 · 累计复用 ${n.hitCount||0} 次，暂无用户反馈`;
+        } else {
+          trustSummary = `${tierName} · 累计复用 ${n.hitCount||0} 次，暂无用户反馈`;
+        }
+        const naturalHit = n.kind === 'SOP'
+          ? '作为标准操作规范（SOP），在相关执行任务中优先推荐遵循'
+          : (n.kind === '决策' ? '作为架构关键决策，在系统方案设计与变更时强制遵循' : '高频复用知识，为当前任务上下文提供参考支撑');
+
+        return `<div class="archive-item" style="margin:8px 0;padding:10px;border:1px solid #274059;background:#0d1927;border-radius:8px">
+          <div style="display:flex;justify-content:space-between;align-items:flex-start">
+            <b style="cursor:pointer;color:#e5c07b" data-open-exp-note="${esc(n.id)}">${esc(getSmartNoteTitle(n))}</b>
+            <span class="kindpill" style="font-size:10px">${esc(tierName)}</span>
+          </div>
+          <div style="color:#7f848e;font-size:11px;margin:4px 0">✦ <b>复用了什么</b>: [${esc(n.kind||'经验')}] <code style="color:#7f848e">${esc(n.id)}</code></div>
+          <div style="color:#61afef;font-size:11px;margin:3px 0">✦ <b>为何命中</b>: ${esc(naturalHit)}</div>
+          <div style="color:#98c379;font-size:11px;margin:3px 0">✦ <b>凭什么可信</b>: ${esc(trustSummary)}</div>
+          <details style="font-size:11px;color:#7f848e;margin-top:4px;cursor:pointer">
+            <summary style="color:#5c6370;outline:none">⚙️ 命中技术细节</summary>
+            <div style="margin-top:4px;padding:6px;background:#08101a;border-radius:4px;font-family:monospace;font-size:10.5px;color:#7f848e;line-height:1.4">
+              <div><b>规则类型</b>: ${esc(n.kind)} 知识库常驻条目</div>
+              <div><b>累计引用</b>: ${n.hitCount||0} 次</div>
+            </div>
+          </details>
+          <div style="display:flex;gap:6px;margin-top:6px">
+            <button class="btn" data-exp-fb="${esc(n.id)}" data-exp-val="helpful" style="padding:2px 8px;font-size:11px">👍 有效</button>
+            <button class="btn" data-exp-fb="${esc(n.id)}" data-exp-val="unhelpful" style="padding:2px 8px;font-size:11px">👎 无效</button>
+            <button class="btn" data-exp-sop="${esc(n.id)}" style="padding:2px 8px;font-size:11px;margin-left:auto">⚡ 提炼规则</button>
+          </div>
+        </div>`;
+      }).join('');
+    } else {
+      itemsHtml = '<div class="empty">暂无经验复用记录。当 Agent 引用 SOP/决策并触发效果反馈时在此聚合展示。</div>';
+    }
+  }
+
+  expList.innerHTML = decisionHtml + itemsHtml;
+
+  expList.querySelectorAll('[data-open-exp-note]').forEach(el => {
+    el.onclick = () => {
+      const note = (state.notes || []).find(n => n.id === el.dataset.openExpNote);
+      if (note) openEditor(note);
+      else toast('笔记已归档或不在列表中');
+    };
+  });
+
+  expList.querySelectorAll('[data-exp-fb]').forEach(btn => {
+    btn.onclick = async () => {
+      const id = btn.dataset.expFb, val = btn.dataset.expVal;
+      btn.disabled = true;
+      try {
+        const r = await apiJson('/api/notes/' + encodeURIComponent(id) + '/feedback', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ feedback: val })
+        });
+        toast('已记录反馈：' + (val === 'helpful' ? '👍 有效' : '👎 无效') + ' (好评率 ' + r.stats.approvalRate + '%)');
+        await load();
+      } catch (e) {
+        toast('反馈失败: ' + e.message);
+        btn.disabled = false;
+      }
+    };
+  });
+
+  expList.querySelectorAll('[data-exp-sop]').forEach(btn => {
+    btn.onclick = async () => {
+      const n = (state.notes || []).find(x => x.id === btn.dataset.expSop);
+      if (!n) return;
+      const t = prompt('提炼 SOP 规则标题：', 'SOP：' + getSmartNoteTitle(n));
+      if (!t) return;
+      try {
+        const r = await apiJson('/api/notes/distill-sop', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            projectId: state.project.id,
+            title: t,
+            summary: n.content,
+            context: '基于笔记 [' + n.title + '] 提炼通用经验规则',
+            tags: ['SOP', '自进化', ...(n.tags || [])]
+          })
+        });
+        toast(r.message || 'SOP 草稿已提交！');
+      } catch (e) {
+        toast('提炼失败: ' + e.message);
+      }
+    };
+  });
 }
 </script>
+</body></html>
