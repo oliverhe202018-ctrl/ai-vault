@@ -657,6 +657,7 @@ docker image prune -f
   ```
 
 - 阈值环境变量：`AI_VAULT_DAILY_SCAN_HOUR`（默认 4）、`AI_VAULT_ALERT_MAX_DAILY_NOTES`（默认 300）、`AI_VAULT_ALERT_DUP_TITLE_RATIO`（默认 0.6）、`AI_VAULT_ALERT_PENDING_BACKLOG`（默认 150）。
+- 自适应检索参数（初始校准值，支持随业务反馈微调）：`AI_VAULT_RETENTION_RATIO`（默认 0.90）、`AI_VAULT_ELBOW_THRESHOLD`（默认 0.020）。
 
 ### 存量 hash 回填（升级到含 P0-2 的版本后执行一次）
 

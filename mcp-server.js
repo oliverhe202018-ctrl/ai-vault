@@ -128,9 +128,12 @@ async function searchNotes(query, projectId, limit) {
 }
 
 // [P3-T1] retrieve_evidence / get_context_pack：调用 /api/retrieve?mode=hybrid
-async function retrieveEvidence(query, projectId, limit, mode) {
+async function retrieveEvidence(query, projectId, limit, mode, options = {}) {
+  const queryParams = { q: query, project: projectId, mode: mode || 'hybrid' };
+  if (limit !== undefined) queryParams.limit = limit;
+  if (options && options.intent) queryParams.intent = options.intent;
   const payload = requirePayloadObject(await apiRequest('GET', '/api/retrieve', {
-    query: { q: query, project: projectId, limit, mode: mode || 'hybrid' }
+    query: queryParams
   }), 'retrieve_evidence');
   // server.js /api/retrieve 已返回 found/confidence/candidates/excerpts/proof/trace 等字段
   return payload;
@@ -152,7 +155,7 @@ function clipAroundMatch(text, queryTerms, maxChars = 450) {
 function compactEvidencePayload(result, options = {}) {
   const maxChars = Math.min(Number(options.maxChars) || 6000, 8000);
   const excerptChars = Math.min(Number(options.excerptChars) || 450, 700);
-  const limit = Math.min(Number(options.limit) || 3, 5);
+  const limit = options.limit !== undefined ? Math.min(Math.max(Number(options.limit) || 1, 1), 20) : Math.min((result.excerpts || []).length, 20);
   const queryTerms = tokenizeQuery(result.query);
   const excerpts = (result.excerpts || []).slice(0, limit);
   let used = 0;
@@ -185,6 +188,7 @@ function compactEvidencePayload(result, options = {}) {
     query: result.query,
     truncated: items.length < (result.excerpts || []).length,
     evidenceCount: items.length,
+    ...(result.adaptive ? { adaptive: result.adaptive } : {}),
     proof: result.proof ? {
       reductionPercent: result.proof.reductionPercent,
       optimizedBytes: result.proof.optimizedBytes,
@@ -236,8 +240,8 @@ async function readEvidence(id, chunkHeading, maxChars) {
 }
 
 // [P3-T1] contextPack：基于 /api/retrieve 组装 markdown（与原 mcp-server 结构兼容）
-async function contextPack(task, projectId, limit) {
-  const retrieval = await retrieveEvidence(task, projectId, limit, 'hybrid');
+async function contextPack(task, projectId, limit, intent) {
+  const retrieval = await retrieveEvidence(task, projectId, limit, 'hybrid', { intent: intent || 'broad' });
   const effectiveProjectId = retrieval.projectId || projectId;
   const project = requirePayloadObject(await apiRequest('GET', '/api/projects'), 'get_context_pack');
   const projectObj = (project && Array.isArray(project.projects))
@@ -254,7 +258,8 @@ async function contextPack(task, projectId, limit) {
     markdown: `${header}\n\n${body || '（没有匹配资料）'}`,
     confidence: retrieval.confidence,
     found: retrieval.found,
-    mode: retrieval.mode
+    mode: retrieval.mode,
+    adaptive: retrieval.adaptive || null
   };
 }
 
@@ -316,9 +321,9 @@ function tool(name, description, inputSchema) {
 
 const tools = [
   tool('search_vault', 'Search AI Vault for evidence before answering a project question. Returns ranked notes and citations.', { type: 'object', properties: { query: { type: 'string' }, project_id: { type: 'string' }, limit: { type: 'number', minimum: 1, maximum: 12 } }, required: ['query'] }),
-  tool('retrieve_evidence', 'Run hybrid retrieval (keyword + vector via RRF) with multi-signal reranking. Returns confidence and refuses to fabricate when confidence < 0.35. Supports keyword, vector, or hybrid modes. Returns compact evidence list (id, title, score, excerpt) under 6KB.', { type: 'object', properties: { query: { type: 'string' }, project_id: { type: 'string' }, limit: { type: 'number', minimum: 1, maximum: 5 }, mode: { type: 'string', enum: ['keyword', 'vector', 'hybrid'] }, excerpt_chars: { type: 'number', minimum: 100, maximum: 700 }, max_chars: { type: 'number', minimum: 1000, maximum: 8000 } }, required: ['query'] }),
+  tool('retrieve_evidence', 'Run hybrid retrieval (keyword + vector via RRF) with multi-signal reranking. Returns confidence and refuses to fabricate when confidence < 0.35. Supports keyword, vector, or hybrid modes. Returns compact evidence list (id, title, score, excerpt) under 6KB.', { type: 'object', properties: { query: { type: 'string' }, project_id: { type: 'string' }, limit: { type: 'number', minimum: 1, maximum: 20 }, intent: { type: 'string', enum: ['precise', 'broad'] }, mode: { type: 'string', enum: ['keyword', 'vector', 'hybrid'] }, excerpt_chars: { type: 'number', minimum: 100, maximum: 700 }, max_chars: { type: 'number', minimum: 1000, maximum: 8000 } }, required: ['query'] }),
   tool('read_evidence', 'Read the full content of a specific evidence by note ID. Use this after retrieve_evidence to get complete text of the most relevant result. Optional chunkHeading to read a specific section.', { type: 'object', properties: { id: { type: 'string' }, chunk_heading: { type: 'string' }, max_chars: { type: 'number', minimum: 500, maximum: 6000 } }, required: ['id'] }),
-  tool('get_context_pack', 'Build a concise, evidence-only context pack for the current task (uses hybrid retrieval).', { type: 'object', properties: { task: { type: 'string' }, project_id: { type: 'string' }, limit: { type: 'number', minimum: 1, maximum: 12 } } }),
+  tool('get_context_pack', 'Build a concise, evidence-only context pack for the current task (uses hybrid retrieval).', { type: 'object', properties: { task: { type: 'string' }, project_id: { type: 'string' }, limit: { type: 'number', minimum: 1, maximum: 20 }, intent: { type: 'string', enum: ['precise', 'broad'] } } }),
   tool('list_projects', 'List the available AI Vault projects.', { type: 'object', properties: {} }),
   tool('get_archive_queue', 'List notes that need structured metadata, tags, or explicit links. Use this proactively before ending meaningful work.', { type: 'object', properties: { project_id: { type: 'string' } } }),
   // [P2-T5] Hook 式归档触发：Agent 在任务收尾时主动调用，归档草稿进入收件箱待用户确认
@@ -345,7 +350,7 @@ async function callTool(name, args) {
       return toolResult(payload.found ? JSON.stringify(payload, null, 2) : 'No matching Vault evidence was found. State that the Vault does not contain this information.', payload);
     }
     if (name === 'retrieve_evidence') {
-      const payload = await retrieveEvidence(args.query, args.project_id, args.limit, args.mode || 'hybrid');
+      const payload = await retrieveEvidence(args.query, args.project_id, args.limit, args.mode || 'hybrid', { intent: args.intent });
       const compact = compactEvidencePayload(payload, { maxChars: args.max_chars, excerptChars: args.excerpt_chars, limit: args.limit });
       const markdown = compact.found
         ? [
@@ -368,7 +373,7 @@ async function callTool(name, args) {
       return toolResult(payload.found ? markdown.replace(`- ID: ${payload.id}`, `- ID: ${payload.id}\n- project_id: ${payload.projectId}`) : markdown, payload);
     }
     if (name === 'get_context_pack') {
-      const payload = await contextPack(args.task, args.project_id, args.limit);
+      const payload = await contextPack(args.task, args.project_id, args.limit, args.intent);
       return toolResult(payload.markdown, payload);
     }
     if (name === 'list_projects') {

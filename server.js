@@ -187,7 +187,7 @@ const deleteArchiveProposal = store.deleteArchiveProposal.bind(store);
 const loadMcpEvents = store.loadMcpEvents.bind(store);
 const saveMcpEvents = store.saveMcpEvents.bind(store);
 const recordMcpEvent = store.recordMcpEvent.bind(store);
-function recordRetrievalEvent(query, found, confidence, projectId) { recordMcpEvent({ tool: 'retrieve_evidence', query, found, confidence, projectId }); }
+function recordRetrievalEvent(query, found, confidence, projectId, adaptive) { recordMcpEvent({ tool: 'retrieve_evidence', query, found, confidence, projectId, ...(adaptive ? { adaptive } : {}) }); }
 function recordSaveMemoryEvent(noteId, title, projectId) { recordMcpEvent({ tool: 'save_memory', noteId, title, projectId }); }
 function projectDisplayList(data) {
   return activeProjects(data).map(project => `${project.name || project.id} (${project.id})`).join('、');
@@ -729,6 +729,111 @@ function extractRelevantSegments(content, terms) {
 }
 
 // [P1-T5][P1-T6][P1-T7][P2-T2] 检索内核：拆分为 keyword / vector / hybrid 三模式
+// [Adaptive Retrieval] 参数配置（支持环境变量动态调优）
+const RETENTION_RATIO_DEFAULT = Number(process.env.AI_VAULT_RETENTION_RATIO) || 0.90;
+const ELBOW_THRESHOLD_DEFAULT = Number(process.env.AI_VAULT_ELBOW_THRESHOLD) || 0.020;
+
+// [Adaptive Retrieval] 检索意图检测（三层双触发架构：显式覆盖 > 工具职责 > 文本正则）
+function detectRetrievalIntent(query, explicitIntent, callerContext) {
+  if (explicitIntent === 'broad' || explicitIntent === 'precise') {
+    return explicitIntent;
+  }
+  if (callerContext === 'context_pack') {
+    return 'broad';
+  }
+  const q = String(query || '').trim().toLowerCase();
+  if (!q) return 'precise';
+  const broadPatterns = [
+    /速览|概览|全貌|总结|架构|设计|背景|现状|历史|规划|复盘|治理|脉络|演进|清单/,
+    /\b(overview|summary|digest|architecture|design|background|roadmap|status|history|evolution|list)\b/i
+  ];
+  if (broadPatterns.some(pattern => pattern.test(q))) {
+    return 'broad';
+  }
+  return 'precise';
+}
+
+// [Adaptive Retrieval] 基于 pureRelevance 的动态肘部截断算法
+function computeAdaptiveCutoff(candidates, query, requestedLimit, options = {}) {
+  const intent = detectRetrievalIntent(query, options.intent, options.callerContext);
+  const retentionRatio = Number(process.env.AI_VAULT_RETENTION_RATIO) || RETENTION_RATIO_DEFAULT;
+  const elbowThreshold = Number(process.env.AI_VAULT_ELBOW_THRESHOLD) || ELBOW_THRESHOLD_DEFAULT;
+
+  let minK = intent === 'broad' ? 6 : 3;
+  let maxK = intent === 'broad' ? 12 : 6;
+
+  const explicitLimit = Number(requestedLimit);
+  if (Number.isFinite(explicitLimit) && explicitLimit > 0) {
+    const clampedLimit = Math.min(Math.max(Math.floor(explicitLimit), 1), 20);
+    maxK = clampedLimit;
+    minK = Math.min(minK, clampedLimit);
+  }
+
+  const total = candidates.length;
+  if (total <= minK) {
+    return {
+      selected: candidates,
+      meta: {
+        intent,
+        chosenK: total,
+        minK,
+        maxK,
+        elbowAt: null,
+        reason: 'candidates_le_min_k',
+        retentionRatio,
+        elbowThreshold
+      }
+    };
+  }
+
+  const topRelevance = candidates[0].pureRelevance ?? candidates[0].score ?? 1;
+  let chosenK = minK;
+  let elbowAt = null;
+  let reason = 'max_reached';
+
+  for (let k = minK; k < Math.min(total, maxK); k++) {
+    const current = candidates[k - 1];
+    const next = candidates[k];
+    const currRel = current.pureRelevance ?? current.score ?? 0;
+    const nextRel = next.pureRelevance ?? next.score ?? 0;
+
+    // 1. 相对保持率检查
+    const relativeRatio = topRelevance > 0 ? currRel / topRelevance : 0;
+    if (relativeRatio < retentionRatio) {
+      chosenK = k;
+      elbowAt = k;
+      reason = 'retention_ratio_drop';
+      break;
+    }
+
+    // 2. 肘部跳降断崖检查
+    const stepDrop = currRel - nextRel;
+    if (stepDrop >= elbowThreshold) {
+      chosenK = k;
+      elbowAt = k;
+      reason = 'elbow_cliff_drop';
+      break;
+    }
+
+    chosenK = k + 1;
+  }
+
+  const finalChosenK = Math.min(Math.max(chosenK, minK), Math.min(total, maxK));
+  return {
+    selected: candidates.slice(0, finalChosenK),
+    meta: {
+      intent,
+      chosenK: finalChosenK,
+      minK,
+      maxK,
+      elbowAt,
+      reason,
+      retentionRatio,
+      elbowThreshold
+    }
+  };
+}
+
 // retrieveKeywordMode — Phase 1 同步纯关键词路径（保留作为 benchmark baseline 与降级方案）
 function retrieveKeywordMode(data, query, projectId, limit = 3) {
   const index = ensureVaultIndex(data);
@@ -749,9 +854,9 @@ function retrieveKeywordMode(data, query, projectId, limit = 3) {
     terms.forEach(term => { if (docTokens.has(term)) metaBonus += 2; });
     if (metaBonus) scores.set(document.id, (scores.get(document.id) || 0) + metaBonus);
   });
-  const candidateDocuments = documents.filter(document => scores.has(document.id)).map(document => ({ ...document, score: scores.get(document.id) }))
+  const candidateDocuments = documents.filter(document => scores.has(document.id)).map(document => ({ ...document, score: scores.get(document.id), pureRelevance: Number(scores.get(document.id).toFixed(4)) }))
     .sort((left, right) => right.score - left.score || String(right.updatedAt).localeCompare(String(left.updatedAt)))
-    .slice(0, Math.min(Math.max(Number(limit) || 3, 1), 6));
+    .slice(0, Math.min(Math.max(Number(limit) || 3, 1), 30));
   const topScore = candidateDocuments[0]?.score || 0;
   const maxPossible = Math.max(terms.length * 5, 1);
   const bm25Score = Math.min(topScore / maxPossible, 1);
@@ -801,8 +906,8 @@ async function vectorRank(query, projectId, topK = 20) {
   return { hits, available: true, queryVec };
 }
 
-// [P2-T2] 多信号重排：时间衰减 + 图中心度 + 类型加权
-function multiSignalRerank(candidates, notes, scores) {
+// [P2-T2] 多信号重排：时间衰减 + 图中心度 + 类型加权（附加 pureRelevance）
+function multiSignalRerank(candidates, notes, scores, mode = 'hybrid') {
   const noteById = new Map(notes.map(n => [n.id, n]));
   const degree = new Map();
   notes.forEach(n => { (noteLinks(n) || []).forEach(() => degree.set(n.id, (degree.get(n.id) || 0) + 1)); });
@@ -817,13 +922,18 @@ function multiSignalRerank(candidates, notes, scores) {
     const rrfScore = scores.get(candidate.id) || 0;
     const bm25Score = candidate.bm25Score || 0;
     const vectorScore = candidate.vectorScore || 0;
+    const pureRelevance = mode === 'keyword'
+      ? Math.min(bm25Score, 1)
+      : (mode === 'vector' ? Math.min(vectorScore, 1) : Math.min(rrfScore * 60, 1));
     // 归一化各信号到 0-1
-    const finalScore = (0.55 * Math.min(rrfScore * 60, 1)) + (0.15 * recency) + (0.15 * Math.min(graph - 1, 1)) + (0.15 * kindWeight / 1.15);
+    const finalScore = (0.55 * pureRelevance) + (0.15 * recency) + (0.15 * Math.min(graph - 1, 1)) + (0.15 * kindWeight / 1.15);
     return {
       ...candidate,
+      pureRelevance: Number(pureRelevance.toFixed(4)),
       scores: {
         vector: Number(vectorScore.toFixed(4)),
         bm25: Number(bm25Score.toFixed(4)),
+        pureRelevance: Number(pureRelevance.toFixed(4)),
         recency: Number(recency.toFixed(4)),
         graph: Number(Math.min(graph - 1, 1).toFixed(4)),
         final: Number(finalScore.toFixed(4))
@@ -835,7 +945,7 @@ function multiSignalRerank(candidates, notes, scores) {
 
 // [P2-T2] hybridRetrieve：关键词召回 + 向量召回 + RRF 融合 + 多信号重排
 // mode: 'keyword' | 'vector' | 'hybrid'（默认 hybrid）
-async function hybridRetrieve(data, query, projectId, limit = 3, mode = 'hybrid', options = {}) {
+async function hybridRetrieve(data, query, projectId, limit, mode = 'hybrid', options = {}) {
   const startTime = Date.now();
   const index = ensureVaultIndex(data);
   const documents = index.documents.filter(document => !projectId || document.projectId === projectId);
@@ -846,14 +956,16 @@ async function hybridRetrieve(data, query, projectId, limit = 3, mode = 'hybrid'
   let vectorAvailable = false;
 
   if (mode === 'keyword' || mode === 'hybrid') {
-    const kw = retrieveKeywordMode(data, query, projectId, limit);
+    const coarseKwLimit = Math.max(Number(limit) || 0, 30);
+    const kw = retrieveKeywordMode(data, query, projectId, coarseKwLimit);
     kwRanking = kw.candidateDocuments.map(doc => ({ docId: doc.id, rank: 0, score: doc.score, doc: kw.candidateDocuments.find(d => d.id === doc.id) }));
     // 重写 rank 索引
     kwRanking.forEach((hit, i) => { hit.rank = i; });
     trace.push('关键词召回');
   }
   if (mode === 'vector' || mode === 'hybrid') {
-    const vec = await vectorRank(query, projectId, 20);
+    const coarseVecLimit = Math.max(Number(limit) || 0, 30);
+    const vec = await vectorRank(query, projectId, coarseVecLimit);
     vectorAvailable = vec.available;
     if (vec.available) {
       vecRanking = vec.hits
@@ -893,8 +1005,9 @@ async function hybridRetrieve(data, query, projectId, limit = 3, mode = 'hybrid'
     candidateDocs.sort((a, b) => (b.rrfScore || 0) - (a.rrfScore || 0));
   }
 
-  // [P1-T2] 粗排取 Top 20，供 cross-encoder 精排
-  const coarseN = candidateDocs.slice(0, Math.min(Math.max(Number(limit) || 3, 1) * 4, 20));
+  // [P1-T2] 粗排放宽至 30~40，供 cross-encoder 或多信号精排
+  const coarseLimit = Math.max(Math.min(Math.max(Number(limit) || 3, 1) * 4, 40), 30);
+  const coarseN = candidateDocs.slice(0, coarseLimit);
   // [P1-T2] Cross-encoder 精排（可选，降级到规则重排）
   let reranked;
   const rerankerStatus = reranker.getStatus();
@@ -912,17 +1025,28 @@ async function hybridRetrieve(data, query, projectId, limit = 3, mode = 'hybrid'
         });
         reranked = coarseN.map(doc => {
           const ceScore = docScores.get(doc.id) || 0;
-          return { ...doc, ceScore, score: ceScore, scores: { ...(doc.scores || {}), ce: Number(ceScore.toFixed(4)) } };
+          return {
+            ...doc,
+            ceScore,
+            pureRelevance: Number(ceScore.toFixed(4)),
+            score: ceScore,
+            scores: { ...(doc.scores || {}), ce: Number(ceScore.toFixed(4)), pureRelevance: Number(ceScore.toFixed(4)) }
+          };
         }).sort((a, b) => b.ceScore - a.ceScore);
       }
     } catch (e) { console.warn('[AI Vault] reranker failed, fallback:', e.message); }
   }
   if (!reranked) {
     trace.push('规则重排(降级)');
-    reranked = multiSignalRerank(coarseN, data.notes, fused);
+    reranked = multiSignalRerank(coarseN, data.notes, fused, mode);
     reranked.sort((a, b) => b.score - a.score || String(b.updatedAt).localeCompare(String(a.updatedAt)));
   }
-  const candidateDocuments = reranked.slice(0, Math.min(Math.max(Number(limit) || 3, 1), 6));
+  // [Adaptive Retrieval] 动态自适应截断（肘部检测 + 意图自适应）
+  const adaptiveResult = computeAdaptiveCutoff(reranked, query, limit, {
+    intent: options.intent,
+    callerContext: options.callerContext
+  });
+  const candidateDocuments = adaptiveResult.selected;
 
   // [P1-T3] 置信度校准：sigmoid 替代 Math.min(topScore, 1)
   const topScore = candidateDocuments[0]?.score || 0;
@@ -945,8 +1069,9 @@ async function hybridRetrieve(data, query, projectId, limit = 3, mode = 'hybrid'
   const result = {
     query: query || '',
     index: { generatedAt: index.generatedAt, documents: documents.map(({ id, title, kind, category, tags, source, bytes, hash }) => ({ id, title, kind, category, tags, source, bytes, hash })) },
-    candidates: candidateDocuments.map(({ id, title, kind, category, tags, source, bytes, score, scores }) => ({ id, title, kind, category, tags, source, bytes, score, scores })),
-    excerpts, proof, trace, confidence, found, mode, vectorAvailable
+    candidates: candidateDocuments.map(({ id, title, kind, category, tags, source, bytes, score, scores, pureRelevance }) => ({ id, title, kind, category, tags, source, bytes, score, scores, pureRelevance })),
+    excerpts, proof, trace, confidence, found, mode, vectorAvailable,
+    adaptive: adaptiveResult.meta
   };
   if (!found) result.message = 'Vault 中没有足够相关的记录，请补充笔记或更换查询词';
   store.recordUsageEvent({
@@ -963,7 +1088,8 @@ async function hybridRetrieve(data, query, projectId, limit = 3, mode = 'hybrid'
       bytesRead,
       bytesAvoided: proof.bytesAvoided,
       found: Boolean(found),
-      mode: mode || 'hybrid'
+      mode: mode || 'hybrid',
+      adaptive: adaptiveResult.meta
     }
   });
   return result;
@@ -977,7 +1103,7 @@ function retrieveIndexedEvidence(data, query, projectId, limit = 3) {
 // [P2-T2] 同步 keyword-only 路径（保留给无法 await 的调用方）
 function retrieveKeywordOnly(data, query, projectId, limit = 3) {
   const kw = retrieveKeywordMode(data, query, projectId, limit);
-  const candidateDocuments = kw.candidateDocuments.slice(0, Math.min(Math.max(Number(limit) || 3, 1), 6));
+  const candidateDocuments = kw.candidateDocuments.slice(0, Math.min(Math.max(Number(limit) || 3, 1), 20));
   const confidence = Math.min(kw.bm25Score, 1);
   const found = candidateDocuments.length > 0 && confidence >= 0.35;
   const terms = kw.terms;
@@ -2330,10 +2456,10 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/retrieve' && method === 'GET') {
     const projectId = resolveCompatProjectId(data, query.project, '/api/retrieve', req);
     const mode = ['keyword', 'vector', 'hybrid'].includes(query.mode) ? query.mode : 'hybrid';
-    const retrieval = await hybridRetrieve(data, query.q, projectId, query.limit, mode, { source: '/api/retrieve' });
-    recordRetrievalEvent(query.q, retrieval.found, retrieval.confidence, projectId); // [P2-T5]
+    const retrieval = await hybridRetrieve(data, query.q, projectId, query.limit, mode, { source: '/api/retrieve', intent: query.intent });
+    recordRetrievalEvent(query.q, retrieval.found, retrieval.confidence, projectId, retrieval.adaptive); // [P2-T5]
     if (retrieval.found) store.recordRetrievalHits({
-      noteIds: (retrieval.candidates || []).slice(0, 6).map(candidate => candidate.id),
+      noteIds: (retrieval.candidates || []).map(candidate => candidate.id),
       chunkIds: (retrieval.excerpts || []).flatMap(excerpt => (excerpt.chunks || []).map(chunk => chunk.id)).filter(Boolean)
     });
     return sendJson(res, 200, { projectId, found: retrieval.found, confidence: retrieval.confidence, ...(retrieval.message ? { message: retrieval.message } : {}), ...retrieval });
@@ -2344,7 +2470,7 @@ const server = http.createServer(async (req, res) => {
     try {
       const body = await parseJsonBody(req);
       const mode = ['keyword', 'vector', 'hybrid'].includes(body.mode) ? body.mode : 'hybrid';
-      const retrieval = await hybridRetrieve(data, body.q, body.projectId, body.limit || 3, mode, { source: '/api/benchmark' });
+      const retrieval = await hybridRetrieve(data, body.q, body.projectId, body.limit, mode, { source: '/api/benchmark', intent: body.intent });
       const run = { id: `proof-${Date.now()}`, projectId: body.projectId || 'personal-vault', query: body.q || '', mode, createdAt: new Date().toISOString(), proof: retrieval.proof, candidates: retrieval.candidates.map(candidate => ({ id: candidate.id, title: candidate.title, score: candidate.score, scores: candidate.scores })) };
       data.proofRuns = [run, ...(data.proofRuns || [])].slice(0, 50);
       saveData(data); // [P3-T1] 走 SQLite 事务
@@ -2375,7 +2501,7 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/ask' && method === 'GET') {
     const projectId = resolveCompatProjectId(data, query.project, '/api/ask', req);
     const mode = ['keyword', 'vector', 'hybrid'].includes(query.mode) ? query.mode : 'hybrid';
-    const retrieval = await hybridRetrieve(data, query.q, projectId, query.limit || 3, mode, { source: '/api/ask' });
+    const retrieval = await hybridRetrieve(data, query.q, projectId, query.limit, mode, { source: '/api/ask', intent: query.intent });
     recordRetrievalEvent(query.q, retrieval.found, retrieval.confidence, projectId);
     const confidence = retrieval.confidence;
     const found = retrieval.found;
@@ -3930,5 +4056,9 @@ module.exports = {
   archiveTriggerCheck,
   runScheduledArchiveQueueMaintenance,
   runSessionSync,
-  getVectorInitializationState: () => ({ ...vectorInitializationState })
+  getVectorInitializationState: () => ({ ...vectorInitializationState }),
+  detectRetrievalIntent,
+  computeAdaptiveCutoff,
+  hybridRetrieve,
+  retrieveKeywordMode
 };

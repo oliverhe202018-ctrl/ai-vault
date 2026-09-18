@@ -565,7 +565,7 @@ function getNotesSummary(requestedProjectId) {
   const notes = conn.prepare(`
     SELECT id, project_id, title, kind, category, tags_json, source, bytes, hash,
            pin, hit_count, last_hit_at, created_at, updated_at, valid_from, valid_until,
-           supersedes_id, kind_tier, merged_to, source_location_json
+           supersedes_id, kind_tier, merged_to, source_location_json, substr(content, 1, 120) AS snippet
     FROM notes
     WHERE project_id=? AND merged_to IS NULL AND COALESCE(supersedes_id,'')=''
     ORDER BY datetime(updated_at) DESC
@@ -590,6 +590,7 @@ function getNotesSummary(requestedProjectId) {
     kindTier: row.kind_tier || 'literature',
     mergedTo: row.merged_to || null,
     sourceLocation: parseJson(row.source_location_json, null),
+    snippet: row.snippet || '',
     contentOmitted: true
   }));
   const categories = conn.prepare('SELECT name FROM categories ORDER BY name').all().map(row => row.name);
