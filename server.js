@@ -663,7 +663,26 @@ function buildVaultIndex(data) {
     const chunks = chunkNote(note);
     const metaTokens = tokenize([note.title, note.kind, note.category, ...normalizeTags(note.tags), sourcePath(note)].join(' '));
     const docLen = chunks.reduce((sum, chunk) => sum + chunk.tokens.length, 0); // [P1-T4] 全部 chunk token 总数
-    return { id: note.id, projectId: note.projectId || 'personal-vault', title: note.title || '无标题', kind: note.kind || '知识', category: note.category || '未分类', tags: normalizeTags(note.tags), source: sourcePath(note), bytes: byteSize(note.content), hash: contentHash(note.content), updatedAt: note.updatedAt, tokens: metaTokens, chunks, docLen };
+    return {
+      id: note.id,
+      projectId: note.projectId || 'personal-vault',
+      title: note.title || '无标题',
+      kind: note.kind || '知识',
+      category: note.category || '未分类',
+      tags: normalizeTags(note.tags),
+      source: sourcePath(note),
+      bytes: byteSize(note.content),
+      hash: contentHash(note.content),
+      updatedAt: note.updatedAt,
+      kindTier: note.kindTier || 'literature',
+      hitCount: Number(note.hitCount || 0),
+      helpfulCount: Number(note.helpfulCount || 0),
+      unhelpfulCount: Number(note.unhelpfulCount || 0),
+      lastFeedbackAt: note.lastFeedbackAt || null,
+      tokens: metaTokens,
+      chunks,
+      docLen
+    };
   });
   const inverted = Object.create(null);
   documents.forEach(document => {
@@ -943,6 +962,82 @@ function multiSignalRerank(candidates, notes, scores, mode = 'hybrid') {
   });
 }
 
+// [EvoX] 构建引用解释性条目 (为何命中 + 凭什么可信)
+function buildCitationItem(doc, query, terms = [], mode = 'hybrid', intent = null) {
+  const reasons = [];
+  const matchedTerms = (terms || []).filter(t => {
+    const s = String(t).toLowerCase();
+    return s.length > 1 && (
+      (doc.title && doc.title.toLowerCase().includes(s)) ||
+      (doc.tokens && doc.tokens.includes(t)) ||
+      (doc.tags && doc.tags.some(tag => tag.toLowerCase().includes(s)))
+    );
+  });
+  if (matchedTerms.length > 0) {
+    const sample = matchedTerms.slice(0, 3).join(', ');
+    reasons.push(`匹配关键词 [${sample}]`);
+  }
+  if (doc.bm25Score && doc.bm25Score > 0.05) {
+    reasons.push(`字词得分 ${(doc.bm25Score).toFixed(2)}`);
+  }
+  if (doc.vectorScore && doc.vectorScore > 0.1) {
+    reasons.push(`语义相似度 ${(doc.vectorScore).toFixed(2)}`);
+  }
+  if (doc.ceScore && doc.ceScore > 0.1) {
+    reasons.push(`精排得分 ${(doc.ceScore).toFixed(2)}`);
+  }
+  if (intent === 'broad') {
+    reasons.push('宽泛探索召回');
+  } else if (intent === 'precise') {
+    reasons.push('精准匹配召回');
+  }
+  const hitReason = reasons.length > 0 ? reasons.join(' 且 ') : `${mode}综合相关度匹配`;
+
+  const tier = doc.kindTier || 'literature';
+  const tierLabels = {
+    permanent: '永久经验',
+    literature: '参考知识',
+    fleeting: '临时记录'
+  };
+  const tierLabel = tierLabels[tier] || '参考知识';
+  const hitCount = Number(doc.hitCount || 0);
+  const helpfulCount = Number(doc.helpfulCount || 0);
+  const unhelpfulCount = Number(doc.unhelpfulCount || 0);
+  const totalFeedback = helpfulCount + unhelpfulCount;
+  const approvalRate = totalFeedback > 0 ? Number(((helpfulCount / totalFeedback) * 100).toFixed(1)) : null;
+
+  let trustSummary = '';
+  if (helpfulCount > 0) {
+    trustSummary = `已验证 · ${approvalRate}%好评 (${helpfulCount}/${totalFeedback}) · 累计复用 ${hitCount} 次`;
+  } else if (tier === 'permanent') {
+    trustSummary = `高信度核心经验 · 累计复用 ${hitCount} 次`;
+  } else if (doc.kind === 'SOP' || doc.kind === '决策') {
+    trustSummary = `权威${doc.kind} · 累计复用 ${hitCount} 次`;
+  } else {
+    trustSummary = `${tierLabel} · 累计复用 ${hitCount} 次`;
+  }
+
+  const trustBadge = {
+    tier,
+    tierLabel,
+    hitCount,
+    helpfulCount,
+    unhelpfulCount,
+    approvalRate,
+    summary: trustSummary
+  };
+
+  return {
+    noteId: doc.id,
+    title: doc.title,
+    kind: doc.kind,
+    kindTier: tier,
+    score: Number((doc.score || 0).toFixed(4)),
+    hitReason,
+    trustBadge
+  };
+}
+
 // [P2-T2] hybridRetrieve：关键词召回 + 向量召回 + RRF 融合 + 多信号重排
 // mode: 'keyword' | 'vector' | 'hybrid'（默认 hybrid）
 async function hybridRetrieve(data, query, projectId, limit, mode = 'hybrid', options = {}) {
@@ -1059,8 +1154,32 @@ async function hybridRetrieve(data, query, projectId, limit, mode = 'hybrid', op
     const matchedChunks = document.chunks.filter(chunk => terms.some(term => chunk.tokens.includes(term)));
     const chunks = (matchedChunks.length ? matchedChunks.slice(0, 3) : (document.vectorScore > 0.5 ? document.chunks.slice(0, 1) : []))
       .map(chunk => ({ id: chunk.id, heading: chunk.heading, text: chunk.text, bytes: chunk.bytes }));
-    return { id: document.id, title: document.title, kind: document.kind, source: document.source, score: document.score, scores: document.scores, chunks, bytesRead: chunks.reduce((sum, chunk) => sum + chunk.bytes, 0) };
+    const citation = buildCitationItem(document, query, terms, mode, options.intent);
+    return {
+      id: document.id,
+      title: document.title,
+      kind: document.kind,
+      kindTier: document.kindTier || 'literature',
+      source: document.source,
+      score: document.score,
+      scores: document.scores,
+      hitReason: citation.hitReason,
+      trustBadge: citation.trustBadge,
+      chunks,
+      bytesRead: chunks.reduce((sum, chunk) => sum + chunk.bytes, 0)
+    };
   }) : [];
+
+  const citationTrace = excerpts.map(excerpt => ({
+    noteId: excerpt.id,
+    title: excerpt.title,
+    kind: excerpt.kind,
+    kindTier: excerpt.kindTier,
+    score: excerpt.score,
+    hitReason: excerpt.hitReason,
+    trustBadge: excerpt.trustBadge,
+    matchedChunks: excerpt.chunks.map(c => c.heading || c.id)
+  }));
 
   const totalBytes = documents.reduce((sum, document) => sum + document.bytes, 0);
   const bytesRead = excerpts.reduce((sum, excerpt) => sum + excerpt.bytesRead, 0);
@@ -1070,7 +1189,7 @@ async function hybridRetrieve(data, query, projectId, limit, mode = 'hybrid', op
     query: query || '',
     index: { generatedAt: index.generatedAt, documents: documents.map(({ id, title, kind, category, tags, source, bytes, hash }) => ({ id, title, kind, category, tags, source, bytes, hash })) },
     candidates: candidateDocuments.map(({ id, title, kind, category, tags, source, bytes, score, scores, pureRelevance }) => ({ id, title, kind, category, tags, source, bytes, score, scores, pureRelevance })),
-    excerpts, proof, trace, confidence, found, mode, vectorAvailable,
+    excerpts, citationTrace, proof, trace, confidence, found, mode, vectorAvailable,
     adaptive: adaptiveResult.meta
   };
   if (!found) result.message = 'Vault 中没有足够相关的记录，请补充笔记或更换查询词';
@@ -3561,6 +3680,87 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 201, { success: true, imported: imported.length, skipped, notes: imported });
     } catch (error) { return sendJson(res, 400, { error: error.message || 'Invalid JSON' }); }
   }
+    // [EvoX] 经验效果反馈接口
+  if (pathname.startsWith('/api/notes/') && pathname.endsWith('/feedback') && method === 'POST') {
+    const id = decodeURIComponent(pathname.slice('/api/notes/'.length, -'/feedback'.length));
+    try {
+      const body = await parseJsonBody(req);
+      const feedback = body.feedback;
+      if (!feedback) return sendJson(res, 400, { error: 'Missing required field: feedback (helpful | unhelpful)' });
+      const meta = {
+        tokenId: authInfo?.id || null,
+        tokenName: authInfo?.name || 'api_caller',
+        reason: body.reason || null
+      };
+      const stats = store.recordNoteFeedback(id, feedback, meta);
+      if (!stats) return sendJson(res, 404, { error: 'Note not found' });
+      return sendJson(res, 200, { success: true, stats });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
+  }
+
+  // [EvoX] 主动提炼 SOP 规则进入 archive_queue 草稿确认队列
+  if (pathname === '/api/notes/distill-sop' && method === 'POST') {
+    try {
+      const body = await parseJsonBody(req);
+      const projectId = resolveProjectId(data, body.projectId ?? body.project_id);
+      const title = body.title ? String(body.title).trim() : '';
+      const context = body.context ? String(body.context).trim() : '';
+      const steps = Array.isArray(body.executionSteps)
+        ? body.executionSteps.map((s, i) => `${i + 1}. ${s}`).join('\n')
+        : (body.executionSteps ? String(body.executionSteps).trim() : '');
+      const pitfalls = Array.isArray(body.pitfalls)
+        ? body.pitfalls.map(p => `- ${p}`).join('\n')
+        : (body.pitfalls ? String(body.pitfalls).trim() : '');
+      const verification = body.verification ? String(body.verification).trim() : '';
+      const rawSummary = body.summary ? String(body.summary).trim() : '';
+
+      if (!title && !rawSummary) {
+        return sendJson(res, 400, { error: 'Missing required title or summary for SOP distillation' });
+      }
+
+      let content = '';
+      if (rawSummary && !steps && !context) {
+        content = rawSummary;
+      } else {
+        const sections = [];
+        if (context) sections.push(`## 适用场景\n${context}`);
+        if (steps) sections.push(`## 标准执行步骤\n${steps}`);
+        if (pitfalls) sections.push(`## 核心禁忌与避坑点\n${pitfalls}`);
+        if (verification) sections.push(`## 验证与验收标准\n${verification}`);
+        content = sections.join('\n\n');
+      }
+
+      const sopTitle = title.startsWith('SOP') || title.startsWith('【SOP】') ? title : `SOP：${title || '通用规则'}`;
+      const suggestedTags = Array.isArray(body.tags) && body.tags.length ? body.tags : ['SOP', '自进化', '经验沉淀'];
+
+      const proposal = {
+        id: `prop-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
+        title: sopTitle,
+        kind: 'SOP',
+        category: body.category || '工程SOP',
+        summary: content,
+        suggestedTags,
+        projectId,
+        source: 'distilled-sop',
+        triggerEvent: 'manual_distill',
+        shouldArchive: true,
+        status: 'pending',
+        createdAt: new Date().toISOString()
+      };
+
+      const result = store.createArchiveProposal(proposal);
+      return sendJson(res, 201, {
+        success: true,
+        message: 'SOP 已提炼并写入归档草稿队列，请在草稿箱中审核确认',
+        proposal: result.proposal || proposal
+      });
+    } catch (err) {
+      return sendJson(res, 500, { error: err.message });
+    }
+  }
+
   // [P3-T4] 跨项目实体共现分析
   if (pathname === '/api/entities/cross-project' && method === 'GET') {
     const minProjects = Math.max(1, Math.min(10, Number(query.minProjects) || 2));
@@ -4060,5 +4260,6 @@ module.exports = {
   detectRetrievalIntent,
   computeAdaptiveCutoff,
   hybridRetrieve,
-  retrieveKeywordMode
+  retrieveKeywordMode,
+  buildCitationItem
 };

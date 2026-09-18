@@ -398,6 +398,18 @@ async function callTool(name, args) {
       return toolResult(text, { success: Boolean(note), reused: Boolean(note && note.reused), note });
     }
     // [P3-T1-fix] handoff 创建/读取
+    if (name === 'record_feedback') {
+      const payload = await apiRequest('POST', `/api/notes/${encodeURIComponent(args.note_id)}/feedback`, {
+        body: {
+          feedback: args.feedback,
+          reason: args.reason || null
+        }
+      });
+      const stats = payload.stats || {};
+      const rateStr = stats.approvalRate !== null ? `${stats.approvalRate}%` : '首次评价';
+      const markdown = `已记录笔记 [${args.note_id}] 的反馈：${args.feedback === 'helpful' ? '👍 有效' : '👎 无效'}。\n当前效果追踪：${rateStr} 好评 (👍 ${stats.helpfulCount} / 👎 ${stats.unhelpfulCount})，累计复用 ${stats.hitCount} 次。`;
+      return toolResult(markdown, payload);
+    }
     if (name === 'create_handoff') {
       const payload = await apiRequest('POST', '/api/handoffs', { body: { projectId: args.project_id, content: args.content } });
       return toolResult(payload.success ? `Handoff created: ${payload.handoff.id} (project: ${payload.handoff.projectId})` : 'Failed to create handoff.', payload);
