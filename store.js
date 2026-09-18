@@ -235,7 +235,10 @@ function migrateSchema(conn = getDb()) {
       queries_json TEXT,
       should_archive INTEGER DEFAULT 0,
       status TEXT DEFAULT 'pending',
-      created_at TEXT NOT NULL
+      created_at TEXT NOT NULL,
+      inferred_project_id TEXT,
+      inferred_confidence TEXT,
+      inferred_reason TEXT
     );
     -- 归档草稿的近似重复候选。仅保存元数据相似度与引用，不保存/修改记忆正文。
     CREATE TABLE IF NOT EXISTS archive_review_candidates (
@@ -399,6 +402,9 @@ function migrateSchema(conn = getDb()) {
   const archiveQueueCols = conn.prepare('PRAGMA table_info(archive_queue)').all().map(c => c.name);
   if (!archiveQueueCols.includes('fingerprint')) execWithRetry('ALTER TABLE archive_queue ADD COLUMN fingerprint TEXT', 'archive_queue.fingerprint');
   if (!archiveQueueCols.includes('superseded_by')) execWithRetry('ALTER TABLE archive_queue ADD COLUMN superseded_by TEXT', 'archive_queue.superseded_by');
+  if (!archiveQueueCols.includes('inferred_project_id')) execWithRetry('ALTER TABLE archive_queue ADD COLUMN inferred_project_id TEXT', 'archive_queue.inferred_project_id');
+  if (!archiveQueueCols.includes('inferred_confidence')) execWithRetry('ALTER TABLE archive_queue ADD COLUMN inferred_confidence TEXT', 'archive_queue.inferred_confidence');
+  if (!archiveQueueCols.includes('inferred_reason')) execWithRetry('ALTER TABLE archive_queue ADD COLUMN inferred_reason TEXT', 'archive_queue.inferred_reason');
   execWithRetry('DROP INDEX IF EXISTS idx_archive_queue_fingerprint', 'drop_legacy_archive_queue_fingerprint_idx');
   try {
     execWithRetry('CREATE UNIQUE INDEX IF NOT EXISTS idx_archive_queue_pending_fingerprint ON archive_queue(project_id, fingerprint) WHERE status = \'pending\' AND fingerprint IS NOT NULL', 'idx_archive_queue_pending_fingerprint');
@@ -1018,7 +1024,10 @@ function rowToArchiveProposal(r) {
     suggestedTags: parseJson(r.suggested_tags_json, []), projectId: r.project_id, source: r.source,
     triggerEvent: r.trigger_event, queries: parseJson(r.queries_json, []),
     shouldArchive: !!r.should_archive, createdAt: r.created_at, status: r.status,
-    fingerprint: r.fingerprint || null, supersededBy: r.superseded_by || null
+    fingerprint: r.fingerprint || null, supersededBy: r.superseded_by || null,
+    inferredProjectId: r.inferred_project_id || null,
+    inferredConfidence: r.inferred_confidence || null,
+    inferredReason: r.inferred_reason || null
   };
 }
 
@@ -1128,7 +1137,10 @@ function archiveProposalParams(proposal) {
     project_id: proposal.projectId || proposal.project_id || null, source: proposal.source,
     trigger_event: proposal.triggerEvent, queries_json: stringifyJson(proposal.queries || []),
     should_archive: proposal.shouldArchive ? 1 : 0, status: proposal.status || 'pending',
-    created_at: proposal.createdAt || new Date().toISOString(), fingerprint: proposal.fingerprint || null
+    created_at: proposal.createdAt || new Date().toISOString(), fingerprint: proposal.fingerprint || null,
+    inferred_project_id: proposal.inferredProjectId || proposal.inferred_project_id || null,
+    inferred_confidence: proposal.inferredConfidence || proposal.inferred_confidence || null,
+    inferred_reason: proposal.inferredReason || proposal.inferred_reason || null
   };
 }
 
@@ -1200,11 +1212,14 @@ function createOrReuseArchiveProposal(proposalData) {
     shouldArchive: proposalData.shouldArchive !== undefined ? Boolean(proposalData.shouldArchive) : true,
     status: proposalStatus,
     createdAt: proposalData.createdAt || new Date().toISOString(),
-    fingerprint: fp
+    fingerprint: fp,
+    inferredProjectId: proposalData.inferredProjectId || proposalData.inferred_project_id || null,
+    inferredConfidence: proposalData.inferredConfidence || proposalData.inferred_confidence || null,
+    inferredReason: proposalData.inferredReason || proposalData.inferred_reason || null
   };
 
-  const insertStmt = conn.prepare(`INSERT INTO archive_queue (id,title,kind,category,summary,suggested_tags_json,project_id,source,trigger_event,queries_json,should_archive,status,created_at,fingerprint)
-    VALUES (@id,@title,@kind,@category,@summary,@suggested_tags_json,@project_id,@source,@trigger_event,@queries_json,@should_archive,@status,@created_at,@fingerprint)`);
+  const insertStmt = conn.prepare(`INSERT INTO archive_queue (id,title,kind,category,summary,suggested_tags_json,project_id,source,trigger_event,queries_json,should_archive,status,created_at,fingerprint,inferred_project_id,inferred_confidence,inferred_reason)
+    VALUES (@id,@title,@kind,@category,@summary,@suggested_tags_json,@project_id,@source,@trigger_event,@queries_json,@should_archive,@status,@created_at,@fingerprint,@inferred_project_id,@inferred_confidence,@inferred_reason)`);
 
   try {
     const tx = conn.transaction(() => insertStmt.run(archiveProposalParams(fullProposal)));

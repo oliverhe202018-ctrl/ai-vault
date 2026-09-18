@@ -19,7 +19,7 @@ const lowValueScan = require('./low-value-scan');
 const freshnessScan = require('./freshness-scan');
 const titleClusterCollapse = require('./title-cluster-collapse');
 const graphCache = require('./graph-cache');
-const { activeProjects, potentialDuplicateProjectPairs, resolveProject } = require('./project-resolver');
+const { activeProjects, potentialDuplicateProjectPairs, resolveProject, inferProposalProject } = require('./project-resolver');
 
 const PORT = process.env.PORT || 3000;
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -515,20 +515,27 @@ async function callConfiguredModel(data, connectionId, messages, options = {}) {
     const id = connectionId || settings.activeConnectionId;
     connId = id;
     const connection = settings.connections.find(item => item.id === id && item.enabled !== false);
-    if (!connection) throw new Error('未配置启用中的大模型连接');
-    modelName = connection.model;
-    if (!connection.model) throw new Error('请先从上游选择或手动填写模型名称');
+    if (!connection && !options.overrideBaseUrl) throw new Error('未配置启用中的大模型连接');
+    const targetBaseUrl = options.overrideBaseUrl || connection?.baseUrl;
+    if (!targetBaseUrl) throw new Error('未配置 API Base URL');
+    modelName = (options.overrideModel !== undefined) ? options.overrideModel : connection?.model;
+    if (!modelName) throw new Error('请先从上游选择或手动填写模型名称');
     const secrets = loadSecrets();
-    const apiKey = secrets.apiKeys?.[connection.id];
+    const apiKey = options.overrideApiKey || (connection?.id ? secrets.apiKeys?.[connection.id] : null);
     if (!apiKey) throw new Error('该模型连接尚未保存 API Key');
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 45000);
     try {
-      const response = await fetch(modelEndpoint(connection.baseUrl), { method: 'POST', signal: controller.signal, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` }, body: JSON.stringify({ model: connection.model, messages, temperature: options.temperature ?? 0.2, max_tokens: options.maxTokens ?? 800, response_format: options.json ? { type: 'json_object' } : undefined }) });
+      const response = await fetch(modelEndpoint(targetBaseUrl), { method: 'POST', signal: controller.signal, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` }, body: JSON.stringify({ model: modelName, messages, temperature: options.temperature ?? 0.2, max_tokens: options.maxTokens ?? 800, response_format: options.json ? { type: 'json_object' } : undefined }) });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.error?.message || `模型请求失败（${response.status}）`);
-      const content = payload.choices?.[0]?.message?.content;
-      if (!content) throw new Error('模型没有返回可用内容');
+      if (!response.ok) {
+        const upstreamMsg = payload.error?.message || (typeof payload.error === 'string' ? payload.error : null) || payload.message;
+        throw new Error(upstreamMsg || `模型请求失败（HTTP ${response.status}）`);
+      }
+      const rawContent = payload.choices?.[0]?.message?.content ?? payload.choices?.[0]?.message?.reasoning_content;
+      if (rawContent === undefined || rawContent === null || (typeof rawContent === 'string' && !rawContent.trim() && !payload.choices?.[0]?.message?.reasoning_content)) {
+        throw new Error('模型没有返回可用内容');
+      }
       const providerUsage = payload.usage || {};
       tokenUsage = {
         inputTokens: Number(providerUsage.prompt_tokens ?? providerUsage.input_tokens) || 0,
@@ -537,7 +544,8 @@ async function callConfiguredModel(data, connectionId, messages, options = {}) {
       };
       if (!tokenUsage.totalTokens) tokenUsage.totalTokens = tokenUsage.inputTokens + tokenUsage.outputTokens;
       callSuccess = true;
-      return { connection: publicModelConnection(connection, secrets), content: typeof content === 'string' ? content : JSON.stringify(content) };
+      const effectiveConn = connection || { id: connId, name: '临时测试', baseUrl: targetBaseUrl, model: modelName, enabled: true };
+      return { connection: publicModelConnection(effectiveConn, secrets), content: typeof rawContent === 'string' ? rawContent : JSON.stringify(rawContent), durationMs: Date.now() - startTime };
     } finally { clearTimeout(timer); }
   } catch (err) {
     callError = err;
@@ -2838,7 +2846,21 @@ const server = http.createServer(async (req, res) => {
       if (rawProject) {
         projectId = resolveProjectId(data, rawProject);
       }
-      const result = store.createOrReuseArchiveProposal({ ...body, projectId });
+      let inferred = null;
+      if (!projectId) {
+        try {
+          inferred = inferProposalProject(data, body);
+        } catch (inferErr) {
+          console.warn('[AI Vault] proposal project inference error:', inferErr.message);
+        }
+      }
+      const result = store.createOrReuseArchiveProposal({
+        ...body,
+        projectId,
+        inferredProjectId: inferred ? inferred.projectId : null,
+        inferredConfidence: inferred ? inferred.confidence : null,
+        inferredReason: inferred ? inferred.reason : null
+      });
       return sendJson(res, result.created ? 201 : 200, {
         success: true,
         created: result.created,
@@ -3065,8 +3087,20 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/model-config/test' && method === 'POST') {
     try {
       const body = await parseJsonBody(req);
-      const result = await callConfiguredModel(data, body.connectionId, [{ role: 'user', content: 'Reply with exactly: AI Vault connection OK' }], { source: '/api/model-config/test', maxTokens: 24, temperature: 0 });
-      return sendJson(res, 200, { success: true, connection: result.connection, reply: result.content.slice(0, 240) });
+      const result = await callConfiguredModel(data, body.connectionId, [{ role: 'user', content: 'Reply with exactly: ok' }], {
+        source: body.model ? '/api/model-config/test-model' : '/api/model-config/test',
+        maxTokens: 48,
+        temperature: 0,
+        overrideModel: body.model !== undefined ? String(body.model).trim() : undefined,
+        overrideBaseUrl: body.baseUrl ? String(body.baseUrl).trim() : undefined,
+        overrideApiKey: body.apiKey ? String(body.apiKey).trim() : undefined
+      });
+      return sendJson(res, 200, {
+        success: true,
+        connection: result.connection,
+        reply: (result.content || '').trim().slice(0, 240),
+        durationMs: result.durationMs
+      });
     } catch (error) { return sendJson(res, 400, { error: error.message || '连接测试失败' }); }
   }
   if (pathname === '/api/model-config/models' && method === 'POST') {

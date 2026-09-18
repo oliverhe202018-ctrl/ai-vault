@@ -96,4 +96,46 @@ async function run(options = {}) {
 
   await assert.rejects(() => run({ candidates: [candidate(1)], fetchImpl: () => new Promise(() => {}), timeoutMs: 20, slowAfterMs: 5 }), /上传超时/);
   console.log('PASS client upload times out instead of waiting indefinitely');
+
+  // Test controlled concurrent reading and decoupled onSuccess
+  let concurrentReads = 0;
+  let maxConcurrentReads = 0;
+  const fakeCandidates = Array.from({ length: 12 }, (_, i) => ({
+    relativePath: `file-${i}.txt`,
+    bytes: 10,
+    file: {
+      size: 10,
+      lastModified: 1700000000000,
+      async text() {
+        concurrentReads++;
+        maxConcurrentReads = Math.max(maxConcurrentReads, concurrentReads);
+        await new Promise(r => setTimeout(r, 10));
+        concurrentReads--;
+        return `content-${i}`;
+      }
+    }
+  }));
+
+  let onSuccessFinished = false;
+  const concurrentResult = await uploadClientLocal({
+    candidates: fakeCandidates,
+    filter: {
+      isArchivableFile: () => true,
+      extensionFor: () => 'txt'
+    },
+    concurrency: 4,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ imported: 12, project: { id: 'test-p', name: 'Test' } })
+    }),
+    onSuccess: async () => {
+      await new Promise(r => setTimeout(r, 50));
+      onSuccessFinished = true;
+    }
+  });
+  assert.equal(concurrentResult.imported, 12, 'imports 12 files');
+  assert.ok(maxConcurrentReads >= 2 && maxConcurrentReads <= 4, `reads run concurrently with pool max ${maxConcurrentReads}`);
+  assert.equal(onSuccessFinished, false, 'uploadClientLocal returns without blocking on async onSuccess when waitForSuccess=false');
+  console.log('PASS client upload reads concurrently and decouples async onSuccess');
 })().catch(error => { console.error(error.stack || error); process.exitCode = 1; });
