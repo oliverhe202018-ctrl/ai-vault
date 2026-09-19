@@ -61,3 +61,47 @@
 - **背景**: 在此前关于 `#3`（`prop-1785870001205-b30e22`）的文字汇报中，曾出现将其初始打分误记为 `Sanya-project (High/65/10)` 的记录。
 - **真实代码溯源结论**: 经可复现独立验证脚本 `scripts/verify-exact-scores.js` 严格对照，`#3` 在旧版 Bug 代码直读 SQLite 原始行（未解析 suggested_tags_json）时的真实分数为 **Sanya-project 60 分 vs ai-trader 52 分（Margin: 8）**。
 - **“65分”的真实来源**: 真实分数为 65 分的是 `#5`（`prop-1785948786265-b1fa00`）在解析标签后的打分（`city-lord` 65 分 vs `ai-trader` 65 分，Margin: 0）。此前汇总文档在整理表格时将 `#5` 的 65 分误贴到了 `#3` 的位置，现已全面完成原生脚本输出比对与更正。
+
+
+---
+
+## 待办七：全库正式笔记（4,161 条）项目归属重推断建议清单审计 [BACKLOG-NOTES-SCAN-20260919]
+
+- **扫描执行时间戳**：`2026-09-19T09:35:00+08:00`
+- **执行方法**：严格采用留一法（Leave-One-Out, LOO）画像隔离技术，基于排除笔记自身后的全库样本动态维护各项目技术标签集与关键词空间，直接调用 `project-resolver.js` 官方原生打分引擎（严格锁定 `highThreshold=20, highMargin=8, medThreshold=14, medMargin=4`，绝不事后调参）。
+- **数据库无害性自证**：
+  - 扫描前 SHA256：`04DD12163CA6456C74BEEF776778AE4349C77AAF250008D74C504DB8D084F04B`
+  - 扫描后 SHA256：`04DD12163CA6456C74BEEF776778AE4349C77AAF250008D74C504DB8D084F04B`
+  - 校验结果：字节级完全一致（只读扫描，未发生任何 `UPDATE` / `INSERT`）。
+- **全库统计分布**：
+  - 扫描笔记总数：**4,161 条**
+  - 当前归属与算法推断一致：**4,128 条 (99.21%)**
+  - 不一致总数：**33 条 (0.79%)**
+    - **High 置信度不一致**：**28 条**（全部为历史 Trae 会话记忆或早期架构决策，因多项目隔离建立前默认兜底被写入 `personal-vault`，包括 15 条 `personal-vault -> city-lord` 与 13 条 `personal-vault -> ai-trader`）
+    - **Medium 置信度不一致**：**4 条**（仅作弱提示，不建议自动采纳）
+    - **Low/None 置信度不一致**：**1 条**（证据不足，建议维持原状）
+- **交付产物文件**（位于工作区根目录）：
+  - `notes_full_scan.json` (2.66 MB, 4161 条全量结果)
+  - `mismatch_high_confidence.json` (19.3 KB, 28 条高置信度待审清单)
+  - `mismatch_medium_confidence.json` (3.0 KB, 4 条中置信度参考清单)
+  - `mismatch_low_or_none.json` (556 B, 1 条低置信度清单)
+  - `sample_high_confidence_mismatches.json` (6.9 KB, 随机抽样自证 10 条，种子 20260919)
+  - `scripts/scan-notes-project-mismatches.js` (5.5 KB, 完整扫描脚本源码)
+- **状态声明**：**待人工逐条审核确认后再执行修正，当前仅为建议清单，数据库未发生任何变更**。
+
+
+### 批次修正执行状态记录（2026-09-19）
+- **批次 1 (15 条 -> city-lord)**：已按批准执行完毕。
+  - 备份文件：backups/vault_pre_mismatch_fix_20260919.db (SHA256: 04DD12163CA6456C74BEEF776778AE4349C77AAF250008D74C504DB8D084F04B)
+  - 影响行数：notes 表 15 行，chunks 表 150 行
+  - 审计留痕：audit_log id 1183 (manual_project_fix_batch1)
+  - city-lord 笔记总数：48 -> 63
+  - 执行后哈希：3A3855FA4F1CBDAD8B9C846D93A5AB6D80A378A735E20E068F5EC4D8CFE83C5F
+- **批次 2 (13 条 -> ai-trader)**：已按批准执行完毕。
+  - 备份文件：backups/vault_pre_mismatch_fix_batch2_20260919.db (SHA256: 3A3855FA4F1CBDAD8B9C846D93A5AB6D80A378A735E20E068F5EC4D8CFE83C5F)
+  - 影响行数：notes 表 13 行，chunks 表 200 行
+  - 审计留痕：audit_log id 1184 (manual_project_fix_batch2)
+  - ai-trader 笔记总数：107 -> 120
+  - 执行后哈希：DFEDC61B715D1C199102B66EB03C5DB783619E6011EA9D1285201D6CF30DEAEE
+- **回滚保障**：统一回滚脚本 scripts/rollback-batch-fix.sql 已支持对 Batch 1 和 Batch 2 分别或联合回滚。
+- **关联数据支持**：已输出 chunks_verification_detail.json，提供 28 条笔记各自分块分布的原生统计。
