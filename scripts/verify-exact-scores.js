@@ -255,8 +255,8 @@ console.log('STARTING TRACE FOR #3 and #5...');
 
 // db.close();
 
-runAnalysisForProposal('#6', 'prop-1785871801206-64230b');
-runAnalysisForProposal('#8', 'prop-1785873601440-11304f');
-runAnalysisForProposal('#10', 'prop-1785874233022-9a571c');
+runAnalysisForProposal('#6', 'prop-1785951179324-5d2a3c');
+runAnalysisForProposal('#8', 'prop-1785956716996-20c70a');
+runAnalysisForProposal('#10', 'prop-1785961458127-809dee');
 
 db.close();
