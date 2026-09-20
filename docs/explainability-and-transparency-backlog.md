@@ -132,7 +132,7 @@
     - 问题定位：`store.js:516` 原有查询 `ORDER BY datetime(updated_at) DESC` 因函数包装无法命中索引，执行计划显示 `SCAN notes` + `USE TEMP B-TREE FOR ORDER BY`，在全表构建磁盘临时排序文件。
     - 优化实施：确认 `updated_at` 为规范 ISO8601 字符串，改写为直接按字段排序 `ORDER BY updated_at DESC`。
     - 查询计划验证：`EXPLAIN QUERY PLAN` 证实优化后直接变为 `SCAN notes USING INDEX idx_notes_updated`，彻底消除临时 B-TREE 文件排序。
-    - 索引结构完备：生产库增设 `CREATE INDEX IF NOT EXISTS idx_notes_updated_at ON notes(updated_at DESC)`，复用空闲页分配，库体物理体积增量为 0 字节。
+    - 索引溯源与冗余清理：经历史排查，`idx_notes_updated ON notes(updated_at DESC)` 早在 Phase 3 初始建表（commit `9db1f8a` / `store.js:186`）时即已定义，本次性能与消除全表临时排序的核心收益完全来自去除 `datetime()` 包装直接命中该原生索引；此前依指令创建的重复索引 `idx_notes_updated_at` 已执行 `DROP INDEX` 彻底清理，避免冗余维护开销。
     - 压测实效：
       - 单查询压测（5 次平均）：从 799.41 ms 降至 702.35 ms，查询提速 12.1%。
       - 服务热重启到健康就绪耗时（3 次平均）：从 7002 ms 缩短至 6477 ms，启动提速 7.5%。
