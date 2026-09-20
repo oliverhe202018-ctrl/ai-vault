@@ -513,7 +513,7 @@ function loadData() {
   const conn = getDb();
   const projects = conn.prepare('SELECT * FROM projects ORDER BY created_at').all()
     .map(rowToProject);
-  const notes = conn.prepare('SELECT * FROM notes ORDER BY datetime(updated_at) DESC').all()
+  const notes = conn.prepare('SELECT * FROM notes ORDER BY updated_at DESC').all()
     .map(rowToNote);
   const categories = conn.prepare('SELECT name FROM categories ORDER BY name').all().map(r => r.name);
   const proofRuns = conn.prepare('SELECT * FROM proof_runs ORDER BY datetime(created_at) DESC LIMIT 100').all()
