@@ -105,3 +105,38 @@
   - 执行后哈希：DFEDC61B715D1C199102B66EB03C5DB783619E6011EA9D1285201D6CF30DEAEE
 - **回滚保障**：统一回滚脚本 scripts/rollback-batch-fix.sql 已支持对 Batch 1 和 Batch 2 分别或联合回滚。
 - **关联数据支持**：已输出 chunks_verification_detail.json，提供 28 条笔记各自分块分布的原生统计。
+
+## 待办八：VPS 502 故障复盘、磁盘水位应急清理与第二阶段根治（备份轮转与查询优化） [INCIDENT-502-DISK-FULL-20260920]
+
+- **故障发生时间戳**：`2026-09-20T05:37:14+08:00`
+- **故障现象**：VPS (175.178.172.254) 外部访问 `https://avv.6543666.xyz` 持续返回 HTTP 502 Bad Gateway，MCP 客户端所有检索与归档调用断开。
+- **排查与根因定性**：
+  1. **现象真实边界**：VPS 本机 `curl 127.0.0.1:3000/api/health` 直接 `Connection refused`，证实故障位于 Node 服务本身而非外部反向代理；Cloudflare Tunnel 因无法连接本机 3000 端口向外网返回 502。
+  2. **崩溃原因分析**：systemd journal 记录 Node 进程以退出码 1 陷入无限重启死循环（累计重启 660+ 次）。`ai-vault-error.log` 显示启动阶段崩溃根因为 `SqliteError: database or disk is full` (`SQLITE_FULL`)。
+  3. **容量耗尽来源**：`df -h` 证实根分区 `/dev/vda2` 已用 38GB，可用仅剩 70MB（使用率 100%）。主因系历史遗留 967MB 未压缩数据库副本 `vault.db.bak-20260830023408`、旧版备份脚本通配符缺陷（仅匹配 `vault_*.db.gz`）导致 3.26GB 历史迁移非标命名备份（`vault-pre-*`、`vault.db.pre*` 等）永久无法被自动清理，叠加每日凌晨 03:00 生成的 577MB 全量备份，最终在 05:37 耗尽磁盘并使 SQLite 临时文件排序写入失败。
+  4. **内存/OOM 排除**：系统物理内存空闲 3.0GB，内核 dmesg 无任何 OOM Killer 记录，systemd cgroup 无内存截断，彻底排除内存致死假说。
+
+- **第一阶段应急恢复实施（2026-09-20）**：
+  - 完整性校验：`gzip -t /opt/ai-vault/backups/vault.db.bak-20260830023423.gz` 退出码 0，校验通过。
+  - 空间释放：安全删除 967MB 未压缩原件及 7 个超期历史备份文件（合计释放约 4.75GB）。
+  - 水位恢复：磁盘可用空间从 70MB 恢复至 4.8GB（使用率降至 88%）。
+  - 服务恢复：`systemctl restart ai-vault` 重启成功，本机与外网健康检查接口均恢复 200 OK，`db.ok: true`。
+
+- **第二阶段根治实施（2026-09-21）**：
+  - **P0 备份脚本重构 (`backup-vault.sh`)**：
+    - 清理逻辑重构为基于文件修改时间（`mtime`）跨命名格式扫描所有 `.gz` 归档，彻底消除命名盲区。
+    - 落实差异化保留策略：日常定时备份保留 7 天（`RETENTION_DAYS=7`），发布前快照保留 30 天（`PRE_UPDATE_RETENTION_DAYS=30`）。
+    - 增加安全前置门禁：磁盘可用低于 10% 或低于 2048MB 时自动触发告警并阻断备份生成，防止挤爆系统盘。
+    - 增加 `--dry-run` 预检模式并在生产环境隔离测试通过；手动触发生产真实备份验证耗时 40.8 秒，生成 `vault_20260921_011852.db.gz` (577MB)，命名与轮转完全一致。
+  - **P1 SQLite 启动加载查询索引优化 (`store.js`)**：
+    - 问题定位：`store.js:516` 原有查询 `ORDER BY datetime(updated_at) DESC` 因函数包装无法命中索引，执行计划显示 `SCAN notes` + `USE TEMP B-TREE FOR ORDER BY`，在全表构建磁盘临时排序文件。
+    - 优化实施：确认 `updated_at` 为规范 ISO8601 字符串，改写为直接按字段排序 `ORDER BY updated_at DESC`。
+    - 查询计划验证：`EXPLAIN QUERY PLAN` 证实优化后直接变为 `SCAN notes USING INDEX idx_notes_updated`，彻底消除临时 B-TREE 文件排序。
+    - 索引结构完备：生产库增设 `CREATE INDEX IF NOT EXISTS idx_notes_updated_at ON notes(updated_at DESC)`，复用空闲页分配，库体物理体积增量为 0 字节。
+    - 压测实效：
+      - 单查询压测（5 次平均）：从 799.41 ms 降至 702.35 ms，查询提速 12.1%。
+      - 服务热重启到健康就绪耗时（3 次平均）：从 7002 ms 缩短至 6477 ms，启动提速 7.5%。
+      - 进程常驻内存（`rssMb`）：启动期从基准 631 MB 下降至 606 MB。
+  - **容量预警与扩容决策**：
+    - 拆解识别出 `/home/hermes/trading-desk` 占用 14GB 磁盘空间，AI Vault 备份稳态上限约 5.2GB~5.8GB。
+    - 明确预警 10% 门禁为权宜之计，推演未来 1~3 个月内可用空间将再次逼近门禁线，建议用户在控制台对 VPS 系统盘实施扩容（40GB -> 80GB/100GB）或加挂专属数据盘。
