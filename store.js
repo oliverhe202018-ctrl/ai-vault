@@ -158,6 +158,10 @@ function migrateSchema(conn = getDb()) {
     const projectSchemaCols = conn.prepare('PRAGMA table_info(projects)').all().map(c => c.name);
     if (!projectSchemaCols.includes('location_json')) execWithRetry('ALTER TABLE projects ADD COLUMN location_json TEXT', 'projects.location_json');
     if (!projectSchemaCols.includes('merged_into')) execWithRetry('ALTER TABLE projects ADD COLUMN merged_into TEXT', 'projects.merged_into');
+    if (!projectSchemaCols.includes('code_index_status')) execWithRetry("ALTER TABLE projects ADD COLUMN code_index_status TEXT DEFAULT 'pending'", 'projects.code_index_status');
+    if (!projectSchemaCols.includes('code_index_last_synced_at')) execWithRetry('ALTER TABLE projects ADD COLUMN code_index_last_synced_at TEXT', 'projects.code_index_last_synced_at');
+    if (!projectSchemaCols.includes('code_index_node_count')) execWithRetry('ALTER TABLE projects ADD COLUMN code_index_node_count INTEGER DEFAULT 0', 'projects.code_index_node_count');
+    if (!projectSchemaCols.includes('code_index_edge_count')) execWithRetry('ALTER TABLE projects ADD COLUMN code_index_edge_count INTEGER DEFAULT 0', 'projects.code_index_edge_count');
     if (!notesSchemaCols.includes('hash')) execWithRetry('ALTER TABLE notes ADD COLUMN hash TEXT', 'notes.hash');
     if (!notesSchemaCols.includes('pin')) execWithRetry('ALTER TABLE notes ADD COLUMN pin INTEGER DEFAULT 0', 'notes.pin');
     if (!notesSchemaCols.includes('hit_count')) execWithRetry('ALTER TABLE notes ADD COLUMN hit_count INTEGER DEFAULT 0', 'notes.hit_count');
@@ -679,7 +683,11 @@ function rowToProject(row) {
     settings: parseJson(row.settings_json, {}),
     location: parseJson(row.location_json, null),
     mergedInto: row.merged_into || null,
-    createdAt: row.created_at
+    createdAt: row.created_at,
+    codeIndexStatus: row.code_index_status || 'pending',
+    codeIndexLastSyncedAt: row.code_index_last_synced_at || null,
+    codeIndexNodeCount: Number(row.code_index_node_count || 0),
+    codeIndexEdgeCount: Number(row.code_index_edge_count || 0)
   };
 }
 function rowToNote(row) {
@@ -2583,8 +2591,21 @@ function recordNoteFeedback(noteId, feedback, meta = {}) {
   };
 }
 
+
+function updateProjectCodeIndexStatus(projectId, { status, nodeCount, edgeCount, syncedAt }, conn = getDb()) {
+  const stmt = conn.prepare(`
+    UPDATE projects 
+    SET code_index_status = ?,
+        code_index_last_synced_at = ?,
+        code_index_node_count = ?,
+        code_index_edge_count = ?
+    WHERE id = ?
+  `);
+  return stmt.run(status, syncedAt, Number(nodeCount || 0), Number(edgeCount || 0), projectId);
+}
+
 module.exports = {
-  recordNoteFeedback,
+  recordNoteFeedback, updateProjectCodeIndexStatus,
   DATA_DIR, DB_FILE, SECRETS_FILE, TOKEN_FILE, getDb, migrateSchema, hasVecSupport,
   loadData, getIndexSummary, getNotesSummary, getNoteIssues, getOverviewNoteStats, saveData, saveNote, deleteNote, getNote, mergeNote, findSimilarPermanent, recordRetrievalHits,
   saveLink, clearLinks, deleteLinksForNotes, listLinks,
