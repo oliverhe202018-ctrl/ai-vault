@@ -137,6 +137,26 @@ AI_VAULT_HOST_LABEL=VPS-01
 
 **本地/远程位置标识与远程扫描**：首次启动会生成 `.ai-vault-instance-id`，它必须保留在该机器本地、不得随代码复制或提交；项目身份由该实例 ID 与根路径共同决定。普通启动默认保存在应用仓库根；systemd 严格文件系统保护下，安装器会将它和 `vault-remote-hosts.json` 保存到 `AI_VAULT_DATA_DIR`，避免写入只读应用目录。`vault-remote-hosts.json` 是本实例 VPS SSH 目标、显示名称与白名单根目录的唯一真实来源：所有新会话和运维操作必须先读取它，不得猜测地址或依赖对话记录。若需要从此 VPS 浏览另一台受管主机，在 Web 设置页添加远程主机及白名单根目录。目标需允许 `ssh <target> sudo bash -s` 无交互执行并提供 `node`，且只能浏览已配置根目录。
 
+### 独立数据盘部署（Linux，可选）
+
+系统盘空间不足时，仅增加数据盘不会自动释放根分区。可以将整个 `/opt/ai-vault` 迁移到独立数据盘，保持应用、数据、日志及备份的绝对路径不变。
+
+1. 用 `lsblk -f`、`findmnt` 核对设备 UUID、现有文件系统及盘内数据；已初始化的盘不要重新格式化。
+2. 停止 `ai-vault` 及其他写入该目录的任务，在新盘保留完整回滚备份（含隐藏文件、权限、数据库及 WAL/SHM）。使用 `rsync -aHAX --numeric-ids` 复制，再用 `rsync -aHAXnc` 校验；服务恢复前完成校验。
+3. 将新盘按 UUID 挂载到 `/opt/ai-vault`；`/etc/fstab` 必须使用绝对挂载路径，移除同一 UUID 的旧挂载项。切勿直接挂到尚未复制的目录上而误以为数据已迁移。
+4. 在 `/etc/systemd/system/ai-vault.service.d/20-data-mount.conf` 配置：
+
+   ```ini
+   [Unit]
+   RequiresMountsFor=/opt/ai-vault
+   ConditionPathIsMountPoint=/opt/ai-vault
+   ```
+
+5. 执行 `findmnt --verify`、`systemctl daemon-reload`，确认挂载设备正确、数据库 `PRAGMA quick_check` 返回 `ok`，再启动服务。验证本机与公网 `/api/health`，并检查服务日志。
+6. 完整备份及复制校验通过后，才可显式移除系统盘上的旧副本以释放空间。新盘上的回滚副本不替代异机备份；验证阶段不必立即重启整个 VPS。
+
+此选项仅影响 Linux 挂载和 systemd 启动依赖；Windows 启动脚本及环境变量无需调整。Windows 迁移也需先停止写入、备份并校验，并同步核对实际数据路径和启动任务。
+
 ### 2.5 配置 systemd 服务
 
 ```bash
