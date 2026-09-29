@@ -1,0 +1,653 @@
+{
+  "stage": "after",
+  "timestamp": "2026-09-29T05:27:34.902Z",
+  "totalNotesInDb": 5185,
+  "expiredInDb": 1892,
+  "queryCount": 10,
+  "totalHits": 53,
+  "totalExpiredHits": 0,
+  "results": [
+    {
+      "id": "Q1",
+      "query": "city-lord 项目架构与决策全景",
+      "projectId": "workspace-3a79b2006565",
+      "intent": "precise",
+      "mode": "hybrid",
+      "durationMs": 4908,
+      "hitCount": 4,
+      "expiredHitCount": 0,
+      "adaptive": {
+        "intent": "precise",
+        "chosenK": 4,
+        "minK": 3,
+        "maxK": 10,
+        "elbowAt": 4,
+        "reason": "elbow_cliff_drop",
+        "retentionRatio": 0.9,
+        "elbowThreshold": 0.02
+      },
+      "hits": [
+        {
+          "id": "note-1785858290961",
+          "title": "[项目背景-核心] city-lord 项目架构与决策全景",
+          "kind": "项目背景",
+          "score": 0.7344,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "note-1785795774009",
+          "title": "[项目背景-核心] city-lord 项目架构与决策全景",
+          "kind": "项目背景",
+          "score": 0.7253,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "note-1786715032517-0bfc8730",
+          "title": "city-lord项目架构与ai vault多项目隔离设计决策",
+          "kind": "决策",
+          "score": 0.7172,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "note-1785795133901",
+          "title": "[项目背景-核心] city-lord 项目架构与决策全景",
+          "kind": "项目背景",
+          "score": 0.7168,
+          "validUntil": null,
+          "isExpired": false
+        }
+      ]
+    },
+    {
+      "id": "Q2",
+      "query": "by 项目架构与决策全景",
+      "projectId": "workspace-6ebdb4125c4d",
+      "intent": "precise",
+      "mode": "hybrid",
+      "durationMs": 181,
+      "hitCount": 3,
+      "expiredHitCount": 0,
+      "adaptive": {
+        "intent": "precise",
+        "chosenK": 3,
+        "minK": 3,
+        "maxK": 10,
+        "elbowAt": 3,
+        "reason": "elbow_cliff_drop",
+        "retentionRatio": 0.9,
+        "elbowThreshold": 0.02
+      },
+      "hits": [
+        {
+          "id": "note-1785854844805",
+          "title": "[项目背景-核心] by 项目架构与决策全景",
+          "kind": "项目背景",
+          "score": 0.7344,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "archive-1785940548783-2",
+          "title": "by · README.md",
+          "kind": "项目背景",
+          "score": 0.7329,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "archive-1785940548784-10",
+          "title": "by · .trae/rules/project_rules.md",
+          "kind": "知识",
+          "score": 0.7309,
+          "validUntil": null,
+          "isExpired": false
+        }
+      ]
+    },
+    {
+      "id": "Q3",
+      "query": "WWTP 平台架构与部署关键技术决策",
+      "projectId": "personal-vault",
+      "intent": "precise",
+      "mode": "hybrid",
+      "durationMs": 132,
+      "hitCount": 0,
+      "expiredHitCount": 0,
+      "adaptive": {
+        "intent": "precise",
+        "chosenK": 0,
+        "minK": 3,
+        "maxK": 10,
+        "elbowAt": null,
+        "reason": "candidates_le_min_k",
+        "retentionRatio": 0.9,
+        "elbowThreshold": 0.02
+      },
+      "hits": []
+    },
+    {
+      "id": "Q4",
+      "query": "SOP：DSH Web UI 开机自启动配置与后台部署",
+      "projectId": "personal-vault",
+      "intent": "precise",
+      "mode": "hybrid",
+      "durationMs": 140,
+      "hitCount": 0,
+      "expiredHitCount": 0,
+      "adaptive": {
+        "intent": "precise",
+        "chosenK": 0,
+        "minK": 3,
+        "maxK": 10,
+        "elbowAt": null,
+        "reason": "candidates_le_min_k",
+        "retentionRatio": 0.9,
+        "elbowThreshold": 0.02
+      },
+      "hits": []
+    },
+    {
+      "id": "Q5",
+      "query": "OAuth token 校验",
+      "projectId": "personal-vault",
+      "intent": "precise",
+      "mode": "hybrid",
+      "durationMs": 115,
+      "hitCount": 8,
+      "expiredHitCount": 0,
+      "adaptive": {
+        "intent": "precise",
+        "chosenK": 8,
+        "minK": 3,
+        "maxK": 10,
+        "elbowAt": 8,
+        "reason": "retention_ratio_drop",
+        "retentionRatio": 0.9,
+        "elbowThreshold": 0.02
+      },
+      "hits": [
+        {
+          "id": "session-1787014139944-29",
+          "title": "会话 · codex · codex_b75595a7f9bd__rollout-2026-07-14T22-23-42-019f6103-0a66-70f0-9d24-49569dad",
+          "kind": "研究",
+          "score": 0.7413,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "session-1786894372060-29",
+          "title": "会话 · codex · codex_b75595a7f9bd__rollout-2026-07-14T22-23-42-019f6103-0a66-70f0-9d24-49569dad",
+          "kind": "研究",
+          "score": 0.7304,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "session-1786804877097-29",
+          "title": "会话 · codex · codex_b75595a7f9bd__rollout-2026-07-14T22-23-42-019f6103-0a66-70f0-9d24-49569dad",
+          "kind": "研究",
+          "score": 0.7211,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "session-1787014778583-117",
+          "title": "会话 · trae · trae_3cc58c9e51a4__Trae · projects · session_memory_6a52da7b083486833d966c85",
+          "kind": "研究",
+          "score": 0.7159,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "session-1787014362057-64",
+          "title": "会话 · hermes · hermes_a26e96fb8d37__Hermes · 20260616_214616_6c83cd",
+          "kind": "研究",
+          "score": 0.708,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "session-1787014291544-51",
+          "title": "会话 · hermes · hermes_5b193a23bc20__Hermes · 20260616_180341_8d7c6b",
+          "kind": "研究",
+          "score": 0.7003,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "session-1787014277597-49",
+          "title": "会话 · hermes · hermes_4881ecbfd354__Hermes · 20260618_123922_a58be9",
+          "kind": "研究",
+          "score": 0.6928,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "session-1786894950278-117",
+          "title": "会话 · trae · trae_3cc58c9e51a4__Trae · projects · session_memory_6a52da7b083486833d966c85",
+          "kind": "研究",
+          "score": 0.6834,
+          "validUntil": null,
+          "isExpired": false
+        }
+      ]
+    },
+    {
+      "id": "Q6",
+      "query": "city-lord 核心架构与功能设计",
+      "projectId": "workspace-3a79b2006565",
+      "intent": "broad",
+      "mode": "hybrid",
+      "durationMs": 116,
+      "hitCount": 8,
+      "expiredHitCount": 0,
+      "adaptive": {
+        "intent": "broad",
+        "chosenK": 8,
+        "minK": 6,
+        "maxK": 10,
+        "elbowAt": 8,
+        "reason": "retention_ratio_drop",
+        "retentionRatio": 0.9,
+        "elbowThreshold": 0.02
+      },
+      "hits": [
+        {
+          "id": "note-1785858290961",
+          "title": "[项目背景-核心] city-lord 项目架构与决策全景",
+          "kind": "项目背景",
+          "score": 0.7344,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "note-1785795774009",
+          "title": "[项目背景-核心] city-lord 项目架构与决策全景",
+          "kind": "项目背景",
+          "score": 0.7253,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "note-1786715032517-0bfc8730",
+          "title": "city-lord项目架构与ai vault多项目隔离设计决策",
+          "kind": "决策",
+          "score": 0.7172,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "note-1785795133901",
+          "title": "[项目背景-核心] city-lord 项目架构与决策全景",
+          "kind": "项目背景",
+          "score": 0.7168,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "note-1786715026563-2ab5cc37",
+          "title": "会话归档 · [项目背景-核心] city-lord 项目架构与决策全景 背景笔记当前完整内容",
+          "kind": "知识",
+          "score": 0.7055,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "archive-1785940548897-24",
+          "title": "city-lord · AGENTS.md",
+          "kind": "知识",
+          "score": 0.6986,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "archive-1785940548897-21",
+          "title": "city-lord · .trae/rules/project_rules.md",
+          "kind": "知识",
+          "score": 0.6912,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "archive-1785940548895-4",
+          "title": "city-lord · ARCHITECTURE_MIGRATION_LOG.md",
+          "kind": "研究",
+          "score": 0.6904,
+          "validUntil": null,
+          "isExpired": false
+        }
+      ]
+    },
+    {
+      "id": "Q7",
+      "query": "AI Vault 系统设计与演进历史",
+      "projectId": "personal-vault",
+      "intent": "broad",
+      "mode": "hybrid",
+      "durationMs": 118,
+      "hitCount": 7,
+      "expiredHitCount": 0,
+      "adaptive": {
+        "intent": "broad",
+        "chosenK": 7,
+        "minK": 6,
+        "maxK": 10,
+        "elbowAt": 7,
+        "reason": "elbow_cliff_drop",
+        "retentionRatio": 0.9,
+        "elbowThreshold": 0.02
+      },
+      "hits": [
+        {
+          "id": "note-1786714421454-04ada95e",
+          "title": "AI Vault 系统架构设计与关键修复决策",
+          "kind": "决策",
+          "score": 0.7417,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "moc-msvk6a6v-1kuidz",
+          "title": "MOC · personal-vault",
+          "kind": "知识",
+          "score": 0.7323,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "note-1786714421457-7745685b",
+          "title": "AI Vault 系统健康检查与归档机制设计",
+          "kind": "SOP",
+          "score": 0.7186,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "note-1786714421461-f1719a43",
+          "title": "AI Vault 系统架构与 FRP 运维配置经验",
+          "kind": "知识",
+          "score": 0.7137,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "note-1786714421457-87d2aeef",
+          "title": "AI Vault 系统架构与API设计规范",
+          "kind": "项目背景",
+          "score": 0.708,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "note-1786714421455-de7038fa",
+          "title": "AI Vault 系统架构决策与修复记录",
+          "kind": "决策",
+          "score": 0.702,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "note-1786714421456-e8580644",
+          "title": "AI Vault 系统架构与问题修复记录",
+          "kind": "项目背景",
+          "score": 0.7003,
+          "validUntil": null,
+          "isExpired": false
+        }
+      ]
+    },
+    {
+      "id": "Q8",
+      "query": "WWTP 系统通知与报表部署",
+      "projectId": "workspace-298cae6fea9c",
+      "intent": "broad",
+      "mode": "hybrid",
+      "durationMs": 130,
+      "hitCount": 7,
+      "expiredHitCount": 0,
+      "adaptive": {
+        "intent": "broad",
+        "chosenK": 7,
+        "minK": 6,
+        "maxK": 10,
+        "elbowAt": 7,
+        "reason": "elbow_cliff_drop",
+        "retentionRatio": 0.9,
+        "elbowThreshold": 0.02
+      },
+      "hits": [
+        {
+          "id": "note-1786410981409",
+          "title": "WWTP AI Copilot - 界面与信息架构优化 (HeaderStatusBar, 8大导航, 异常处理工作流)",
+          "kind": "决策",
+          "score": 0.7391,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "note-1785963785895-0",
+          "title": "汇总污水处理厂AI自动化运行系统从项目构思、可行性分析、技术架构设计、融资准备、MVP开发到代码审查的完整记录。核心模块含异常监测、曝气节能、模型微调、专业问答",
+          "kind": "项目背景",
+          "score": 0.7352,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "note-1786410970971",
+          "title": "WWTP AI Copilot - Plant Profile（厂型配置）与差异化规则入口",
+          "kind": "决策",
+          "score": 0.7306,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "note-1786410961634",
+          "title": "WWTP AI Copilot - 一对一问答历史记录与多轮搜索 (Conversations Module)",
+          "kind": "SOP",
+          "score": 0.7159,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "note-1786410960510",
+          "title": "WWTP AI Copilot - 现场观察模块 (Observation Module) 架构与闭环实现",
+          "kind": "SOP",
+          "score": 0.708,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "archive-1785963406237-2",
+          "title": "wwtp-ai-copilot · README.md",
+          "kind": "项目背景",
+          "score": 0.7018,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "note-1786070025115",
+          "title": "WWTP AI Copilot - 现场观察模块 (Observation Module) 架构与闭环实现",
+          "kind": "SOP",
+          "score": 0.6976,
+          "validUntil": null,
+          "isExpired": false
+        }
+      ]
+    },
+    {
+      "id": "Q9",
+      "query": "会话同步与会话归档处理",
+      "projectId": "personal-vault",
+      "intent": "broad",
+      "mode": "hybrid",
+      "durationMs": 126,
+      "hitCount": 8,
+      "expiredHitCount": 0,
+      "adaptive": {
+        "intent": "broad",
+        "chosenK": 8,
+        "minK": 6,
+        "maxK": 10,
+        "elbowAt": 8,
+        "reason": "retention_ratio_drop",
+        "retentionRatio": 0.9,
+        "elbowThreshold": 0.02
+      },
+      "hits": [
+        {
+          "id": "session-1787014437589-73",
+          "title": "会话 · hermes · hermes_c2fd89d76632__Hermes · 20260703_135502_c8b31a",
+          "kind": "研究",
+          "score": 0.7413,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "session-1786805215325-73",
+          "title": "会话 · hermes · hermes_c2fd89d76632__Hermes · 20260703_135502_c8b31a",
+          "kind": "研究",
+          "score": 0.7295,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "session-1786804655411-3",
+          "title": "会话 · codex · codex_1dbcf24a5376__rollout-2026-07-21T04-34-49-019f813c-f824-7540-a984-5b130688",
+          "kind": "研究",
+          "score": 0.7211,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "session-1787014341586-60",
+          "title": "会话 · hermes · hermes_98433c545646__Hermes · 20260702_215747_9a36ed",
+          "kind": "研究",
+          "score": 0.7159,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "session-1787014206824-39",
+          "title": "会话 · hermes · hermes_1466d86536d7__Hermes · 20260625_181242_febdb6",
+          "kind": "研究",
+          "score": 0.708,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "session-1786894693371-73",
+          "title": "会话 · hermes · hermes_c2fd89d76632__Hermes · 20260703_135502_c8b31a",
+          "kind": "研究",
+          "score": 0.6981,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "session-1787014543574-88",
+          "title": "会话 · hermes · hermes_eba9508ed454__Hermes · 20260626_021144_7b85bb",
+          "kind": "研究",
+          "score": 0.6928,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "session-1787014355484-63",
+          "title": "会话 · hermes · hermes_a13a794648c5__Hermes · 20260616_111705_316889",
+          "kind": "研究",
+          "score": 0.6856,
+          "validUntil": null,
+          "isExpired": false
+        }
+      ]
+    },
+    {
+      "id": "Q10",
+      "query": "Onboarding遇到疑似真实交易处理流程",
+      "projectId": "personal-vault",
+      "intent": "broad",
+      "mode": "hybrid",
+      "durationMs": 117,
+      "hitCount": 8,
+      "expiredHitCount": 0,
+      "adaptive": {
+        "intent": "broad",
+        "chosenK": 8,
+        "minK": 6,
+        "maxK": 10,
+        "elbowAt": 8,
+        "reason": "retention_ratio_drop",
+        "retentionRatio": 0.9,
+        "elbowThreshold": 0.02
+      },
+      "hits": [
+        {
+          "id": "note-1785860270238",
+          "title": "[SOP] Onboarding遇到疑似真实交易/资金/敏感操作代码时的处理流程",
+          "kind": "SOP",
+          "score": 0.7371,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "note-1786714569635-a1553781",
+          "title": "onboarding敏感操作处理流程与安全加固时间线",
+          "kind": "SOP",
+          "score": 0.7352,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "note-1786714569634-8a4d7112",
+          "title": "Onboarding敏感操作代码处理流程",
+          "kind": "SOP",
+          "score": 0.7268,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "note-1786714569635-d9e46cd4",
+          "title": "onboarding敏感操作代码处理流程及安全加固时间线",
+          "kind": "SOP",
+          "score": 0.7186,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "session-1787014578159-92",
+          "title": "会话 · trae · trae_04d8be5e6c35__Trae · projects · session_memory_6a61af1a4c73fba312f58621",
+          "kind": "研究",
+          "score": 0.708,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "session-1786894779944-92",
+          "title": "会话 · trae · trae_04d8be5e6c35__Trae · projects · session_memory_6a61af1a4c73fba312f58621",
+          "kind": "研究",
+          "score": 0.6981,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "session-1786805328355-92",
+          "title": "会话 · trae · trae_04d8be5e6c35__Trae · projects · session_memory_6a61af1a4c73fba312f58621",
+          "kind": "研究",
+          "score": 0.6898,
+          "validUntil": null,
+          "isExpired": false
+        },
+        {
+          "id": "note-1786714569636-7cb1df94",
+          "title": "Onboarding敏感操作处理SOP及安全加固记录",
+          "kind": "SOP",
+          "score": 0.6882,
+          "validUntil": null,
+          "isExpired": false
+        }
+      ]
+    }
+  ]
+}

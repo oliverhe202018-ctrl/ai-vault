@@ -649,10 +649,20 @@ function chunkNote(note) {
   return chunks;
 }
 
+function isNoteActive(note, nowIso = new Date().toISOString()) {
+  const until = note.validUntil || note.valid_until;
+  if (!until) return true;
+  return until > nowIso;
+}
+
 // 速览历史用于 UI 回顾，不应和当前结论一起进入 RAG。每个项目只保留最新的自动生成版本。
-function retrievalIndexNotes(notes) {
+// [2A] 默认排除已失效（valid_until <= now）的笔记；支持 options.includeExpired=true 保留
+function retrievalIndexNotes(notes, options = {}) {
+  const includeExpired = options?.includeExpired === true;
+  const nowIso = options?.nowIso || new Date().toISOString();
   const latestDigestByProject = new Map();
-  notes.forEach(note => {
+  const candidates = includeExpired ? notes : notes.filter(note => isNoteActive(note, nowIso));
+  candidates.forEach(note => {
     if (note.kind !== 'project-digest' || note.source !== 'project-digest-generated') return;
     const projectId = note.projectId || 'personal-vault';
     const current = latestDigestByProject.get(projectId);
@@ -660,15 +670,15 @@ function retrievalIndexNotes(notes) {
     const candidateKey = `${note.createdAt || note.updatedAt || ''}:${note.id}`;
     if (!current || candidateKey > currentKey) latestDigestByProject.set(projectId, note);
   });
-  return notes.filter(note => {
+  return candidates.filter(note => {
     if (note.kind !== 'project-digest' || note.source !== 'project-digest-generated') return true;
     return latestDigestByProject.get(note.projectId || 'personal-vault')?.id === note.id;
   });
 }
 
 // [P1-T4] 索引格式升级 v2：inverted[token]=[{docId,tf,chunkIds}]，记录 docCount/avgDocLen/docLen
-function buildVaultIndex(data) {
-  const documents = retrievalIndexNotes(data.notes).map(note => {
+function buildVaultIndex(data, options = {}) {
+  const documents = retrievalIndexNotes(data.notes, options).map(note => {
     const chunks = chunkNote(note);
     const metaTokens = tokenize([note.title, note.kind, note.category, ...normalizeTags(note.tags), sourcePath(note)].join(' '));
     const docLen = chunks.reduce((sum, chunk) => sum + chunk.tokens.length, 0); // [P1-T4] 全部 chunk token 总数
@@ -718,17 +728,26 @@ function buildVaultIndex(data) {
 // [P3-T1] 索引改为内存缓存（SQLite 为唯一数据源，不再写 vault_index.json）
 let cachedIndex = null;
 let cachedFingerprint = '';
-function ensureVaultIndex(data) {
-  const fingerprint = retrievalIndexNotes(data.notes).map(note => `${note.id}:${note.updatedAt}:${contentHash(note.content)}`).join('|');
-  if (cachedIndex && cachedFingerprint === fingerprint) return cachedIndex;
-  cachedIndex = buildVaultIndex(data);
+let cachedIncludeExpired = false;
+function ensureVaultIndex(data, options = {}) {
+  const includeExpired = options?.includeExpired === true;
+  const nowIso = options?.nowIso || new Date().toISOString();
+  const subOpts = { includeExpired, nowIso };
+  const indexedNotes = retrievalIndexNotes(data.notes, subOpts);
+  const fingerprint = (includeExpired ? 'exp:' : 'act:') + indexedNotes.map(note => `${note.id}:${note.updatedAt}:${contentHash(note.content)}`).join('|');
+  if (cachedIndex && cachedFingerprint === fingerprint && cachedIncludeExpired === includeExpired) return cachedIndex;
+  cachedIndex = buildVaultIndex(data, subOpts);
   cachedFingerprint = fingerprint;
+  cachedIncludeExpired = includeExpired;
   return cachedIndex;
 }
 
-function buildSources(notes, projectId) {
+function buildSources(notes, projectId, options = {}) {
+  const includeExpired = options?.includeExpired === true;
+  const nowIso = options?.nowIso || new Date().toISOString();
   const sources = new Map();
-  notes.filter(note => !projectId || (note.projectId || 'personal-vault') === projectId).forEach(note => {
+  const activeNotes = includeExpired ? notes : notes.filter(n => isNoteActive(n, nowIso));
+  activeNotes.filter(note => !projectId || (note.projectId || 'personal-vault') === projectId).forEach(note => {
     const match = String(note.content || '').match(/^> 来源：(.+)$/m);
     if (!match) return;
     const sourcePath = match[1].trim();
@@ -863,8 +882,8 @@ function computeAdaptiveCutoff(candidates, query, requestedLimit, options = {}) 
 }
 
 // retrieveKeywordMode — Phase 1 同步纯关键词路径（保留作为 benchmark baseline 与降级方案）
-function retrieveKeywordMode(data, query, projectId, limit = 3) {
-  const index = ensureVaultIndex(data);
+function retrieveKeywordMode(data, query, projectId, limit = 3, options = {}) {
+  const index = ensureVaultIndex(data, options);
   const terms = tokenize(query); // [P1-T3]
   const documents = index.documents.filter(document => !projectId || document.projectId === projectId);
   const allowed = new Set(documents.map(document => document.id));
@@ -905,7 +924,8 @@ function rrfMerge(rankings, k = 60) {
 }
 
 // [P2-T2][P1-T1] 向量召回：优先 sqlite-vec，降级到内存 vectorStore
-async function vectorRank(query, projectId, topK = 20) {
+// [2A] 支持 options.includeExpired=true 透传至 store.searchVecKnn / store.listNoteIdsWithChunks
+async function vectorRank(query, projectId, topK = 20, options = {}) {
   const embedStatus = embedder.getStatus();
   if (embedStatus.status !== 'ready') return { hits: [], available: false };
   const vectors = await embedder.embed([query]);
@@ -915,7 +935,7 @@ async function vectorRank(query, projectId, topK = 20) {
   // [P1-T1] 优先 sqlite-vec 持久化检索
   // [P1-OOM] searchVecKnn 已直接返回 note_id；此前 listChunks 全量物化 17 万行 chunks 仅为建 chunkId→docId 映射，是高频检索路径的堆压力主源（2026-08-17 堆 OOM），禁止回退
   if (store.hasVecSupport()) {
-    const vecHits = store.searchVecKnn(queryVec, topK * 2, projectId);
+    const vecHits = store.searchVecKnn(queryVec, topK * 2, projectId, options);
     const docMap = new Map();
     vecHits.forEach(h => {
       const docId = h.docId;
@@ -928,7 +948,7 @@ async function vectorRank(query, projectId, topK = 20) {
   // 降级到内存 vectorStore
   if (!hits.length) {
     // [P1-OOM] DISTINCT note_id 查询取代 listChunks 全量物化
-    const allowedDocIds = store.listNoteIdsWithChunks(projectId);
+    const allowedDocIds = store.listNoteIdsWithChunks(projectId, options);
     hits = vectorStore.searchKnn(queryVec, topK, docId => allowedDocIds.has(docId));
   }
   return { hits, available: true, queryVec };
@@ -1178,9 +1198,13 @@ function buildCitationItem(doc, query, terms = [], mode = 'hybrid', intent = nul
 
 // [P2-T2] hybridRetrieve：关键词召回 + 向量召回 + RRF 融合 + 多信号重排
 // mode: 'keyword' | 'vector' | 'hybrid'（默认 hybrid）
+// [2A] 默认排除已失效（valid_until <= now）的笔记；支持 options.includeExpired=true 保留
 async function hybridRetrieve(data, query, projectId, limit, mode = 'hybrid', options = {}) {
   const startTime = Date.now();
-  const index = ensureVaultIndex(data);
+  const includeExpired = options?.includeExpired === true || options?.includeExpired === '1';
+  const nowIso = options?.nowIso || new Date().toISOString();
+  const retrieveOpts = { ...options, includeExpired, nowIso };
+  const index = ensureVaultIndex(data, retrieveOpts);
   const documents = index.documents.filter(document => !projectId || document.projectId === projectId);
   const allowed = new Set(documents.map(document => document.id));
   const trace = ['索引'];
@@ -1190,7 +1214,7 @@ async function hybridRetrieve(data, query, projectId, limit, mode = 'hybrid', op
 
   if (mode === 'keyword' || mode === 'hybrid') {
     const coarseKwLimit = Math.max(Number(limit) || 0, 30);
-    const kw = retrieveKeywordMode(data, query, projectId, coarseKwLimit);
+    const kw = retrieveKeywordMode(data, query, projectId, coarseKwLimit, retrieveOpts);
     kwRanking = kw.candidateDocuments.map(doc => ({ docId: doc.id, rank: 0, score: doc.score, doc: kw.candidateDocuments.find(d => d.id === doc.id) }));
     // 重写 rank 索引
     kwRanking.forEach((hit, i) => { hit.rank = i; });
@@ -1198,7 +1222,7 @@ async function hybridRetrieve(data, query, projectId, limit, mode = 'hybrid', op
   }
   if (mode === 'vector' || mode === 'hybrid') {
     const coarseVecLimit = Math.max(Number(limit) || 0, 30);
-    const vec = await vectorRank(query, projectId, coarseVecLimit);
+    const vec = await vectorRank(query, projectId, coarseVecLimit, retrieveOpts);
     vectorAvailable = vec.available;
     if (vec.available) {
       vecRanking = vec.hits
@@ -2660,9 +2684,10 @@ const server = http.createServer(async (req, res) => {
     const projectId = resolveCompatProjectId(data, query.project, '/api/notes', req);
     const search = String(query.search || '').toLowerCase();
     const category = String(query.category || '');
+    const nowIso = new Date().toISOString();
     let notes = data.notes.filter(note => note.projectId === projectId)
-      // [P0-3] 默认隐藏已折叠笔记（supersedes_id 非空）；includeCollapsed=1 可查看
-      .filter(note => query.includeCollapsed === '1' || !note.supersedesId)
+      // [P0-3][2A] 默认隐藏已折叠/已失效笔记；includeCollapsed=1 或 includeExpired=1 可查看
+      .filter(note => (query.includeCollapsed === '1' || query.includeExpired === '1') || (!note.supersedesId && isNoteActive(note, nowIso)))
       .filter(note => !category || note.category === category)
       .filter(note => !search || [note.title, note.content, note.category, ...normalizeTags(note.tags)].join(' ').toLowerCase().includes(search));
     if (search && notes.length) store.recordRetrievalHits({ noteIds: notes.slice(0, 12).map(note => note.id) });
@@ -2730,7 +2755,7 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/retrieve' && method === 'GET') {
     const projectId = resolveCompatProjectId(data, query.project, '/api/retrieve', req);
     const mode = ['keyword', 'vector', 'hybrid'].includes(query.mode) ? query.mode : 'hybrid';
-    const retrieval = await hybridRetrieve(data, query.q, projectId, query.limit, mode, { source: '/api/retrieve', intent: query.intent });
+    const retrieval = await hybridRetrieve(data, query.q, projectId, query.limit, mode, { source: '/api/retrieve', intent: query.intent, includeExpired: query.includeExpired === '1' });
     recordRetrievalEvent(query.q, retrieval.found, retrieval.confidence, projectId, retrieval.adaptive); // [P2-T5]
     if (retrieval.found) store.recordRetrievalHits({
       noteIds: (retrieval.candidates || []).map(candidate => candidate.id),
@@ -3147,7 +3172,7 @@ const server = http.createServer(async (req, res) => {
     }
   }
   if (pathname === '/api/export' && method === 'GET') return sendJson(res, 200, { version: 2, exportedAt: new Date().toISOString(), ...data });
-  if (pathname === '/api/sources' && method === 'GET') return sendJson(res, 200, { sources: buildSources(data.notes, query.project) });
+  if (pathname === '/api/sources' && method === 'GET') return sendJson(res, 200, { sources: buildSources(data.notes, query.project, { includeExpired: query.includeExpired === '1' }) });
   if (pathname === '/api/sync/status' && method === 'GET') {
     ensureSessionInbox();
     const state = loadSyncState();
@@ -4435,6 +4460,8 @@ setInterval(maybeRunDailyMaintenanceScans, 10 * 60 * 1000).unref();
 maybeRunDailyMaintenanceScans(); // 启动补跑：当天已过调度窗口且尚未执行时立即跑一次
 
 module.exports = {
+  isNoteActive,
+  retrievalIndexNotes,
   resolveProjectId,
   archiveProposalToNote,
   server,

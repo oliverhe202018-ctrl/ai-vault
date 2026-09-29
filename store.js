@@ -657,6 +657,15 @@ function getNoteIssues(requestedProjectId) {
 function getOverviewNoteStats() {
   const conn = getDb();
   const totalNotes = conn.prepare('SELECT COUNT(*) AS c FROM notes').get().c;
+  const nowIso = new Date().toISOString();
+  const validityRow = conn.prepare(`
+    SELECT 
+      SUM(CASE WHEN valid_until IS NULL OR valid_until > ? THEN 1 ELSE 0 END) AS active_notes,
+      SUM(CASE WHEN valid_until IS NOT NULL AND valid_until <= ? THEN 1 ELSE 0 END) AS expired_notes
+    FROM notes
+  `).get(nowIso, nowIso);
+  const activeNotes = validityRow?.active_notes || 0;
+  const expiredNotes = validityRow?.expired_notes || 0;
   const kindRows = conn.prepare(`SELECT COALESCE(NULLIF(kind, ''), '知识') AS kind, COUNT(*) AS c FROM notes GROUP BY 1`).all();
   const communityCounts = {};
   for (const row of kindRows) communityCounts[row.kind] = row.c;
@@ -668,7 +677,7 @@ function getOverviewNoteStats() {
     SELECT COALESCE(NULLIF(project_id, ''), 'personal-vault') AS project_id, COUNT(*) AS note_count, MAX(updated_at) AS updated_at
     FROM notes GROUP BY 1
   `).all();
-  return { totalNotes, communityCounts, totalKinds: kindRows.length, totalTags, perProject };
+  return { totalNotes, activeNotes, expiredNotes, communityCounts, totalKinds: kindRows.length, totalTags, perProject };
 }
 
 function rowToProject(row) {
@@ -986,11 +995,24 @@ function listChunksBatch(limit = 250, offset = 0) {
     .all(Math.max(1, limit), Math.max(0, offset)).map(rowToChunk);
 }
 // [P1-OOM] 检索路径的项目 chunk 归属判定走 DISTINCT note_id，禁止用 listChunks 全量物化（17 万行级 chunks 表的堆 OOM 主源）
-function listNoteIdsWithChunks(projectId) {
-  const sql = projectId
-    ? 'SELECT DISTINCT note_id FROM chunks WHERE project_id=?'
-    : 'SELECT DISTINCT note_id FROM chunks';
-  return new Set(getDb().prepare(sql).all(...(projectId ? [projectId] : [])).map(r => r.note_id));
+function listNoteIdsWithChunks(projectId, options = {}) {
+  const includeExpired = options?.includeExpired === true;
+  const nowIso = options?.nowIso || new Date().toISOString();
+  let sql = 'SELECT DISTINCT c.note_id FROM chunks c JOIN notes n ON n.id = c.note_id';
+  const params = [];
+  const clauses = [];
+  if (projectId) {
+    clauses.push('c.project_id=?');
+    params.push(projectId);
+  }
+  if (!includeExpired) {
+    clauses.push('(n.valid_until IS NULL OR n.valid_until > ?)');
+    params.push(nowIso);
+  }
+  if (clauses.length) {
+    sql += ' WHERE ' + clauses.join(' AND ');
+  }
+  return new Set(getDb().prepare(sql).all(...params).map(r => r.note_id));
 }
 function saveChunkEmbedding(chunkId, vec) {
   if (!vec || vec.length !== EMBEDDING_DIMENSION) {
@@ -1951,7 +1973,7 @@ function checkVectorConsistency(options = {}) {
   };
 }
 
-function searchVecKnn(queryVec, topK = 50, projectId) {
+function searchVecKnn(queryVec, topK = 50, projectId, options = {}) {
   if (!sqliteVec) return [];
   if (!projectId) {
     throw new Error('searchVecKnn requires projectId for project-scoped vector retrieval');
@@ -1963,14 +1985,24 @@ function searchVecKnn(queryVec, topK = 50, projectId) {
   try {
     const float32 = new Float32Array(queryVec);
     const buf = Buffer.from(float32.buffer);
-    const rows = getDb().prepare(
-      `SELECT v.chunk_id, c.note_id, vec_distance_L2(v.embedding, ?) AS distance
+    const includeExpired = options?.includeExpired === true;
+    const nowIso = options?.nowIso || new Date().toISOString();
+
+    let sql = `SELECT v.chunk_id, c.note_id, vec_distance_L2(v.embedding, ?) AS distance
        FROM chunk_embeddings v
        JOIN chunks c ON c.id = v.chunk_id
-       WHERE c.project_id = ?
-       ORDER BY distance
-       LIMIT ?`
-    ).all(buf, projectId, topK);
+       JOIN notes n ON n.id = c.note_id
+       WHERE c.project_id = ?`;
+    const params = [buf, projectId];
+
+    if (!includeExpired) {
+      sql += ` AND (n.valid_until IS NULL OR n.valid_until > ?)`;
+      params.push(nowIso);
+    }
+    sql += ` ORDER BY distance LIMIT ?`;
+    params.push(topK);
+
+    const rows = getDb().prepare(sql).all(...params);
     return rows.map(r => ({ chunkId: r.chunk_id, docId: r.note_id, distance: r.distance, similarity: 1 - r.distance }));
   } catch (e) { console.warn('[AI Vault] vec search failed:', e.message); return []; }
 }
@@ -2141,11 +2173,19 @@ function markNoteSuperseded(noteId, supersededBy) {
   getDb().prepare('UPDATE notes SET valid_until=?, supersedes_id=? WHERE id=?')
     .run(new Date().toISOString(), supersededBy, noteId);
 }
-function getCurrentNotes(projectId) {
+function getCurrentNotes(projectId, options = {}) {
+  const includeExpired = options?.includeExpired === true;
+  const nowIso = options?.nowIso || new Date().toISOString();
+  if (includeExpired) {
+    const sql = projectId
+      ? "SELECT * FROM notes WHERE project_id=? ORDER BY updated_at DESC"
+      : "SELECT * FROM notes ORDER BY updated_at DESC";
+    return getDb().prepare(sql).all(projectId ? [projectId] : []).map(rowToNote);
+  }
   const sql = projectId
-    ? "SELECT * FROM notes WHERE project_id=? AND (valid_until IS NULL OR valid_until > datetime('now')) ORDER BY updated_at DESC"
-    : "SELECT * FROM notes WHERE valid_until IS NULL OR valid_until > datetime('now') ORDER BY updated_at DESC";
-  return getDb().prepare(sql).all(projectId || null).map(rowToNote);
+    ? "SELECT * FROM notes WHERE project_id=? AND (valid_until IS NULL OR valid_until > ?) ORDER BY updated_at DESC"
+    : "SELECT * FROM notes WHERE (valid_until IS NULL OR valid_until > ?) ORDER BY updated_at DESC";
+  return getDb().prepare(sql).all(projectId ? [projectId, nowIso] : [nowIso]).map(rowToNote);
 }
 
 // [P3-lite] 批量获取每篇笔记第一个 chunk 的 hash，用于检测内容是否变更
