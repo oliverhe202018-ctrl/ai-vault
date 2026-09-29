@@ -2477,19 +2477,21 @@ function migrateStoredLocations() {
     if (!isFilesystemPath) {
       project.settings = { ...(project.settings || {}), locationMigration: { status: 'unresolved', reason: 'legacy_non_filesystem_import_root', rootHint: rootPath } };
       unresolvedLegacyProjects += 1;
+      store.updateProjectLocation(project.id, null, project.settings);
       continue;
     }
     project.location = { type: 'local', hostId: LOCAL_HOST_ID, hostLabel: LOCAL_HOST_LABEL, rootPath };
     migratedProjects += 1;
+    store.updateProjectLocation(project.id, project.location, project.settings);
+    const affectedNotes = store.updateNotesSourceLocation(project.id, { hostId: LOCAL_HOST_ID, type: 'local' });
+    migratedNotes += affectedNotes;
     for (const note of data.notes) {
       if (note.projectId === project.id && !note.sourceLocation) {
         note.sourceLocation = { hostId: LOCAL_HOST_ID, type: 'local' };
-        migratedNotes += 1;
       }
     }
   }
   if (!migratedProjects && !unresolvedLegacyProjects) return;
-  store.saveData(data);
   store.writeAudit({ tokenId: null, tokenName: 'system', action: 'location_migration', ip: '127.0.0.1', detail: JSON.stringify({ migratedProjects, migratedNotes, unresolvedLegacyProjects, hostId: LOCAL_HOST_ID }) });
   console.log(`[AI Vault] migrated location metadata for ${migratedProjects} project(s); marked ${unresolvedLegacyProjects} legacy import(s) unresolved`);
 }

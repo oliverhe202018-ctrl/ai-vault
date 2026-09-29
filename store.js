@@ -755,9 +755,16 @@ function saveData(data) {
       // [P0-fix] 移除差集 DELETE：async 长任务持有过时快照时全量回写会物理吞掉快照外新写入的行
       // （首例受害者 moc-msvo487a，见 audit 2026-08-16）。saveData 仅做 UPSERT；
       // 行删除必须走显式 deleteNote（带 note_delete 审计），孤儿 chunks 由 chunk 重建/维护任务清理。
-      data.notes.forEach(n => {
+      data.notes.forEach((n, idx) => {
+        if (!n || typeof n !== 'object') {
+          throw new Error(`[AI Vault] saveData: note at index ${idx} is not an object`);
+        }
+        if (!n.id || typeof n.id !== 'string' || n.id.trim() === '') {
+          console.error(`[AI Vault] saveData rejected: note at index ${idx} has missing or empty id (title="${n?.title || ''}")`);
+          throw new Error(`[AI Vault] saveData: note at index ${idx} has missing or empty id (title="${n?.title || ''}")`);
+        }
         upsertNote.run({
-          id: n.id, project_id: n.projectId || 'personal-vault', title: n.title || '无标题', kind: n.kind || '知识',
+          id: n.id.trim(), project_id: n.projectId || 'personal-vault', title: n.title || '无标题', kind: n.kind || '知识',
           category: n.category || '未分类', content: n.content || '', tags_json: stringifyJson(n.tags || []),
           source: n.source || '', bytes: n.bytes || Buffer.byteLength(String(n.content || ''), 'utf8'),
           hash: n.hash || computeContentHash(n.content), pin: n.pin === true ? 1 : 0, hit_count: Number(n.hitCount || 0), last_hit_at: n.lastHitAt || null, helpful_count: n.helpfulCount !== undefined ? Number(n.helpfulCount) : null, unhelpful_count: n.unhelpfulCount !== undefined ? Number(n.unhelpfulCount) : null, last_feedback_at: n.lastFeedbackAt || null, created_at: n.createdAt || new Date().toISOString(), updated_at: n.updatedAt || new Date().toISOString(),
@@ -800,12 +807,19 @@ function saveData(data) {
 
 // [P3-T1][P2-T1] 单笔记增删（避免全量 saveData 的开销）
 function saveNote(note) {
+  if (!note || typeof note !== 'object') {
+    throw new Error('[AI Vault] saveNote: note object is required');
+  }
+  if (!note.id || typeof note.id !== 'string' || note.id.trim() === '') {
+    console.error(`[AI Vault] saveNote rejected: note.id is required and cannot be null or empty (title="${note?.title || ''}")`);
+    throw new Error(`[AI Vault] saveNote: note.id is required and cannot be null or empty (title="${note?.title || ''}")`);
+  }
   const conn = getDb();
   conn.prepare(`INSERT INTO notes (id,project_id,title,kind,category,content,tags_json,source,bytes,hash,pin,hit_count,last_hit_at,created_at,updated_at,valid_from,valid_until,supersedes_id,kind_tier,merged_to,auto_generated,derived_from)
     VALUES (@id,@project_id,@title,@kind,@category,@content,@tags_json,@source,@bytes,@hash,@pin,@hit_count,@last_hit_at,@created_at,@updated_at,@valid_from,@valid_until,@supersedes_id,@kind_tier,@merged_to,@auto_generated,@derived_from)
     ON CONFLICT(id) DO UPDATE SET project_id=@project_id,title=@title,kind=@kind,category=@category,content=@content,tags_json=@tags_json,source=@source,bytes=@bytes,hash=@hash,pin=@pin,hit_count=@hit_count,last_hit_at=@last_hit_at,updated_at=@updated_at,valid_from=@valid_from,valid_until=@valid_until,supersedes_id=@supersedes_id,kind_tier=@kind_tier,merged_to=@merged_to,auto_generated=@auto_generated,derived_from=@derived_from`)
     .run({
-      id: note.id, project_id: note.projectId || 'personal-vault', title: note.title || '无标题', kind: note.kind || '知识',
+      id: note.id.trim(), project_id: note.projectId || 'personal-vault', title: note.title || '无标题', kind: note.kind || '知识',
       category: note.category || '未分类', content: note.content || '', tags_json: stringifyJson(note.tags || []),
       source: note.source || '', bytes: note.bytes || Buffer.byteLength(String(note.content || ''), 'utf8'),
       hash: note.hash || computeContentHash(note.content), pin: note.pin === true ? 1 : 0, hit_count: Number(note.hitCount || 0), last_hit_at: note.lastHitAt || null, created_at: note.createdAt || new Date().toISOString(), updated_at: note.updatedAt || new Date().toISOString(),
@@ -2644,8 +2658,41 @@ function updateProjectCodeIndexStatus(projectId, { status, nodeCount, edgeCount,
   return stmt.run(status, syncedAt, Number(nodeCount || 0), Number(edgeCount || 0), projectId);
 }
 
+function updateProjectLocation(projectId, location, settings, conn = getDb()) {
+  const stmt = conn.prepare(`
+    UPDATE projects 
+    SET location_json = ?,
+        settings_json = ?
+    WHERE id = ?
+  `);
+  return stmt.run(location ? stringifyJson(location) : null, stringifyJson(settings || {}), projectId);
+}
+
+function updateNotesSourceLocation(projectId, sourceLocation, conn = getDb()) {
+  const stmt = conn.prepare(`
+    UPDATE notes 
+    SET source_location_json = ?,
+        updated_at = ?
+    WHERE project_id = ? AND source_location_json IS NULL
+  `);
+  const info = stmt.run(stringifyJson(sourceLocation), new Date().toISOString(), projectId);
+  return info.changes;
+}
+
+function ensureNullIdTrigger(conn = getDb()) {
+  conn.exec(`
+    CREATE TRIGGER IF NOT EXISTS trg_prevent_null_note_id
+    BEFORE INSERT ON notes
+    FOR EACH ROW
+    WHEN NEW.id IS NULL OR TRIM(NEW.id) = ''
+    BEGIN
+      SELECT RAISE(ABORT, 'notes.id cannot be null or empty');
+    END;
+  `);
+}
+
 module.exports = {
-  recordNoteFeedback, updateProjectCodeIndexStatus,
+  recordNoteFeedback, updateProjectCodeIndexStatus, updateProjectLocation, updateNotesSourceLocation, ensureNullIdTrigger,
   DATA_DIR, DB_FILE, SECRETS_FILE, TOKEN_FILE, getDb, migrateSchema, hasVecSupport,
   loadData, getIndexSummary, getNotesSummary, getNoteIssues, getOverviewNoteStats, saveData, saveNote, deleteNote, getNote, mergeNote, findSimilarPermanent, recordRetrievalHits,
   saveLink, clearLinks, deleteLinksForNotes, listLinks,

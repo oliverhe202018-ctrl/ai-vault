@@ -82,7 +82,7 @@ function mcpSession(env) {
     await new Promise(resolve => server.listening ? resolve() : server.once('listening', resolve));
     const initialData = store.loadData();
     store.saveData({ ...initialData, projects: [...initialData.projects, TARGET_PROJECT] });
-    store.saveNote({ projectId: 'personal-vault', kind: 'SOP', title: 'MCP桥 watchdog 排查笔记', category: '测试', tags: ['mcp'], content: 'watchdog 端口占用排查步骤', kindTier: 'permanent' });
+    store.saveNote({ id: 'test-mcp-bridge-sop', projectId: 'personal-vault', kind: 'SOP', title: 'MCP桥 watchdog 排查笔记', category: '测试', tags: ['mcp'], content: 'watchdog 端口占用排查步骤', kindTier: 'permanent' });
 
     const session = mcpSession({ AI_VAULT_TOKEN: token });
     sessions.push(session);

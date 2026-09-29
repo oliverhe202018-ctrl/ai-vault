@@ -12,6 +12,17 @@
 
 const assert = require('assert');
 const http = require('http');
+const path = require('path');
+const fs = require('fs');
+
+const TEST_DB = path.join(__dirname, 'tmp_humanize_transparency.db');
+if (fs.existsSync(TEST_DB)) fs.unlinkSync(TEST_DB);
+const bkPath = path.resolve(__dirname, '../../backups/vault_pre_2b_cleanup_20260929.db');
+if (fs.existsSync(bkPath)) {
+  fs.copyFileSync(bkPath, TEST_DB);
+}
+process.env.AI_VAULT_DB = TEST_DB;
+
 const store = require('../../store');
 const {
   server,
@@ -243,6 +254,13 @@ async function main() {
   console.log('\n======================================================');
   console.log('ALL EVOX HUMANIZE & TRANSPARENCY REGRESSION TESTS PASSED!');
   console.log('======================================================');
+
+  try {
+    if (fs.existsSync(TEST_DB)) fs.unlinkSync(TEST_DB);
+    if (fs.existsSync(TEST_DB + '-wal')) fs.unlinkSync(TEST_DB + '-wal');
+    if (fs.existsSync(TEST_DB + '-shm')) fs.unlinkSync(TEST_DB + '-shm');
+  } catch {}
+
   process.exit(0);
 }
 
