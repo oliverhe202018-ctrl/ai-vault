@@ -1,5 +1,16 @@
 // [P1-A] 归并动作回归测试：验证内容追加、merged_to/source 降级、原始内容保留、幂等性
 // 运行方式：node tests/regression/test-merge-action.js
+const path = require('path');
+const fs = require('fs');
+
+const TEST_DB = path.join(__dirname, 'tmp_merge_action.db');
+if (fs.existsSync(TEST_DB)) fs.unlinkSync(TEST_DB);
+const bkPath = path.resolve(__dirname, '../../backups/vault_pre_2b_cleanup_20260929.db');
+if (fs.existsSync(bkPath)) {
+  fs.copyFileSync(bkPath, TEST_DB);
+}
+process.env.AI_VAULT_DB = TEST_DB;
+
 const store = require('../../store');
 
 const db = store.getDb();
@@ -115,13 +126,19 @@ console.log('\n--- 7. 同一章节多次归并追加到正确位置 ---');
   check('归并记录增加1', countAfter === countBefore + 1, `前: ${countBefore} 后: ${countAfter}`);
 }
 
-// 清理测试数据
+// 清理测试数据（保留 audit_log 只追加原则）
 console.log('\n--- 清理测试数据 ---');
 db.prepare("DELETE FROM notes WHERE id LIKE 'test-merge-%'").run();
-db.prepare("DELETE FROM audit_log WHERE action='note_merge' AND resource_id LIKE 'test-merge-%'").run();
 check('清理完成', true);
 
 console.log('\n' + '='.repeat(60));
 console.log(`P1-A 归并动作: ${passed} passed, ${failed} failed`);
 console.log('='.repeat(60));
+
+try {
+  if (fs.existsSync(TEST_DB)) fs.unlinkSync(TEST_DB);
+  if (fs.existsSync(TEST_DB + '-wal')) fs.unlinkSync(TEST_DB + '-wal');
+  if (fs.existsSync(TEST_DB + '-shm')) fs.unlinkSync(TEST_DB + '-shm');
+} catch {}
+
 process.exit(failed > 0 ? 1 : 0);

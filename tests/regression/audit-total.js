@@ -10,7 +10,7 @@ process.env.PORT = '3699';
 
 const store = require('../../store');
 const token = store.createToken('audit-test', 'admin').plaintext;
-store.getDb().prepare('DELETE FROM audit_log').run();
+// [安全红线] 遵循 audit_log 只追加原则，不执行 DELETE FROM audit_log
 // 写入 3 条审计记录
 store.writeAudit({ action: 'test_1', tokenName: 't' });
 store.writeAudit({ action: 'test_2', tokenName: 't' });

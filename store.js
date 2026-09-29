@@ -28,6 +28,18 @@ try { sqliteVec = require('sqlite-vec'); } catch (e) {
 // 默认 __dirname（行为与历史完全一致）；容器部署时设为挂载卷路径（如 /data）。
 const DATA_DIR = process.env.AI_VAULT_DATA_DIR ? path.resolve(process.env.AI_VAULT_DATA_DIR) : __dirname;
 if (DATA_DIR !== __dirname) { try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch (e) { console.warn('[AI Vault] AI_VAULT_DATA_DIR 创建失败:', e.message); } }
+
+// [安全红线] 严禁测试直接在主库 vault.db 上运行
+const isTestExecution = process.env.NODE_ENV === 'test' ||
+  process.argv.some(arg => arg.includes('tests' + path.sep) || arg.includes('tests/') || arg.endsWith('.test.js') || arg.includes('regression'));
+if (isTestExecution && !process.env.AI_VAULT_DB) {
+  throw new Error(
+    '[AI Vault FATAL] Test execution detected without AI_VAULT_DB set. ' +
+    'Running tests directly against the production database (vault.db) is strictly prohibited. ' +
+    'Please set process.env.AI_VAULT_DB to an isolated temporary database path before requiring store/server.'
+  );
+}
+
 const DB_FILE = process.env.AI_VAULT_DB || path.join(DATA_DIR, 'vault.db');
 const SECRETS_FILE = path.join(DATA_DIR, 'vault_secrets.json'); // [P3-T1] 密钥独立文件，不进 DB 避免被同步
 const EMBEDDING_DIMENSION = 512;
@@ -489,7 +501,17 @@ function migrateSchema(conn = getDb()) {
     BEGIN
       UPDATE chunks SET project_id = NEW.project_id WHERE note_id = NEW.id;
     END;
-  `, 'trg_chunks_project');
+    CREATE TRIGGER IF NOT EXISTS trg_prevent_audit_log_delete
+    BEFORE DELETE ON audit_log
+    BEGIN
+      SELECT RAISE(ABORT, 'audit_log is append-only: deletes are strictly forbidden');
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_prevent_audit_log_update
+    BEFORE UPDATE ON audit_log
+    BEGIN
+      SELECT RAISE(ABORT, 'audit_log is append-only: updates are strictly forbidden');
+    END;
+  `, 'trg_chunks_project_and_audit');
   // [P1-T1] 创建 vec0 虚拟表（若 sqlite-vec 可用）
   if (sqliteVec) {
     try {
@@ -2691,8 +2713,23 @@ function ensureNullIdTrigger(conn = getDb()) {
   `);
 }
 
+function ensureAuditProtectionTriggers(conn = getDb()) {
+  conn.exec(`
+    CREATE TRIGGER IF NOT EXISTS trg_prevent_audit_log_delete
+    BEFORE DELETE ON audit_log
+    BEGIN
+      SELECT RAISE(ABORT, 'audit_log is append-only: deletes are strictly forbidden');
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_prevent_audit_log_update
+    BEFORE UPDATE ON audit_log
+    BEGIN
+      SELECT RAISE(ABORT, 'audit_log is append-only: updates are strictly forbidden');
+    END;
+  `);
+}
+
 module.exports = {
-  recordNoteFeedback, updateProjectCodeIndexStatus, updateProjectLocation, updateNotesSourceLocation, ensureNullIdTrigger,
+  recordNoteFeedback, updateProjectCodeIndexStatus, updateProjectLocation, updateNotesSourceLocation, ensureNullIdTrigger, ensureAuditProtectionTriggers,
   DATA_DIR, DB_FILE, SECRETS_FILE, TOKEN_FILE, getDb, migrateSchema, hasVecSupport,
   loadData, getIndexSummary, getNotesSummary, getNoteIssues, getOverviewNoteStats, saveData, saveNote, deleteNote, getNote, mergeNote, findSimilarPermanent, recordRetrievalHits,
   saveLink, clearLinks, deleteLinksForNotes, listLinks,

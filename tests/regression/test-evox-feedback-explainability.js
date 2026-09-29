@@ -11,6 +11,16 @@ const http = require('http');
 
 const assert = require('assert');
 const path = require('path');
+const fs = require('fs');
+
+const TEST_DB = path.join(__dirname, 'tmp_evox_feedback.db');
+if (fs.existsSync(TEST_DB)) fs.unlinkSync(TEST_DB);
+const bkPath = path.resolve(__dirname, '../../backups/vault_pre_2b_cleanup_20260929.db');
+if (fs.existsSync(bkPath)) {
+  fs.copyFileSync(bkPath, TEST_DB);
+}
+process.env.AI_VAULT_DB = TEST_DB;
+
 const store = require('../../store');
 const { server, buildCitationItem } = require('../../server');
 
@@ -219,13 +229,19 @@ async function runTests() {
   // 清理 distill 生成的测试提案
   db.prepare('DELETE FROM archive_queue WHERE id=?').run(distillPropId);
 
-  // 清理测试数据
+  // 清理测试数据（保留 audit_log 只追加原则，不 DELETE audit_log）
   db.prepare('DELETE FROM notes WHERE id=?').run(testNoteId);
-  db.prepare('DELETE FROM audit_log WHERE resource_id=?').run(testNoteId);
   db.prepare('DELETE FROM archive_queue WHERE id=?').run(actualId);
   console.log('✓ 测试数据清理完毕');
 
   console.log('\nALL EVOX FEEDBACK & EXPLAINABILITY REGRESSION TESTS PASSED!');
+
+  try {
+    if (fs.existsSync(TEST_DB)) fs.unlinkSync(TEST_DB);
+    if (fs.existsSync(TEST_DB + '-wal')) fs.unlinkSync(TEST_DB + '-wal');
+    if (fs.existsSync(TEST_DB + '-shm')) fs.unlinkSync(TEST_DB + '-shm');
+  } catch {}
+
   process.exit(0);
 }
 

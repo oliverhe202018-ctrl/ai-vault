@@ -122,6 +122,50 @@ async function runTests() {
   assert.strictEqual(countAfterProjUpdate, baseCount, 'Targeted project update must not touch notes table');
   console.log('[PASS] Targeted project location update succeeded with 0 note mutations');
 
+  // -------------------------------------------------------------
+  // Test 5: 导入数据缺 id 测试
+  // -------------------------------------------------------------
+  console.log('\n--- Test 5: 导入数据缺 id 被明确拦截 ---');
+  const importMissingIdPayload = {
+    projects: [{ id: 'personal-vault', name: 'Personal Vault' }],
+    notes: [
+      { projectId: 'personal-vault', title: '有 ID 的正常导入笔记', id: 'import-valid-1', content: 'c1' },
+      { projectId: 'personal-vault', title: '缺少 ID 的非法导入笔记', content: 'c2' }
+    ]
+  };
+  assert.throws(() => {
+    store.saveData(importMissingIdPayload);
+  }, /saveData: note at index 1 has missing or empty id/, 'Import with missing id must throw explicit error');
+  const countAfterImportTest = conn.prepare("SELECT COUNT(*) c FROM notes WHERE id LIKE 'import-%'").get().c;
+  assert.strictEqual(countAfterImportTest, 0, 'No notes should be imported when payload contains missing id');
+  console.log('[PASS] Import with missing id was rejected cleanly and transaction aborted');
+
+  // -------------------------------------------------------------
+  // Test 6: audit_log 触发器防篡改与防删除测试
+  // -------------------------------------------------------------
+  console.log('\n--- Test 6: audit_log 触发器禁止 UPDATE 和 DELETE ---');
+  store.ensureAuditProtectionTriggers(conn);
+  // 再次调用验证幂等性
+  store.ensureAuditProtectionTriggers(conn);
+
+  store.writeAudit({ action: 'audit_security_test', detail: 'test immutable' });
+  const testAudit = conn.prepare("SELECT * FROM audit_log WHERE action = 'audit_security_test'").get();
+  assert.ok(testAudit, 'Test audit log must exist');
+
+  // 6a: 尝试 DELETE audit_log
+  assert.throws(() => {
+    conn.prepare('DELETE FROM audit_log WHERE id = ?').run(testAudit.id);
+  }, /audit_log is append-only: deletes are strictly forbidden/, 'DELETE FROM audit_log must be aborted by trigger');
+
+  // 6b: 尝试 UPDATE audit_log
+  assert.throws(() => {
+    conn.prepare("UPDATE audit_log SET action = 'tampered' WHERE id = ?").run(testAudit.id);
+  }, /audit_log is append-only: updates are strictly forbidden/, 'UPDATE audit_log must be aborted by trigger');
+
+  const auditCheck = conn.prepare('SELECT * FROM audit_log WHERE id = ?').get(testAudit.id);
+  assert.strictEqual(auditCheck.action, 'audit_security_test', 'Audit log must remain unchanged and un-deleted');
+  console.log('[PASS] audit_log append-only triggers successfully blocked DELETE and UPDATE');
+
   console.log('\n=== ALL REGRESSION TESTS PASSED SUCCESSFULLY ===');
 }
 
