@@ -12,6 +12,7 @@ const store = require('./store');
 // [P2-T1] 向量检索基础设施（本地离线推理 + 可选 hnswlib）
 const embedder = require('./embedder');
 const vectorStore = require('./vector-store');
+const vectorHealth = require('./vector-health');
 // [P1-T2] Cross-encoder 精排层
 const reranker = require('./reranker');
 const onboarding = require('./onboarding');
@@ -294,7 +295,7 @@ function scheduleVectorAndLinksUpdate(data) {
   vectorUpdateTimer = setTimeout(async () => {
     vectorUpdateTimer = null;
     try { await rebuildVectorsAndAutoLinks(data); }
-    catch (error) { console.warn('[AI Vault] background vector/links update failed:', error.message); }
+    catch (error) { vectorHealth.failure('', 'background_repair', error); console.warn('[AI Vault] background vector/links update failed:', error.message); }
     // [P3-T2] 检查是否需要自动生成 handoff
     try { await autoGenerateHandoffIfNeeded(data); }
     catch (error) { console.warn('[AI Vault] auto handoff generation failed:', error.message); }
@@ -373,77 +374,45 @@ ${recentResearch}
 
 // [P2-T1][P2-T4][P1-T1] 全量重建向量 + 自动连线（防抖后调用）
 async function rebuildVectorsAndAutoLinks(data) {
-  const perfStart = Date.now();
+  return vectorHealth.exclusive(async () => {
   const index = ensureVaultIndex(data);
-  const indexMs = Date.now() - perfStart;
-  // [P3-T1] 持久化 chunks 到 SQLite（供 seedFromRows 启动时加载）
-  // [P3-lite] 跳过内容未变更的笔记，避免 overlap 改动触发全量 re-embed
-  const replaceStart = Date.now();
-  const existingChunkHashes = store.getFirstChunkHashes();
-  let skippedChunkUpdates = 0;
-  index.documents.forEach(doc => {
-    if (doc.chunks.length > 0) {
-      const firstChunk = doc.chunks[0];
-      const newHash = contentHash(`${doc.hash}:${firstChunk.heading}:${firstChunk.text.slice(0, 200)}`);
-      if (existingChunkHashes.get(doc.id) === newHash) { skippedChunkUpdates++; return; }
+  const existingHashes = store.getFirstChunkHashes();
+  const changedNotes = [];
+  let backupPath = null;
+  for (const doc of index.documents) {
+    // Legacy invalid notes remain untouched; never produce chunks with empty IDs.
+    if (!String(doc.id || '').trim()) continue;
+    const first = doc.chunks[0];
+    if (first && existingHashes.get(doc.id) === contentHash(`${doc.hash}:${first.heading}:${first.text.slice(0, 200)}`)) continue;
+    if (!backupPath) {
+      backupPath = path.join(store.DATA_DIR, `vector-edit-backup-${Date.now()}.db`);
+      await store.getDb().backup(backupPath);
     }
-    store.replaceChunks(doc.id, doc.chunks.map(c => ({ id: c.id, heading: c.heading, text: c.text, hash: contentHash(`${doc.hash}:${c.heading}:${c.text.slice(0, 200)}`) })));
-  });
-  const replaceChunksMs = Date.now() - replaceStart;
-  // [P3-lite] 向量索引也跳过未变更笔记的 chunk（保持与 replaceChunks 一致）
-  const chunksToIndex = [];
-  index.documents.forEach(doc => {
-    if (doc.chunks.length > 0) {
-      const firstChunk = doc.chunks[0];
-      const newHash = contentHash(`${doc.hash}:${firstChunk.heading}:${firstChunk.text.slice(0, 200)}`);
-      if (existingChunkHashes.get(doc.id) === newHash) return; // skip unchanged
-    }
-    doc.chunks.forEach(chunk => {
-      chunksToIndex.push({ chunkId: chunk.id, docId: doc.id, hash: contentHash(`${doc.hash}:${chunk.heading}:${chunk.text.slice(0, 200)}`), text: `${chunk.heading}\n${chunk.text}` });
-    });
-  });
-  const incrementalStart = Date.now();
-  const vectorResult = await vectorStore.buildIncremental(chunksToIndex, { persist: false });
-  const incrementalMs = Date.now() - incrementalStart;
-  // [P1-T1] 向量同时写入 sqlite-vec 持久化索引 + SQLite BLOB 备份
-  const writebackStart = Date.now();
-  const updatedChunkIds = new Set(vectorResult.updatedChunkIds || []);
-  const vecWriteFailures = [];
-  vectorStore.forEachChunk && vectorStore.forEachChunk(chunk => {
-    if (chunk.vec && updatedChunkIds.has(chunk.chunkId)) {
-      store.saveChunkEmbedding(chunk.chunkId, chunk.vec);
-      const vecWrite = store.saveChunkEmbeddingVec(chunk.chunkId, chunk.vec);
-      if (vecWrite && !vecWrite.success && !vecWrite.skipped) {
-        vecWriteFailures.push({ chunkId: chunk.chunkId, error: vecWrite.error });
-      }
-    }
-  });
-  vectorResult.vecWriteFailures = vecWriteFailures;
-  if (vecWriteFailures.length) {
-    console.error(`[AI Vault] ${vecWriteFailures.length} sqlite-vec write(s) failed; details persisted in vector_sync_failures`);
+    const changed = store.getDb().transaction(() => {
+      const current = store.getNote(doc.id);
+      if (!current || contentHash(current.content) !== doc.hash || current.projectId !== doc.projectId || !isNoteActive(current)) return false;
+      vectorHealth.deleteNoteVectors(doc.id);
+      store.replaceChunks(doc.id, doc.chunks.map(c => ({ id:c.id,heading:c.heading,text:c.text,hash:contentHash(`${doc.hash}:${c.heading}:${c.text.slice(0, 200)}`) })));
+      return true;
+    }).immediate();
+    if(changed) changedNotes.push(doc.id);
   }
-  const writebackMs = Date.now() - writebackStart;
-  // 2. 为每篇笔记生成 autoLinks（仅对有向量的笔记）
-  const autoLinksStart = Date.now();
-  const hasSemanticLinks = store.listLinks().some(link => link.type === 'semantic');
-  if (vectorResult.total > 0 && (vectorResult.changed || !hasSemanticLinks)) {
-    // [P3-T1][P2-T2] autoLinks 改写 links 表（type=semantic, rel_type=similar）
-    const updatedDocIds = new Set(vectorResult.updatedDocIds || []);
-    const notesToLink = hasSemanticLinks ? data.notes.filter(note => updatedDocIds.has(note.id)) : data.notes;
-    if (hasSemanticLinks) store.deleteLinksForNotes([...updatedDocIds], 'semantic');
-    else store.clearLinks('semantic');
-    for (const note of notesToLink) {
-      const noteId = note.id;
-      const neighbors = vectorStore.searchDocNeighbors(noteId, 5);
-      const rejectedPairs = (data.rejectedLinks || []).filter(pair => pair.from === noteId || pair.to === noteId).map(pair => pair.from === noteId ? pair.to : pair.from);
-      neighbors
-        .filter(hit => hit.similarity > 0.72 && !rejectedPairs.includes(hit.docId))
-        .forEach(hit => store.saveLink(noteId, hit.docId, 'semantic', Number((hit.similarity * 12).toFixed(2)), Number(hit.similarity.toFixed(4)), 'similar'));
+  const before = vectorHealth.health();
+  const result = before.coverage?.missing ? await vectorHealth.repair({dryRun:false,lockHeld:true,backupPath}) : {after:before,processed:0};
+  // Generate links from persisted vectors, without materializing the whole index.
+  for (const noteId of changedNotes) {
+    const row = store.getDb().prepare('SELECT embedding,project_id FROM chunks WHERE note_id=? AND length(embedding)=2048 LIMIT 1').get(noteId);
+    if (!row) continue;
+    const vec = new Float32Array(row.embedding.buffer.slice(row.embedding.byteOffset,row.embedding.byteOffset+row.embedding.byteLength));
+    const rejected = new Set((data.rejectedLinks || []).filter(pair=>pair.from===noteId || pair.to===noteId).map(pair=>pair.from===noteId?pair.to:pair.from));
+    const neighbors = store.searchVecKnn(vec,6,row.project_id);
+    store.deleteLinksForNotes([noteId],'semantic');
+    for (const hit of neighbors) {
+      if(hit.docId!==noteId && hit.similarity>0.72 && !rejected.has(hit.docId)) store.saveLink(noteId,hit.docId,'semantic',Number((hit.similarity*12).toFixed(2)),hit.similarity,'similar');
     }
   }
-  const autoLinksMs = Date.now() - autoLinksStart;
-  console.log(`[perf] vector-rebuild index=${indexMs}ms replaceChunks=${replaceChunksMs}ms incremental=${incrementalMs}ms writeback=${writebackMs}ms autoLinks=${autoLinksMs}ms total=${Date.now() - perfStart}ms chunks=${chunksToIndex.length} added=${vectorResult.added} reused=${vectorResult.reused} changed=${Boolean(vectorResult.changed)} skipped=${skippedChunkUpdates}`);
-  return vectorResult;
+  return {total:result.after.coverage.actual,added:result.processed,reused:result.after.coverage.actual-result.processed,backend:'sqlite-vec',changed:result.processed>0};
+  });
 }
 
 function normalizeModelBaseUrl(value) {
@@ -927,7 +896,8 @@ function rrfMerge(rankings, k = 60) {
 // [2A] 支持 options.includeExpired=true 透传至 store.searchVecKnn / store.listNoteIdsWithChunks
 async function vectorRank(query, projectId, topK = 20, options = {}) {
   const embedStatus = embedder.getStatus();
-  if (embedStatus.status !== 'ready') return { hits: [], available: false };
+  if (embedStatus.status !== 'ready') await embedder.ensurePipeline();
+  if (embedder.getStatus().status !== 'ready') return { hits: [], available: false };
   const vectors = await embedder.embed([query]);
   if (!vectors.length || !vectors[0].length) return { hits: [], available: false };
   const queryVec = vectors[0];
@@ -2638,19 +2608,66 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { healthy, initialization: { ...vectorInitializationState }, ...result });
   }
 
+  if (pathname === '/api/system/vector-health' && method === 'GET') {
+    return sendJson(res, 200, { ...vectorHealth.health(), initialization: { ...vectorInitializationState } });
+  }
+
+  // Repair directly from persisted chunks, before loading the note snapshot.
+  // One pass, bounded inference, backup first; failures are persisted and visible.
+  if (pathname === '/api/index/rebuild-vectors' && method === 'POST') {
+    const controller = new AbortController();
+    res.on('close', () => { if (!res.writableEnded) controller.abort(); });
+    try {
+      const body = await parseJsonBody(req);
+      if (body.force) throw new Error('强制全量重嵌入不受支持，请使用增量检查/修复');
+      const ids = store.getDb().prepare("SELECT n.id FROM notes n WHERE trim(COALESCE(n.id,''))<>'' AND (n.valid_until IS NULL OR n.valid_until>?) AND NOT EXISTS(SELECT 1 FROM chunks c WHERE c.note_id=n.id)").all(new Date().toISOString());
+      const chunkPlan = ids.map(row => {
+        const note=store.getNote(row.id);
+        return {id:row.id,title:note.title,chunkIds:chunkNote(note).map(c=>c.id)};
+      });
+      const prepareAndRepair = async () => {
+        let chunkBackupPath = null;
+        if(body.dryRun !== true && ids.length) {
+          chunkBackupPath=path.join(store.DATA_DIR, `vector-chunks-backup-${Date.now()}.db`);
+          await store.getDb().backup(chunkBackupPath);
+          for(const row of ids) {
+            if(controller.signal.aborted) break;
+            store.getDb().transaction(()=>{
+              const note=store.getNote(row.id);
+              if(!note || !isNoteActive(note)) return;
+              if(store.getDb().prepare('SELECT 1 FROM chunks WHERE note_id=? LIMIT 1').get(note.id)) return;
+              const hash=contentHash(note.content);
+              store.replaceChunks(note.id,chunkNote(note).map(c=>({id:c.id,heading:c.heading,text:c.text,hash:contentHash(`${hash}:${c.heading}:${c.text.slice(0,200)}`)})));
+            }).immediate();
+            await new Promise(resolve=>setImmediate(resolve));
+          }
+        }
+        const result=await vectorHealth.repair({dryRun:body.dryRun===true,batchSize:body.batchSize,maxBatches:body.maxBatches,signal:controller.signal,lockHeld:body.dryRun!==true,backupPath:chunkBackupPath});
+        return {...result,chunkBackupPath,chunkPlan,plannedNewChunks:chunkPlan.reduce((sum,n)=>sum+n.chunkIds.length,0)};
+      };
+      const result=body.dryRun===true ? await prepareAndRepair() : await vectorHealth.exclusive(prepareAndRepair);
+      return sendJson(res,200,{success:true,...result,vectorResult:{total:result.after?.coverage?.actual ?? result.before.coverage.actual,added:result.processed||0,removed:0,backend:'sqlite-vec'},embedderStatus:embedder.getStatus()});
+    } catch(error) {
+      vectorHealth.failure('', 'api_repair', error);
+      return sendJson(res, 500, { error:error.message, embedderStatus:embedder.getStatus() });
+    }
+  }
+
   // The Index page only needs metadata.  Do this before loadData() so opening
   // the page cannot deserialize every note body or build the full token index.
   if (pathname === '/api/index' && method === 'GET' && query.summary === '1') {
     const summary = store.getIndexSummary();
     const embedStatus = embedder.getStatus();
     const vecStatus = vectorStore.getStatus();
-    const vectorReady = vecStatus.backend !== 'none';
+    const persisted = vectorHealth.health();
+    const vectorReady = persisted.extensionLoaded && persisted.coverage?.actual > 0;
     return sendJson(res, 200, {
       ...summary,
       vectorStatus: vectorReady ? (embedStatus.status === 'ready' ? 'ready' : 'deferred') : 'unavailable',
-      vectorBackend: vecStatus.backend,
-      vectorDimension: vecStatus.dimension,
-      vectorChunkCount: vecStatus.chunkCount,
+      vectorBackend: vectorReady ? 'sqlite-vec' : vecStatus.backend,
+      vectorDimension: persisted.dimension,
+      vectorChunkCount: persisted.coverage?.actual || 0,
+      vectorHealth: persisted,
       embedderModel: embedStatus.model
     });
   }
@@ -2735,23 +2752,6 @@ const server = http.createServer(async (req, res) => {
     cachedIndex = null; // [P3-T1] 清缓存，下次 ensureVaultIndex 重建
     store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'index_rebuild', ip: req.socket.remoteAddress });
     return sendJson(res, 200, { success: true, index });
-  }
-  // [P2-T1] 全量重建向量索引（force=true 时强制重新 embed 所有 chunk）
-  if (pathname === '/api/index/rebuild-vectors' && method === 'POST') {
-    try {
-      const body = await parseJsonBody(req);
-      const index = ensureVaultIndex(data);
-      const chunksToIndex = [];
-      index.documents.forEach(doc => {
-        doc.chunks.forEach(chunk => {
-          chunksToIndex.push({ chunkId: chunk.id, docId: doc.id, hash: contentHash(`${doc.hash}:${chunk.heading}:${chunk.text.slice(0, 200)}`), text: `${chunk.heading}\n${chunk.text}` });
-        });
-      });
-      const result = await vectorStore.buildIncremental(chunksToIndex, { force: Boolean(body.force) });
-      // [P2-T4] 同步触发 autoLinks 重算
-      await rebuildVectorsAndAutoLinks(data);
-      return sendJson(res, 200, { success: true, vectorResult: result, vectorStatus: vectorStore.getStatus(), embedderStatus: embedder.getStatus() });
-    } catch (error) { return sendJson(res, 400, { error: error.message || '向量重建失败' }); }
   }
   // [P2-T2] /api/retrieve 升级为 hybrid 检索（mode 参数：keyword|vector|hybrid，默认 hybrid）
   if (pathname === '/api/retrieve' && method === 'GET') {
@@ -4336,48 +4336,16 @@ JOB_HANDLERS.set('entity-extract', async (payload) => {
 ensureSessionInbox();
 // [T9-followup] 服务先监听；SQLite 向量在后台分批反序列化并让出事件循环，避免大库冷启动阻断 /api/notes。
 async function initializeVectorStore() {
-  const started = Date.now();
+  // SQLite remains authoritative. Do not deserialize every embedding or silently
+  // rebuild/backfill on startup; explicit repair is backed up and observable.
+  const persisted = vectorHealth.health();
   Object.assign(vectorInitializationState, {
-    phase: 'seeding',
-    running: true,
-    batchesProcessed: 0,
-    chunksLoaded: 0,
-    startedAt: new Date(started).toISOString(),
-    completedAt: null,
-    error: null
+    phase:persisted.extensionLoaded && persisted.coverage?.actual>0 ? 'deferred' : 'unavailable',
+    running:false,chunksLoaded:persisted.coverage?.actual || 0,
+    startedAt:new Date().toISOString(),completedAt:new Date().toISOString(),error:persisted.error
   });
-  const rows = [];
-  const batchSize = 250;
-  try {
-    for (let offset = 0; ; offset += batchSize) {
-      const batch = store.listChunksBatch(batchSize, offset);
-      if (!batch.length) break;
-      rows.push(...batch);
-      vectorInitializationState.batchesProcessed += 1;
-      vectorInitializationState.chunksLoaded = rows.length;
-      await new Promise(resolve => setImmediate(resolve));
-    }
-    if (rows.length && rows.some(chunk => chunk.vec)) vectorStore.seedFromRows(rows);
-    else vectorStore.load(); // 仅无 SQLite 向量时兼容遗留文件
-    console.log(`[perf] vector-seed batches=${Math.ceil(rows.length / batchSize)} chunks=${rows.length} total=${Date.now() - started}ms`);
-    vectorInitializationState.phase = 'rebuilding';
-    embedder.warmup();
-    await rebuildVectorsAndAutoLinks(loadData());
-    Object.assign(vectorInitializationState, {
-      phase: 'ready',
-      running: false,
-      completedAt: new Date().toISOString()
-    });
-  } catch (error) {
-    Object.assign(vectorInitializationState, {
-      phase: 'failed',
-      running: false,
-      completedAt: new Date().toISOString(),
-      error: String(error.message || error)
-    });
-    throw error;
-  }
 }
+
 // [P3-T2] HTTPS 支持：配置 TLS 证书时启动 https，否则 http 绑 127.0.0.1
 const listener = () => {
   const proto = USE_TLS ? 'https' : 'http';
@@ -4462,6 +4430,8 @@ setInterval(maybeRunDailyMaintenanceScans, 10 * 60 * 1000).unref();
 maybeRunDailyMaintenanceScans(); // 启动补跑：当天已过调度窗口且尚未执行时立即跑一次
 
 module.exports = {
+  chunkNote,
+  rebuildVectorsAndAutoLinks,
   isNoteActive,
   retrievalIndexNotes,
   resolveProjectId,

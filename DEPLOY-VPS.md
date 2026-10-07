@@ -781,3 +781,13 @@ ps aux | grep ai-vault
 
 **最后更新**：2026-08-23
 **维护者**：AI Vault Team
+
+## 向量持久化健康与增量回填（2026-10-07）
+
+Windows 与 Linux 使用相同的 SQLite 向量流程。服务启动仅报告持久化健康并延迟加载嵌入模型，`deferred` 是正常状态；不自动全量装载/重嵌入。已认证的 `GET /api/system/vector-health` 返回 sqlite-vec 版本、维度、四张影子表行数、有效覆盖、孤立向量、未分块笔记、资源及最近失败。
+
+先以 `POST /api/index/rebuild-vectors` 请求 `{"dryRun":true}`；核对 `coverage.missing`（已有有效分块）与 `chunkPlan` / `plannedNewChunks`（尚未分块笔记）。批准执行后请求 `{}`，服务在首次分块/向量写入之前用 SQLite backup 保留包含 WAL 的快照，按 `batchSize` 1–64 分批处理。可通过 UI 中断，或限制 `maxBatches` 后再次执行续跑；已写向量不会重复生成。失败 HTTP 500 并记录 vector_sync_failures，前端持续显示原因。有效期过滤和空 ID 校验不放宽，notes 不删除，孤立/失效向量保留并单独统计；`force` 全量重嵌入被拒绝。
+
+备份在 `AI_VAULT_DATA_DIR` 下产生，必须预留至少一个数据库快照的额外空间。遗留向量文件也遵循该数据目录，模型缓存仍由 `AI_VAULT_CACHE_DIR` 决定。Linux Node 原生模块须用 ExecStart 实际解释器验证；Windows 可用已有 `AI_VAULT_NODE` 明确解释器。开发验收的 DB/DATA_DIR/CACHE_DIR/INSTANCE_ID_FILE 均需隔离到临时目录。没有新增启动环境变量或 systemd / Docker / Windows 启动脚本参数。
+
+2026-10-07 实例只读证据表明 ai-vault inactive，配置仍指向已不存在的 app 目录。目录恢复、环境路径核对、备份、拉代码、迁移和重启都尚未执行，须另行批准，不能将 GitHub 推送等同于服务生效。详细证据见 [诊断报告](docs/vector-diagnosis-2026-10-07.md)、[副本验证报告](docs/vector-verification-2026-10-07.md)。

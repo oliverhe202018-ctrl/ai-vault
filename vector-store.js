@@ -11,8 +11,9 @@ const fs = require('fs');
 const path = require('path');
 const embedder = require('./embedder');
 
-const VECTORS_BIN = path.join(__dirname, 'vault_vectors.bin');
-const VECTORS_MAP = path.join(__dirname, 'vault_vectors.json');
+const VECTOR_DATA_DIR = process.env.AI_VAULT_DATA_DIR || __dirname;
+const VECTORS_BIN = path.join(VECTOR_DATA_DIR, 'vault_vectors.bin');
+const VECTORS_MAP = path.join(VECTOR_DATA_DIR, 'vault_vectors.json');
 const EXPECTED_DIMENSION = 512;
 
 function isValidVector(vec) {
@@ -126,7 +127,7 @@ async function buildIncremental(chunksToIndex, options = {}) {
   const status = embedder.getStatus();
   if (status.status !== 'ready') {
     store = { dimension: status.dimension, model: status.model, chunks: [], index: null, backend: 'none' };
-    return { added: 0, reused: 0, total: 0, reason: 'embedder unavailable' };
+    throw new Error(`embedder unavailable: ${status.message}`);
   }
 
   const dim = status.dimension;
@@ -171,6 +172,9 @@ async function buildIncremental(chunksToIndex, options = {}) {
   for (let i = 0; i < toEmbed.length; i += EMBED_BATCH) {
     const batch = toEmbed.slice(i, i + EMBED_BATCH);
     const vecs = await embedder.embed(batch.map(c => c.text));
+    if (vecs.length !== batch.length || !vecs.every(vec => isValidVector(vec) && Array.from(vec).every(Number.isFinite))) {
+      throw new Error(`Embedding batch failed: expected ${batch.length} vectors of ${dim} dimensions, received ${vecs.length}; ${embedder.getStatus().message}`);
+    }
     batch.forEach((c, j) => { c.vec = vecs[j] || []; });
     await new Promise(resolve => setImmediate(resolve));
   }

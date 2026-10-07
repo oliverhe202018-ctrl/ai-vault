@@ -1,23 +1,40 @@
-const fs = require('fs');
-const path = require('path');
-
-const root = path.join(__dirname, '..', '..');
-const server = fs.readFileSync(path.join(root, 'server.js'), 'utf8');
-const store = fs.readFileSync(path.join(root, 'store.js'), 'utf8');
-const html = fs.readFileSync(path.join(root, 'public', 'index.html'), 'utf8');
-
-const checks = [
-  ['index panel uses the lightweight summary endpoint', html.includes("vaultJson('/api/index?summary=1')")],
-  ['persisted sqlite-vec is reported separately from memory backend', /function effectiveVectorStatus\([\s\S]*status: embedding\.status === 'ready' \? 'ready' : 'deferred'[\s\S]*backend: 'sqlite-vec'/.test(server)],
-  ['vector query lazily loads the embedding model', /async function vectorRank[\s\S]*await embedder\.ensurePipeline\(\)/.test(server)],
-  ['vector repair no longer forces a full re-embed', !/rebuild-vectors[\s\S]{0,1800}force: Boolean\(body\.force\)/.test(server)],
-  ['vector repair reconciles sqlite rows precisely', /function reconcileVectorIndex\([\s\S]*DELETE FROM chunk_embeddings WHERE chunk_id=\?[\s\S]*INSERT INTO chunk_embeddings\(chunk_id, embedding\)/.test(store)],
-  ['UI describes deferred persisted vectors without an error state', html.includes('向量已持久化') && html.includes('检查/修复向量')]
-];
-
-let failures = 0;
-for (const [name, pass] of checks) {
-  console.log(`${pass ? 'PASS' : 'FAIL'}: ${name}`);
-  if (!pass) failures++;
-}
-if (failures) process.exit(1);
+const assert=require('node:assert/strict');
+const fs=require('fs');
+const os=require('os');
+const path=require('path');
+const root=fs.mkdtempSync(path.join(os.tmpdir(),'vault-vector-status-'));
+process.env.AI_VAULT_DB=path.join(root,'test.db');
+process.env.AI_VAULT_DATA_DIR=root;
+process.env.AI_VAULT_CACHE_DIR=path.join(root,'cache');
+process.env.AI_VAULT_INSTANCE_ID_FILE=path.join(root,'instance');
+process.env.PORT='0';
+const originalLog=console.log;
+console.log=(...args)=>{if(!String(args[0]).startsWith('[AI Vault] token:')) originalLog(...args);};
+const store=require('../../store');
+const embedder=require('../../embedder');
+embedder.embed=async()=>[]; // Explicit inference-boundary failure, unit test only.
+const {server}=require('../../server');
+(async()=>{
+ if(!server.listening) await new Promise(r=>server.once('listening',r));
+ store.saveNote({id:'status-fixture',projectId:'personal-vault',title:'status-fixture',content:'status-fixture'});
+ store.replaceChunks('status-fixture',[{id:'status-fixture:0',text:'status-fixture',heading:'status-fixture',hash:'fixture'}]);
+ const v=new Float32Array(512);v[0]=1;
+ store.saveChunkEmbedding('status-fixture:0',v);store.saveChunkEmbeddingVec('status-fixture:0',v);
+ const base=`http://127.0.0.1:${server.address().port}`;
+ const headers={'x-vault-token':store.getTokenPlaintext(),'Content-Type':'application/json'};
+ const summary=await fetch(base+'/api/index?summary=1',{headers}).then(r=>r.json());
+ assert.equal(summary.vectorBackend,'sqlite-vec');assert.equal(summary.vectorStatus,'deferred');assert.equal(summary.vectorDimension,512);
+ const health=await fetch(base+'/api/system/vector-health',{headers}).then(r=>r.json());
+ assert.equal(health.extensionLoaded,true);assert.equal(health.coverage.actual,1);
+ store.saveNote({id:'status-missing',projectId:'personal-vault',title:'status-missing',content:'status-missing'});
+ store.replaceChunks('status-missing',[{id:'status-missing:0',text:'status-missing',heading:'status-missing',hash:'fixture'}]);
+ const dry=await fetch(base+'/api/index/rebuild-vectors',{method:'POST',headers,body:'{"dryRun":true}'}).then(r=>r.json());
+ assert.equal(dry.before.coverage.missing,1);
+ const response=await fetch(base+'/api/index/rebuild-vectors',{method:'POST',headers,body:'{}'});
+ assert.equal(response.status,500);
+ const error=await response.json();assert.match(error.error,/Embedding unavailable or invalid/);
+ assert(store.listVectorSyncFailures().some(f=>f.operation==='api_repair'));
+ assert(store.getNote('status-missing'));
+ console.log('[UNIT_HTTP_VECTOR_STATUS_PASS]',JSON.stringify({summary:{backend:summary.vectorBackend,status:summary.vectorStatus,dimension:summary.vectorDimension},health:health.coverage,dryRun:dry.before.coverage,errorStatus:response.status,error:error.error}));
+ server.close();store.getDb().close();process.exit(0);
+})().catch(e=>{console.error(e.stack);server.close();process.exit(1);});

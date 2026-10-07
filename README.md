@@ -218,3 +218,13 @@ node bin/ai-vault-bridge.js --target https://avv.6543666.xyz --token YOUR_TOKEN
 ```
 
 配置文件 `bridge-config.json` 自动存储目标地址与凭证，已在 `.gitignore` 中默认排除。
+
+## 向量诊断与修复（Windows / Linux）
+
+启动只检查 SQLite 持久化向量，状态 `deferred` 表示模型按需加载，不代表索引丢失；不在启动时把所有向量载入 JS 内存或自动全量重建。两端均通过已认证的 `GET /api/system/vector-health` 查看扩展、512 维表结构、影子表行数、有效覆盖、孤立向量、未分块笔记、资源及最近失败。
+
+“索引 → 检查/修复向量”先干跑，再以 SQLite backup 备份后分批回填，显示进度，可中断后重试续跑。API 干跑为 `POST /api/index/rebuild-vectors`，请求体 `{"dryRun":true}`；`coverage.missing` 只统计已有有效分块，`chunkPlan` / `plannedNewChunks` 另外列出待分块笔记。执行请求为 `{}`，可传 `batchSize`（1–64）及 `maxBatches`。保留失效笔记与孤立向量，不将全表向量数等同于有效覆盖；不支持 `force` 全量重嵌入。嵌入不可用返回 500 并写入失败记录，不能用 HTTP 200 当成功而忽略数量。
+
+开发验证必须显式将 `AI_VAULT_DB`、`AI_VAULT_DATA_DIR`、`AI_VAULT_CACHE_DIR`、`AI_VAULT_INSTANCE_ID_FILE` 指向隔离目录。Windows 大副本建议放有足够空间的 D 盘；备份需要额外可用空间。`AI_VAULT_DATA_DIR` 同时承载遗留向量文件；模型缓存仍由 `AI_VAULT_CACHE_DIR` 指定。Node 与本机 better-sqlite3 原生 ABI 必须匹配；换 Node 后，应在使用同一运行时的隔离环境安装/验证依赖。Windows 可通过既有 `AI_VAULT_NODE` 明确启动解释器，Linux 使用 systemd 的实际 ExecStart 解释器。不得以删除校验或触发器绕过启动错误。
+
+本次诊断及真实副本验收见 [诊断报告](docs/vector-diagnosis-2026-10-07.md) 和 [验证报告](docs/vector-verification-2026-10-07.md)。生产回填、VPS 路径恢复和服务重启需要另行批准；当前报告中的回填均已在副本执行。

@@ -114,6 +114,10 @@ async function embed(texts) {
       }
     } catch (error) {
       console.warn(`[AI Vault] embed batch failed: ${error.message}`);
+      // Preserve positional alignment: returning a partial array can assign a
+      // later batch's vectors to the wrong chunks. Fail the whole call visibly.
+      statusMessage = `embedding 推理失败：${error.message}`;
+      return [];
     }
   }
   lastUsedAt = Date.now();
