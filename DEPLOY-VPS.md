@@ -791,3 +791,8 @@ Windows 与 Linux 使用相同的 SQLite 向量流程。服务启动仅报告持
 备份在 `AI_VAULT_DATA_DIR` 下产生，必须预留至少一个数据库快照的额外空间。遗留向量文件也遵循该数据目录，模型缓存仍由 `AI_VAULT_CACHE_DIR` 决定。Linux Node 原生模块须用 ExecStart 实际解释器验证；Windows 可用已有 `AI_VAULT_NODE` 明确解释器。开发验收的 DB/DATA_DIR/CACHE_DIR/INSTANCE_ID_FILE 均需隔离到临时目录。没有新增启动环境变量或 systemd / Docker / Windows 启动脚本参数。
 
 2026-10-07 实例只读证据表明 ai-vault inactive，配置仍指向已不存在的 app 目录。目录恢复、环境路径核对、备份、拉代码、迁移和重启都尚未执行，须另行批准，不能将 GitHub 推送等同于服务生效。详细证据见 [诊断报告](docs/vector-diagnosis-2026-10-07.md)、[副本验证报告](docs/vector-verification-2026-10-07.md)。
+# 多模型池升级说明
+
+首次访问模型配置接口前，确认 `AI_VAULT_DB` 所在目录可写且至少有一份数据库的剩余空间。模块使用 SQLite backup（包含 WAL）生成 `.backup-model-pool-<timestamp>` 后才幂等迁移旧配置；备份失败中止并返回错误。密钥沿用 `AI_VAULT_DATA_DIR/vault_secrets.json`，不进入数据库、日志、页面或导出。
+
+Linux/VPS 与 Windows 共用相同迁移和配置逻辑，自动切换默认关闭；在“设置 → 大模型连接”确认当前模型、优先级、每日软上限和冷却期。嵌入模型与 Chat 模型路由独立，升级不会切换嵌入模型。无新增依赖、环境变量或 systemd/Windows 启动脚本要求。经批准发布时需要拉取代码并重启服务；本次未执行 VPS 写入或重启。详见 [多模型池说明](docs/model-pool-20261007.md)。

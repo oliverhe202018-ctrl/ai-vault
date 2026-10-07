@@ -1,7 +1,9 @@
 const { spawn } = require("child_process");
 const http = require("http");
 
-async function waitReady(url, maxRetries = 25) {
+// Historical snapshot startup can exceed 10 seconds; keep readiness bounded
+// without changing any upstream-response assertions.
+async function waitReady(url, maxRetries = 150) {
   for (let i = 0; i < maxRetries; i++) {
     try {
       const res = await fetch(url);

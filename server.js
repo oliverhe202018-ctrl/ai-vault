@@ -9,6 +9,7 @@ const { spawnSync } = require('child_process');
 const zlib = require('zlib');
 // [P3-T1] 数据访问层迁移至 store.js（SQLite），server.js 只改 import 不改业务逻辑
 const store = require('./store');
+const modelPool = require('./model-pool');
 // [P2-T1] 向量检索基础设施（本地离线推理 + 可选 hnswlib）
 const embedder = require('./embedder');
 const vectorStore = require('./vector-store');
@@ -470,6 +471,12 @@ function classifyGeneralError(err) {
 }
 
 async function callConfiguredModel(data, connectionId, messages, options = {}) {
+  const single = options.single || Boolean(options.overrideBaseUrl);
+  const routedOptions = single ? options : { ...options, overrideModel: undefined, overrideApiKey: undefined, overrideBaseUrl: undefined };
+  return modelPool.route(connectionId, connection => callSingleConfiguredModel(data, connection.id, messages, { ...routedOptions, poolConnection: connection }), { ...routedOptions, single });
+}
+
+async function callSingleConfiguredModel(data, connectionId, messages, options = {}) {
   const startTime = Date.now();
   const source = options.source || 'callConfiguredModel';
   const projectId = options.projectId || options.project || null;
@@ -483,7 +490,7 @@ async function callConfiguredModel(data, connectionId, messages, options = {}) {
     const settings = modelSettings(data);
     const id = connectionId || settings.activeConnectionId;
     connId = id;
-    const connection = settings.connections.find(item => item.id === id && item.enabled !== false);
+    const connection = options.poolConnection || settings.connections.find(item => item.id === id && item.enabled !== false);
     if (!connection && !options.overrideBaseUrl) throw new Error('未配置启用中的大模型连接');
     const targetBaseUrl = options.overrideBaseUrl || connection?.baseUrl;
     if (!targetBaseUrl) throw new Error('未配置 API Base URL');
@@ -493,13 +500,15 @@ async function callConfiguredModel(data, connectionId, messages, options = {}) {
     const apiKey = options.overrideApiKey || (connection?.id ? secrets.apiKeys?.[connection.id] : null);
     if (!apiKey) throw new Error('该模型连接尚未保存 API Key');
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 45000);
+    const timer = setTimeout(() => controller.abort(), options.timeoutMs || 45000);
     try {
       const response = await fetch(modelEndpoint(targetBaseUrl), { method: 'POST', signal: controller.signal, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` }, body: JSON.stringify({ model: modelName, messages, temperature: options.temperature ?? 0.2, max_tokens: options.maxTokens ?? 800, response_format: options.json ? { type: 'json_object' } : undefined }) });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) {
         const upstreamMsg = payload.error?.message || (typeof payload.error === 'string' ? payload.error : null) || payload.message;
-        throw new Error(upstreamMsg || `模型请求失败（HTTP ${response.status}）`);
+        const error = new Error(upstreamMsg || `模型请求失败（HTTP ${response.status}）`);
+        error.status = response.status;
+        throw error;
       }
       const rawContent = payload.choices?.[0]?.message?.content ?? payload.choices?.[0]?.message?.reasoning_content;
       if (rawContent === undefined || rawContent === null || (typeof rawContent === 'string' && !rawContent.trim() && !payload.choices?.[0]?.message?.reasoning_content)) {
@@ -514,7 +523,7 @@ async function callConfiguredModel(data, connectionId, messages, options = {}) {
       if (!tokenUsage.totalTokens) tokenUsage.totalTokens = tokenUsage.inputTokens + tokenUsage.outputTokens;
       callSuccess = true;
       const effectiveConn = connection || { id: connId, name: '临时测试', baseUrl: targetBaseUrl, model: modelName, enabled: true };
-      return { connection: publicModelConnection(effectiveConn, secrets), content: typeof rawContent === 'string' ? rawContent : JSON.stringify(rawContent), durationMs: Date.now() - startTime };
+      return { connection: publicModelConnection({ ...effectiveConn, model: modelName }, secrets), content: typeof rawContent === 'string' ? rawContent : JSON.stringify(rawContent), durationMs: Date.now() - startTime, usage: tokenUsage };
     } finally { clearTimeout(timer); }
   } catch (err) {
     callError = err;
@@ -522,7 +531,7 @@ async function callConfiguredModel(data, connectionId, messages, options = {}) {
   } finally {
     const durationMs = Date.now() - startTime;
     const errorCode = callError ? classifyModelError(callError) : null;
-    store.recordUsageEvent({
+    if (!options.poolConnection) store.recordUsageEvent({
       eventType: 'model_call',
       source,
       projectId,
@@ -2687,6 +2696,86 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { suggestions: [], deferred: true });
   }
 
+  // Chat configuration and supplied text requests never load the notes snapshot.
+  if (pathname.startsWith('/api/model-config') || ['/api/model/analyze-import', '/api/model/suggest-tags'].includes(pathname)) {
+    try {
+    const data = { modelSettings: await modelPool.settings() };
+  if (pathname === '/api/model-config' && method === 'GET') {
+    return sendJson(res, 200, await modelPool.settings());
+  }
+  if (pathname === '/api/model-config' && method === 'POST') {
+    try {
+      const body = await parseJsonBody(req);
+      const saved = await modelPool.save(body);
+      data.modelSettings = { activeConnectionId: saved.activeConnectionId, connections: saved.connections };
+      return sendJson(res, 200, saved);
+    } catch (error) { return sendJson(res, 400, { error: error.message || '模型设置保存失败' }); }
+  }
+  if (pathname === '/api/model-config/test' && method === 'POST') {
+    try {
+      const body = await parseJsonBody(req);
+      const result = await callConfiguredModel(data, body.connectionId, [{ role: 'user', content: 'Reply with exactly: ok' }], {
+        source: body.model ? '/api/model-config/test-model' : '/api/model-config/test',
+        single: true,
+        maxTokens: 48,
+        temperature: 0,
+        overrideModel: body.model !== undefined ? String(body.model).trim() : undefined,
+        overrideBaseUrl: body.baseUrl ? String(body.baseUrl).trim() : undefined,
+        overrideApiKey: body.apiKey ? String(body.apiKey).trim() : undefined
+      });
+      return sendJson(res, 200, {
+        success: true,
+        connection: result.connection,
+        reply: (result.content || '').trim().slice(0, 240),
+        durationMs: result.durationMs
+      });
+    } catch (error) { return sendJson(res, 400, { error: error.message || '连接测试失败' }); }
+  }
+  if (pathname === '/api/model-config/models' && method === 'POST') {
+    try {
+      const body = await parseJsonBody(req);
+      return sendJson(res, 200, await fetchConfiguredModelList(data, body.connectionId));
+    } catch (error) { return sendJson(res, 400, { error: error.message || '获取上游模型失败' }); }
+  }
+  if (pathname === '/api/model/analyze-import' && method === 'POST') {
+    try {
+      const body = await parseJsonBody(req);
+      const documents = Array.isArray(body.documents) ? body.documents.slice(0, 12).map(item => ({ path: String(item.path || '').slice(0, 240), content: String(item.content || '').slice(0, 6000) })) : [];
+      if (!documents.length) return sendJson(res, 400, { error: '没有可分析的资料' });
+      const source = documents.map(document => `FILE: ${document.path}\n${document.content}`).join('\n\n---\n\n').slice(0, 50000);
+      const prompt = `请为 AI Vault 归档资料生成严格 JSON，不得编造未出现的事实。格式：{"projectSummary":"","documents":[{"path":"","summary":"","kind":"项目背景|研究|知识","tags":[""]}],"suggestedLinks":[{"from":"","to":"","reason":""}]}. 只总结下列文件：\n\n${source}`;
+      const result = await callConfiguredModel(data, body.connectionId, [{ role: 'system', content: '你是谨慎的本地知识归档助手。只根据提供的文件作答；无法判断时留空。' }, { role: 'user', content: prompt }], { source: '/api/model/analyze-import', json: true, maxTokens: 1800 });
+      const analysis = parseModelJson(result.content);
+      return sendJson(res, 200, { success: true, connection: result.connection, analysis });
+    } catch (error) { return sendJson(res, 400, { error: error.message || '资料分析失败' }); }
+  }
+  // [suggest-tags] 轻量标签建议：只接收 { connectionId, title, content }，仅返回 { tags }，复用 parseModelJson 清洗
+  if (pathname === '/api/model/suggest-tags' && method === 'POST') {
+    const t0 = Date.now();
+    let body = {};
+    try {
+      body = await parseJsonBody(req);
+      const title = String(body.title || '').trim().slice(0, 200);
+      const content = String(body.content || '').trim().slice(0, 4000);
+      if (!title && !content) {
+        store.recordUsageEvent({ eventType: 'tag_suggest', source: '/api/model/suggest-tags', projectId: body.projectId, success: 0, durationMs: Date.now() - t0, resultCount: 0, errorCode: 'validation' });
+        return sendJson(res, 400, { error: '标题和内容不能同时为空' });
+      }
+      const prompt = `请为以下知识库内容生成 3-8 个标签。要求：简体中文；贴合内容主题；避免"笔记"这类过于宽泛的词；仅返回 JSON 数组（例如 ["标签1","标签2"]），不要输出任何其他内容。\n\n标题：${title || '（无）'}\n\n内容：\n${content || '（无）'}`;
+      const result = await callConfiguredModel(data, body.connectionId, [{ role: 'system', content: '你是谨慎的本地知识归档助手。只根据提供的内容生成标签，仅返回 JSON 数组。' }, { role: 'user', content: prompt }], { source: '/api/model/suggest-tags', projectId: body.projectId, json: true, maxTokens: 300 });
+      const parsed = parseModelJson(result.content);
+      const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.tags) ? parsed.tags : [];
+      const tags = [...new Set(list.map(String).map(tag => tag.trim()).filter(Boolean))].slice(0, 8);
+      if (!tags.length) throw new Error('模型未返回可用标签');
+      store.recordUsageEvent({ eventType: 'tag_suggest', source: '/api/model/suggest-tags', projectId: body.projectId, success: 1, durationMs: Date.now() - t0, resultCount: tags.length, metadata: { addedTags: tags.length } });
+      return sendJson(res, 200, { success: true, tags });
+    } catch (error) {
+      store.recordUsageEvent({ eventType: 'tag_suggest', source: '/api/model/suggest-tags', projectId: body?.projectId, success: 0, durationMs: Date.now() - t0, resultCount: 0, errorCode: classifyModelError(error) });
+      return sendJson(res, 400, { error: error.message || '标签生成失败' });
+    }
+  }
+    } catch (error) { return sendJson(res, 500, { error: error.message || '模型池初始化失败' }); }
+  }
   const tLoad0 = Date.now();
   const data = loadRequestBurstData(method);
   const loadDataMs = Date.now() - tLoad0;
@@ -3083,95 +3172,6 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/inbox' && method === 'GET') {
     const notes = query.project ? data.notes.filter(note => (note.projectId || 'personal-vault') === query.project) : data.notes;
     return sendJson(res, 200, { suggestions: archiveSuggestions(notes, buildGraphCached(notes, { includeSuggested: false }, `inbox:${query.project || 'all'}`)) });
-  }
-  if (pathname === '/api/model-config' && method === 'GET') {
-    const secrets = loadSecrets();
-    const settings = modelSettings(data);
-    return sendJson(res, 200, { activeConnectionId: settings.activeConnectionId, connections: settings.connections.map(connection => publicModelConnection(connection, secrets)) });
-  }
-  if (pathname === '/api/model-config' && method === 'POST') {
-    try {
-      const body = await parseJsonBody(req);
-      const incoming = Array.isArray(body.connections) ? body.connections.slice(0, 8) : [];
-      const secrets = loadSecrets();
-      const previous = new Map(modelSettings(data).connections.map(connection => [connection.id, connection]));
-      const connections = incoming.map((item, index) => {
-        const id = String(item.id || `model-${Date.now()}-${index}`).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 60) || `model-${Date.now()}-${index}`;
-        const connection = { id, name: String(item.name || '自定义模型').slice(0, 80), baseUrl: normalizeModelBaseUrl(item.baseUrl), model: String(item.model || '').trim().slice(0, 160), enabled: item.enabled !== false, updatedAt: new Date().toISOString() };
-        if (typeof item.apiKey === 'string' && item.apiKey.trim()) secrets.apiKeys[id] = item.apiKey.trim();
-        else if (previous.has(id) && secrets.apiKeys[id]) secrets.apiKeys[id] = secrets.apiKeys[id];
-        return connection;
-      });
-      const ids = new Set(connections.map(connection => connection.id));
-      Object.keys(secrets.apiKeys || {}).forEach(id => { if (!ids.has(id)) delete secrets.apiKeys[id]; });
-      const activeConnectionId = ids.has(body.activeConnectionId) ? body.activeConnectionId : (connections.find(connection => connection.enabled)?.id || '');
-      connections.forEach(connection => { if (connection.id === activeConnectionId) connection.enabled = true; });
-      data.modelSettings = { activeConnectionId, connections };
-      saveData(data); saveSecrets(secrets);
-      return sendJson(res, 200, { activeConnectionId, connections: connections.map(connection => publicModelConnection(connection, secrets)) });
-    } catch (error) { return sendJson(res, 400, { error: error.message || '模型设置保存失败' }); }
-  }
-  if (pathname === '/api/model-config/test' && method === 'POST') {
-    try {
-      const body = await parseJsonBody(req);
-      const result = await callConfiguredModel(data, body.connectionId, [{ role: 'user', content: 'Reply with exactly: ok' }], {
-        source: body.model ? '/api/model-config/test-model' : '/api/model-config/test',
-        maxTokens: 48,
-        temperature: 0,
-        overrideModel: body.model !== undefined ? String(body.model).trim() : undefined,
-        overrideBaseUrl: body.baseUrl ? String(body.baseUrl).trim() : undefined,
-        overrideApiKey: body.apiKey ? String(body.apiKey).trim() : undefined
-      });
-      return sendJson(res, 200, {
-        success: true,
-        connection: result.connection,
-        reply: (result.content || '').trim().slice(0, 240),
-        durationMs: result.durationMs
-      });
-    } catch (error) { return sendJson(res, 400, { error: error.message || '连接测试失败' }); }
-  }
-  if (pathname === '/api/model-config/models' && method === 'POST') {
-    try {
-      const body = await parseJsonBody(req);
-      return sendJson(res, 200, await fetchConfiguredModelList(data, body.connectionId));
-    } catch (error) { return sendJson(res, 400, { error: error.message || '获取上游模型失败' }); }
-  }
-  if (pathname === '/api/model/analyze-import' && method === 'POST') {
-    try {
-      const body = await parseJsonBody(req);
-      const documents = Array.isArray(body.documents) ? body.documents.slice(0, 12).map(item => ({ path: String(item.path || '').slice(0, 240), content: String(item.content || '').slice(0, 6000) })) : [];
-      if (!documents.length) return sendJson(res, 400, { error: '没有可分析的资料' });
-      const source = documents.map(document => `FILE: ${document.path}\n${document.content}`).join('\n\n---\n\n').slice(0, 50000);
-      const prompt = `请为 AI Vault 归档资料生成严格 JSON，不得编造未出现的事实。格式：{"projectSummary":"","documents":[{"path":"","summary":"","kind":"项目背景|研究|知识","tags":[""]}],"suggestedLinks":[{"from":"","to":"","reason":""}]}. 只总结下列文件：\n\n${source}`;
-      const result = await callConfiguredModel(data, body.connectionId, [{ role: 'system', content: '你是谨慎的本地知识归档助手。只根据提供的文件作答；无法判断时留空。' }, { role: 'user', content: prompt }], { source: '/api/model/analyze-import', json: true, maxTokens: 1800 });
-      const analysis = parseModelJson(result.content);
-      return sendJson(res, 200, { success: true, connection: result.connection, analysis });
-    } catch (error) { return sendJson(res, 400, { error: error.message || '资料分析失败' }); }
-  }
-  // [suggest-tags] 轻量标签建议：只接收 { connectionId, title, content }，仅返回 { tags }，复用 parseModelJson 清洗
-  if (pathname === '/api/model/suggest-tags' && method === 'POST') {
-    const t0 = Date.now();
-    let body = {};
-    try {
-      body = await parseJsonBody(req);
-      const title = String(body.title || '').trim().slice(0, 200);
-      const content = String(body.content || '').trim().slice(0, 4000);
-      if (!title && !content) {
-        store.recordUsageEvent({ eventType: 'tag_suggest', source: '/api/model/suggest-tags', projectId: body.projectId, success: 0, durationMs: Date.now() - t0, resultCount: 0, errorCode: 'validation' });
-        return sendJson(res, 400, { error: '标题和内容不能同时为空' });
-      }
-      const prompt = `请为以下知识库内容生成 3-8 个标签。要求：简体中文；贴合内容主题；避免"笔记"这类过于宽泛的词；仅返回 JSON 数组（例如 ["标签1","标签2"]），不要输出任何其他内容。\n\n标题：${title || '（无）'}\n\n内容：\n${content || '（无）'}`;
-      const result = await callConfiguredModel(data, body.connectionId, [{ role: 'system', content: '你是谨慎的本地知识归档助手。只根据提供的内容生成标签，仅返回 JSON 数组。' }, { role: 'user', content: prompt }], { source: '/api/model/suggest-tags', projectId: body.projectId, json: true, maxTokens: 300 });
-      const parsed = parseModelJson(result.content);
-      const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.tags) ? parsed.tags : [];
-      const tags = [...new Set(list.map(String).map(tag => tag.trim()).filter(Boolean))].slice(0, 8);
-      if (!tags.length) throw new Error('模型未返回可用标签');
-      store.recordUsageEvent({ eventType: 'tag_suggest', source: '/api/model/suggest-tags', projectId: body.projectId, success: 1, durationMs: Date.now() - t0, resultCount: tags.length, metadata: { addedTags: tags.length } });
-      return sendJson(res, 200, { success: true, tags });
-    } catch (error) {
-      store.recordUsageEvent({ eventType: 'tag_suggest', source: '/api/model/suggest-tags', projectId: body?.projectId, success: 0, durationMs: Date.now() - t0, resultCount: 0, errorCode: classifyModelError(error) });
-      return sendJson(res, 400, { error: error.message || '标签生成失败' });
-    }
   }
   if (pathname === '/api/export' && method === 'GET') return sendJson(res, 200, { version: 2, exportedAt: new Date().toISOString(), ...data });
   if (pathname === '/api/sources' && method === 'GET') return sendJson(res, 200, { sources: buildSources(data.notes, query.project, { includeExpired: query.includeExpired === '1' }) });

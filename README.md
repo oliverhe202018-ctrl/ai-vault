@@ -228,3 +228,8 @@ node bin/ai-vault-bridge.js --target https://avv.6543666.xyz --token YOUR_TOKEN
 开发验证必须显式将 `AI_VAULT_DB`、`AI_VAULT_DATA_DIR`、`AI_VAULT_CACHE_DIR`、`AI_VAULT_INSTANCE_ID_FILE` 指向隔离目录。Windows 大副本建议放有足够空间的 D 盘；备份需要额外可用空间。`AI_VAULT_DATA_DIR` 同时承载遗留向量文件；模型缓存仍由 `AI_VAULT_CACHE_DIR` 指定。Node 与本机 better-sqlite3 原生 ABI 必须匹配；换 Node 后，应在使用同一运行时的隔离环境安装/验证依赖。Windows 可通过既有 `AI_VAULT_NODE` 明确启动解释器，Linux 使用 systemd 的实际 ExecStart 解释器。不得以删除校验或触发器绕过启动错误。
 
 本次诊断及真实副本验收见 [诊断报告](docs/vector-diagnosis-2026-10-07.md) 和 [验证报告](docs/vector-verification-2026-10-07.md)。生产回填、VPS 路径恢复和服务重启需要另行批准；当前报告中的回填均已在副本执行。
+# 多模型池配置（Windows / Linux）
+
+“设置 → 大模型连接”支持模型卡片、当前模型、启用和优先级、每日调用/Token 软上限及自动切换。自动切换默认关闭；单模型测试始终只测试选定模型。密钥仍仅保存在 `AI_VAULT_DATA_DIR/vault_secrets.json`，不进入数据库和导出。
+
+首次访问模型配置时先以 SQLite backup 备份 `AI_VAULT_DB`（包含 WAL），随后幂等迁移旧配置；Windows/Linux 均需要数据库目录可写并预留一份数据库空间。没有新增依赖或启动环境变量。VPS 拉取新代码后需要重启；本次开发没有推送或部署。完整设计、用量计量边界和验证见 [多模型池说明](docs/model-pool-20261007.md)。

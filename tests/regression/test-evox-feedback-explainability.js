@@ -13,12 +13,17 @@ const assert = require('assert');
 const path = require('path');
 const fs = require('fs');
 
-const TEST_DB = path.join(__dirname, 'tmp_evox_feedback.db');
-if (fs.existsSync(TEST_DB)) fs.unlinkSync(TEST_DB);
-const bkPath = path.resolve(__dirname, '../../backups/vault_pre_2b_cleanup_20260929.db');
-if (fs.existsSync(bkPath)) {
+// Historical snapshots are opt-in; never silently clone machine-local backups.
+const isolatedRoot = fs.mkdtempSync(path.join(process.env.AI_VAULT_DATA_DIR || require('os').tmpdir(), 'vault-evox-'));
+const TEST_DB = path.join(isolatedRoot, 'test.db');
+const bkPath = process.env.AI_VAULT_TEST_SNAPSHOT;
+if (bkPath) {
+  if (!fs.existsSync(bkPath)) throw new Error('Explicit test snapshot not found: ' + bkPath);
   fs.copyFileSync(bkPath, TEST_DB);
 }
+process.env.AI_VAULT_DATA_DIR ||= isolatedRoot;
+process.env.AI_VAULT_CACHE_DIR ||= path.join(isolatedRoot, 'cache');
+process.env.AI_VAULT_INSTANCE_ID_FILE ||= path.join(isolatedRoot, 'instance');
 process.env.AI_VAULT_DB = TEST_DB;
 
 const store = require('../../store');
