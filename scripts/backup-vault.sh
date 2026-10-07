@@ -2,18 +2,18 @@
 set -eo pipefail
 
 # ==============================================================================
-# AI Vault 数据库全量备份与自动轮转脚本
+# AI Vault 数据库全量备份与自动轮转脚本 (根盘临时快照 + 数据盘落盘)
+# 未压缩临时快照写入 /var/tmp (trap 保证清理)
+# 数据盘门禁：预估压缩大小 + 500MB 安全余量
+# 保留策略：最新 2 份日常滚动备份
 # ==============================================================================
 
-# 配置项（支持环境变量覆盖）
 BD="${BACKUP_DIR:-/opt/ai-vault/backups}"
 DF="${DATA_FILE:-/opt/ai-vault/data/vault.db}"
+TD="${TEMP_BACKUP_DIR:-/var/tmp}"
 LOG_FILE="${LOG_FILE:-/opt/ai-vault/logs/backup.log}"
-RETENTION_DAYS="${RETENTION_DAYS:-7}"                         # 日常备份保留天数（默认7天）
-PRE_UPDATE_RETENTION_DAYS="${PRE_UPDATE_RETENTION_DAYS:-30}" # 发布前快照保留天数（默认30天）
-MIN_AVAIL_PERCENT="${MIN_AVAIL_PERCENT:-10}"                 # 磁盘最低可用百分比门禁（默认10%）
-MIN_AVAIL_MB="${MIN_AVAIL_MB:-2048}"                         # 磁盘最低可用绝对空间门禁（默认2048MB）
-MIN_BACKUPS="${MIN_BACKUPS:-3}"                             # 无论日期至少保留最新三份
+MARGIN_MB="${SAFETY_MARGIN_MB:-500}"
+MIN_BACKUPS="${MIN_BACKUPS:-2}"
 
 DRY_RUN=false
 for arg in "$@"; do
@@ -32,22 +32,12 @@ log() {
   fi
 }
 
-# 获取挂载点可用磁盘空间信息
-get_disk_info() {
+get_avail_mb() {
   local target_dir="$1"
   while [ ! -d "$target_dir" ] && [ "$target_dir" != "/" ]; do
     target_dir="$(dirname "$target_dir")"
   done
-  df -P -k "$target_dir" | awk 'NR==2 {
-    total = $2;
-    used = $3;
-    avail = $4;
-    used_pct = $5;
-    gsub("%", "", used_pct);
-    avail_pct = 100 - used_pct;
-    avail_mb = int(avail / 1024);
-    print avail_pct, avail_mb, used_pct
-  }'
+  df -P -k "$target_dir" | awk 'NR==2 { print int($4 / 1024) }'
 }
 
 human_size() {
@@ -64,54 +54,45 @@ human_size() {
   fi
 }
 
-# 核心清理逻辑：基于修改时间 + 跨命名格式扫描
 clean_backups() {
   local dry_run_mode="$1"
   local total_bytes=0
   local file_count=0
   local files_to_clean=()
-  local accompanying_notes=()
 
-  log "Scanning for expired backups in $BD..."
-  log "Retention policy: Daily backups=${RETENTION_DAYS}d, Pre-update snapshots=${PRE_UPDATE_RETENTION_DAYS}d"
+  log "Scanning for expired rolling backups in $BD..."
+  log "Retention policy: Preserve latest ${MIN_BACKUPS} rolling backups; permanent archives protected."
 
   if [ -d "$BD" ]; then
     local position=0
     while IFS= read -r -d '' entry; do
       local file="${entry#* }"
       [ -f "$file" ] || continue
-      position=$((position + 1))
-      # Newest archives are protected even after prolonged backup failures.
-      if [ "$position" -le "$MIN_BACKUPS" ]; then
-        continue
-      fi
       local fname
       fname="$(basename "$file")"
 
-      # 发布前快照（含 pre_update 或 pre-update）使用独立的更长保留期
-      if [[ "$fname" =~ pre_update|pre-update ]]; then
-        local match
-        match=$(find "$file" -maxdepth 0 -mtime "+$PRE_UPDATE_RETENTION_DAYS" -print 2>/dev/null)
-        if [ -n "$match" ]; then
-          files_to_clean+=("$file")
-        fi
-      else
-        # 其余所有 .gz 归档按 RETENTION_DAYS 清理（彻底杜绝非标命名漏网）
-        local match
-        match=$(find "$file" -maxdepth 0 -mtime "+$RETENTION_DAYS" -print 2>/dev/null)
-        if [ -n "$match" ]; then
-          files_to_clean+=("$file")
-        fi
+      # 永久保留白名单：严禁删除 20260924 归档、tar 归档或前序保护快照
+      if [[ "$fname" =~ 20260924|\.tar$|ai-vault-before ]]; then
+        log "Protected permanent archive: $fname (skipping rotation)"
+        continue
       fi
-    done < <(find "$BD" -maxdepth 1 -type f -name "*.gz" ! -name "*.partial.gz" -printf '%T@ %p\0' 2>/dev/null | sort -z -nr)
+
+      position=$((position + 1))
+      if [ "$position" -le "$MIN_BACKUPS" ]; then
+        log "Preserved rolling backup #${position}: $fname"
+        continue
+      fi
+
+      files_to_clean+=("$file")
+    done < <(find "$BD" -maxdepth 1 -type f -name "vault_*.db.gz" ! -name "*.partial.gz" -printf '%T@ %p\0' 2>/dev/null | sort -z -nr)
   fi
 
   if [ ${#files_to_clean[@]} -eq 0 ]; then
-    log "Clean check: No expired backup archives found (all current backups are within retention period)."
+    log "Clean check: No expired rolling backups found (count within ${MIN_BACKUPS})."
     return 0
   fi
 
-  log "Found ${#files_to_clean[@]} expired archive(s) eligible for removal:"
+  log "Found ${#files_to_clean[@]} old archive(s) eligible for rotation:"
   for f in "${files_to_clean[@]}"; do
     local fsize
     fsize=$(stat -c %s "$f" 2>/dev/null || wc -c < "$f" 2>/dev/null || echo 0)
@@ -121,29 +102,15 @@ clean_backups() {
     fsize_h=$(human_size "$fsize")
     local fmtime
     fmtime=$(stat -c %y "$f" 2>/dev/null | cut -d'.' -f1 || echo "unknown")
-
-    # 匹配伴随的版本说明文件（如 version_pre_update_*.txt）
-    local base_f
-    base_f="$(basename "$f")"
-    local dir_f
-    dir_f="$(dirname "$f")"
-    local txt_f=""
-    if [[ "$base_f" =~ ^vault_pre_update_(.+)\.db\.gz$ ]]; then
-      txt_f="$dir_f/version_pre_update_${BASH_REMATCH[1]}.txt"
-    fi
+    local sha_file="${f}.sha256"
 
     if [ "$dry_run_mode" = true ]; then
       echo "  [DRY-RUN] Would remove archive: $f (size: $fsize_h, mtime: $fmtime)"
-      if [ -n "$txt_f" ] && [ -f "$txt_f" ]; then
-        echo "  [DRY-RUN] Would remove note:    $txt_f"
-      fi
+      if [ -f "$sha_file" ]; then echo "  [DRY-RUN] Would remove checksum: $sha_file"; fi
     else
-      log "Removing archive: $f (size: $fsize_h, mtime: $fmtime)"
+      log "Removing rotated archive: $f (size: $fsize_h, mtime: $fmtime)"
       rm -f "$f"
-      if [ -n "$txt_f" ] && [ -f "$txt_f" ]; then
-        log "Removing note:    $txt_f"
-        rm -f "$txt_f"
-      fi
+      if [ -f "$sha_file" ]; then rm -f "$sha_file"; fi
     fi
   done
 
@@ -160,57 +127,80 @@ clean_backups() {
 # 执行流程
 # ==============================================================================
 
-if ! [[ "$MIN_BACKUPS" =~ ^[0-9]+$ ]] || [ "$MIN_BACKUPS" -lt 3 ]; then
-  log "[ERROR] MIN_BACKUPS must be an integer >= 3."
+if ! [[ "$MIN_BACKUPS" =~ ^[0-9]+$ ]] || [ "$MIN_BACKUPS" -lt 1 ]; then
+  log "[ERROR] MIN_BACKUPS must be an integer >= 1."
   exit 1
 fi
 if [ ! -f "$DF" ]; then
-  log "[CRITICAL] Database source file not found: $DF; no backup cleanup performed."
+  log "[CRITICAL] Database source file not found: $DF; aborting backup. No cleanup performed."
   exit 1
 fi
+
 if [ "$DRY_RUN" != true ]; then
-  mkdir -p "$BD" "$(dirname "$LOG_FILE")"
-  # Serialize backup and rotation. Do not let concurrent runs prune each other's output.
+  mkdir -p "$BD" "$TD" "$(dirname "$LOG_FILE")"
   exec 9>"$BD/.backup.lock"
-  flock -n 9 || { log "[ERROR] Another backup is running; no cleanup performed."; exit 1; }
+  if ! flock -n 9; then
+    log "[CRITICAL] Lock acquisition failed: another backup process holds $BD/.backup.lock. Aborting."
+    exit 1
+  fi
 fi
 
-# 1. 磁盘门禁前置检查
-read -r disk_avail_pct disk_avail_mb disk_used_pct < <(get_disk_info "$BD")
-log "Disk status: Available=${disk_avail_pct}% (${disk_avail_mb}MB), Used=${disk_used_pct}%, Threshold=${MIN_AVAIL_PERCENT}% (${MIN_AVAIL_MB}MB)"
+db_bytes=$(stat -c %s "$DF" 2>/dev/null || wc -c < "$DF")
+db_mb=$(( (db_bytes + 1048575) / 1048576 ))
+comp_est_mb=$(( (db_mb * 60 + 99) / 100 ))
 
-if [ "$disk_avail_pct" -lt "$MIN_AVAIL_PERCENT" ] || [ "$disk_avail_mb" -lt "$MIN_AVAIL_MB" ]; then
-  log "[WARN] Disk space is below safety threshold! (avail: ${disk_avail_pct}%, ${disk_avail_mb}MB)"
-  log "[CRITICAL] Aborting backup creation; existing backups preserved, no cleanup performed."
+# 1. 根盘空间门禁 (/var/tmp): 必须能容纳未压缩快照 (db_mb + margin)
+root_gate_mb=$(( db_mb + MARGIN_MB ))
+root_avail_mb=$(get_avail_mb "$TD")
+log "Root disk (/var/tmp): Available=${root_avail_mb}MB, Required Gate=${root_gate_mb}MB (DB=${db_mb}MB + Margin=${MARGIN_MB}MB)"
+if [ "$root_avail_mb" -lt "$root_gate_mb" ]; then
+  log "[CRITICAL] Root disk (/var/tmp) space insufficient! (avail: ${root_avail_mb}MB < required: ${root_gate_mb}MB). Aborting."
   exit 1
 fi
 
-# 2. 生成新备份
+# 2. 数据盘空间门禁 ($BD): 仅接收压缩后快照 (comp_est_mb + margin)
+data_gate_mb=$(( comp_est_mb + MARGIN_MB ))
+data_avail_mb=$(get_avail_mb "$BD")
+log "Data disk ($BD): Available=${data_avail_mb}MB, Required Gate=${data_gate_mb}MB (CompEst=${comp_est_mb}MB + Margin=${MARGIN_MB}MB)"
+if [ "$data_avail_mb" -lt "$data_gate_mb" ]; then
+  log "[CRITICAL] Data disk space insufficient! (avail: ${data_avail_mb}MB < required: ${data_gate_mb}MB). Aborting."
+  exit 1
+fi
+
+# 3. 预览模式
 if [ "$DRY_RUN" = true ]; then
-  log "[DRY-RUN] Mode: PREVIEW ONLY. Skipping actual database backup generation."
-  log "[DRY-RUN] Target would be: $BD/vault_<TIMESTAMP>.db.gz"
-  log "[DRY-RUN] Cleanup preview only; actual cleanup requires a successful new backup."
+  log "[DRY-RUN] Mode: PREVIEW ONLY. Skipping snapshot creation."
+  log "[DRY-RUN] Uncompressed temp would be: $TD/.vault_<TIMESTAMP>.XXXXXX"
+  log "[DRY-RUN] Final archive would be: $BD/vault_<TIMESTAMP>.db.gz"
   clean_backups true
   exit 0
 fi
 
+# 4. 生成备份快照 (未压缩快照写入 /var/tmp，trap 严密保证清理)
 TS=$(date +%Y%m%d_%H%M%S)
-BF=$(mktemp "$BD/.vault_${TS}.XXXXXX")
-FINAL_FILE="$BD/vault_${TS}_$$.db.gz"
-trap 'rm -f -- "$BF" "$BF.gz"' EXIT
+BF=$(mktemp "$TD/.vault_${TS}.XXXXXX")
+FINAL_FILE="$BD/vault_${TS}.db.gz"
+trap 'rm -f -- "$BF" "$BF.gz"' EXIT INT TERM
 
-log "Starting SQLite database backup (.backup '$BF')..."
+log "Creating database snapshot in $TD (.backup '$BF')..."
 if ! sqlite3 "$DF" ".backup '$BF'"; then
   log "[CRITICAL] SQLite backup failed; existing backups preserved, no cleanup performed."
   exit 1
 fi
 
-log "Compressing backup file with gzip..."
+log "Compressing backup in $TD with gzip..."
 if ! gzip -f "$BF" || ! gzip -t "$BF.gz"; then
   log "[CRITICAL] Backup compression/verification failed; existing backups preserved, no cleanup performed."
   exit 1
 fi
 mv -- "$BF.gz" "$FINAL_FILE"
+
+# 计算并记录 SHA256
+sha256sum "$FINAL_FILE" > "${FINAL_FILE}.sha256"
+
 FINAL_SIZE=$(stat -c %s "$FINAL_FILE" 2>/dev/null || echo 0)
-log "Backup successful: $(basename "$FINAL_FILE") ($(human_size "$FINAL_SIZE"))"
+FINAL_SHA=$(awk '{print $1}' "${FINAL_FILE}.sha256")
+log "Backup verified & completed: $(basename "$FINAL_FILE") ($(human_size "$FINAL_SIZE"), SHA256=${FINAL_SHA})"
+
+# 只有在本次备份成功并经验证后，才触发过期轮转清理
 clean_backups false
