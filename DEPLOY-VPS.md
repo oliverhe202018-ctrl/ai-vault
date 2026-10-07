@@ -58,7 +58,7 @@
 sudo apt update && sudo apt upgrade -y
 
 # 2. 安装必要依赖
-sudo apt install -y curl git build-essential sqlite3
+sudo apt install -y curl git build-essential sqlite3 util-linux
 
 # 3. 安装 Node.js 22 LTS
 curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
@@ -308,6 +308,8 @@ sudo logrotate -d /etc/logrotate.d/ai-vault
 ```
 
 ### 2.9 配置自动备份
+
+脚本先确认数据库存在及空间充足，再用 `flock`（util-linux）串行执行 SQLite backup、压缩和 `gzip -t` 校验；只有新备份成功后才清理过期文件。数据库缺失、锁冲突、空间不足或备份失败时返回非零并明确告警，保留全部旧备份。按修改时间始终保留最新至少三份 `.gz`，其余日常备份默认保留 7 天、发布前快照 30 天；`MIN_BACKUPS` 可增加但不可低于 3。磁盘不足不会通过先删备份释放空间，应先扩容或另行批准人工处理。`--dry-run` 不创建目录、备份或锁文件，也不追加日志，只预览候选；预览不代表有权在备份失败时清理。
 
 ```bash
 # 复制备份脚本

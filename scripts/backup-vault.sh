@@ -13,6 +13,7 @@ RETENTION_DAYS="${RETENTION_DAYS:-7}"                         # 日常备份保�
 PRE_UPDATE_RETENTION_DAYS="${PRE_UPDATE_RETENTION_DAYS:-30}" # 发布前快照保留天数（默认30天）
 MIN_AVAIL_PERCENT="${MIN_AVAIL_PERCENT:-10}"                 # 磁盘最低可用百分比门禁（默认10%）
 MIN_AVAIL_MB="${MIN_AVAIL_MB:-2048}"                         # 磁盘最低可用绝对空间门禁（默认2048MB）
+MIN_BACKUPS="${MIN_BACKUPS:-3}"                             # 无论日期至少保留最新三份
 
 DRY_RUN=false
 for arg in "$@"; do
@@ -26,7 +27,7 @@ log() {
   echo "$msg"
   local log_dir
   log_dir="$(dirname "$LOG_FILE")"
-  if [ -d "$log_dir" ] && [ -w "$log_dir" ]; then
+  if [ "$DRY_RUN" != true ] && [ -d "$log_dir" ] && [ -w "$log_dir" ]; then
     echo "$msg" >> "$LOG_FILE"
   fi
 }
@@ -75,8 +76,15 @@ clean_backups() {
   log "Retention policy: Daily backups=${RETENTION_DAYS}d, Pre-update snapshots=${PRE_UPDATE_RETENTION_DAYS}d"
 
   if [ -d "$BD" ]; then
-    while IFS= read -r -d '' file; do
+    local position=0
+    while IFS= read -r -d '' entry; do
+      local file="${entry#* }"
       [ -f "$file" ] || continue
+      position=$((position + 1))
+      # Newest archives are protected even after prolonged backup failures.
+      if [ "$position" -le "$MIN_BACKUPS" ]; then
+        continue
+      fi
       local fname
       fname="$(basename "$file")"
 
@@ -95,7 +103,7 @@ clean_backups() {
           files_to_clean+=("$file")
         fi
       fi
-    done < <(find "$BD" -maxdepth 1 -type f -name "*.gz" -print0 2>/dev/null)
+    done < <(find "$BD" -maxdepth 1 -type f -name "*.gz" ! -name "*.partial.gz" -printf '%T@ %p\0' 2>/dev/null | sort -z -nr)
   fi
 
   if [ ${#files_to_clean[@]} -eq 0 ]; then
@@ -152,8 +160,20 @@ clean_backups() {
 # 执行流程
 # ==============================================================================
 
-mkdir -p "$BD"
-mkdir -p "$(dirname "$LOG_FILE")"
+if ! [[ "$MIN_BACKUPS" =~ ^[0-9]+$ ]] || [ "$MIN_BACKUPS" -lt 3 ]; then
+  log "[ERROR] MIN_BACKUPS must be an integer >= 3."
+  exit 1
+fi
+if [ ! -f "$DF" ]; then
+  log "[CRITICAL] Database source file not found: $DF; no backup cleanup performed."
+  exit 1
+fi
+if [ "$DRY_RUN" != true ]; then
+  mkdir -p "$BD" "$(dirname "$LOG_FILE")"
+  # Serialize backup and rotation. Do not let concurrent runs prune each other's output.
+  exec 9>"$BD/.backup.lock"
+  flock -n 9 || { log "[ERROR] Another backup is running; no cleanup performed."; exit 1; }
+fi
 
 # 1. 磁盘门禁前置检查
 read -r disk_avail_pct disk_avail_mb disk_used_pct < <(get_disk_info "$BD")
@@ -161,43 +181,36 @@ log "Disk status: Available=${disk_avail_pct}% (${disk_avail_mb}MB), Used=${disk
 
 if [ "$disk_avail_pct" -lt "$MIN_AVAIL_PERCENT" ] || [ "$disk_avail_mb" -lt "$MIN_AVAIL_MB" ]; then
   log "[WARN] Disk space is below safety threshold! (avail: ${disk_avail_pct}%, ${disk_avail_mb}MB)"
-  log "Triggering automatic expired backup cleanup before deciding backup execution..."
-  clean_backups "$DRY_RUN"
-  
-  read -r disk_avail_pct disk_avail_mb disk_used_pct < <(get_disk_info "$BD")
-  log "Disk status after cleanup: Available=${disk_avail_pct}% (${disk_avail_mb}MB)"
-  
-  if [ "$disk_avail_pct" -lt "$MIN_AVAIL_PERCENT" ] || [ "$disk_avail_mb" -lt "$MIN_AVAIL_MB" ]; then
-    log "[CRITICAL] Disk space remains below safety threshold (${disk_avail_pct}% < ${MIN_AVAIL_PERCENT}% or ${disk_avail_mb}MB < ${MIN_AVAIL_MB}MB)."
-    log "[CRITICAL] Aborting backup creation to protect server from disk exhaustion (SQLITE_FULL)."
-    exit 1
-  fi
-else
-  # 正常轮转清理超期文件
-  clean_backups "$DRY_RUN"
+  log "[CRITICAL] Aborting backup creation; existing backups preserved, no cleanup performed."
+  exit 1
 fi
 
 # 2. 生成新备份
 if [ "$DRY_RUN" = true ]; then
   log "[DRY-RUN] Mode: PREVIEW ONLY. Skipping actual database backup generation."
   log "[DRY-RUN] Target would be: $BD/vault_<TIMESTAMP>.db.gz"
+  log "[DRY-RUN] Cleanup preview only; actual cleanup requires a successful new backup."
+  clean_backups true
   exit 0
 fi
 
-if [ ! -f "$DF" ]; then
-  log "[ERROR] Database source file not found: $DF"
+TS=$(date +%Y%m%d_%H%M%S)
+BF=$(mktemp "$BD/.vault_${TS}.XXXXXX")
+FINAL_FILE="$BD/vault_${TS}_$$.db.gz"
+trap 'rm -f -- "$BF" "$BF.gz"' EXIT
+
+log "Starting SQLite database backup (.backup '$BF')..."
+if ! sqlite3 "$DF" ".backup '$BF'"; then
+  log "[CRITICAL] SQLite backup failed; existing backups preserved, no cleanup performed."
   exit 1
 fi
 
-TS=$(date +%Y%m%d_%H%M%S)
-BF="$BD/vault_$TS.db"
-
-log "Starting SQLite database backup (.backup '$BF')..."
-sqlite3 "$DF" ".backup '$BF'"
-
 log "Compressing backup file with gzip..."
-gzip -f "$BF"
-
-FINAL_FILE="${BF}.gz"
+if ! gzip -f "$BF" || ! gzip -t "$BF.gz"; then
+  log "[CRITICAL] Backup compression/verification failed; existing backups preserved, no cleanup performed."
+  exit 1
+fi
+mv -- "$BF.gz" "$FINAL_FILE"
 FINAL_SIZE=$(stat -c %s "$FINAL_FILE" 2>/dev/null || echo 0)
 log "Backup successful: $(basename "$FINAL_FILE") ($(human_size "$FINAL_SIZE"))"
+clean_backups false

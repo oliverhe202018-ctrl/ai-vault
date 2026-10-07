@@ -228,6 +228,10 @@ node bin/ai-vault-bridge.js --target https://avv.6543666.xyz --token YOUR_TOKEN
 开发验证必须显式将 `AI_VAULT_DB`、`AI_VAULT_DATA_DIR`、`AI_VAULT_CACHE_DIR`、`AI_VAULT_INSTANCE_ID_FILE` 指向隔离目录。Windows 大副本建议放有足够空间的 D 盘；备份需要额外可用空间。`AI_VAULT_DATA_DIR` 同时承载遗留向量文件；模型缓存仍由 `AI_VAULT_CACHE_DIR` 指定。Node 与本机 better-sqlite3 原生 ABI 必须匹配；换 Node 后，应在使用同一运行时的隔离环境安装/验证依赖。Windows 可通过既有 `AI_VAULT_NODE` 明确启动解释器，Linux 使用 systemd 的实际 ExecStart 解释器。不得以删除校验或触发器绕过启动错误。
 
 本次诊断及真实副本验收见 [诊断报告](docs/vector-diagnosis-2026-10-07.md) 和 [验证报告](docs/vector-verification-2026-10-07.md)。生产回填、VPS 路径恢复和服务重启需要另行批准；当前报告中的回填均已在副本执行。
+# Linux 定时备份
+
+Linux 定时备份使用 `scripts/backup-vault.sh`，依赖 sqlite3、gzip 和 util-linux 的 flock。新备份完成并通过压缩校验后才清理，按修改时间保留最新至少三份；源库不存在、空间不足、锁冲突或执行失败时保留全部旧备份并返回非零。`MIN_BACKUPS` 默认 3 且不能更小；日常/发布前快照的其余文件分别按 7/30 天轮转。`--dry-run` 只预览，不落文件。Windows 启动与守护脚本没有变更，Node 原生 ABI 必须与所选运行时一致。详细备份步骤见 [DEPLOY-VPS.md](DEPLOY-VPS.md)。
+
 # 多模型池配置（Windows / Linux）
 
 “设置 → 大模型连接”支持模型卡片、当前模型、启用和优先级、每日调用/Token 软上限及自动切换。自动切换默认关闭；单模型测试始终只测试选定模型。密钥仍仅保存在 `AI_VAULT_DATA_DIR/vault_secrets.json`，不进入数据库和导出。
