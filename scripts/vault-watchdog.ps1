@@ -53,20 +53,32 @@ if (-not $Once) {
 }
 
 function Write-WatchdogLog([string]$Message) {
+    try {
+        if ((Test-Path -LiteralPath $watchdogLog) -and ((Get-Item -LiteralPath $watchdogLog).Length -gt 10MB)) {
+            $log2 = "$watchdogLog.2"
+            $log1 = "$watchdogLog.1"
+            if (Test-Path -LiteralPath $log1) { Move-Item -LiteralPath $log1 -Destination $log2 -Force -ErrorAction SilentlyContinue }
+            Move-Item -LiteralPath $watchdogLog -Destination $log1 -Force -ErrorAction SilentlyContinue
+        }
+    } catch {}
     Add-Content -LiteralPath $watchdogLog -Value "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $Message" -Encoding UTF8
 }
 
-# Bootstrap node resolution: only finds an interpreter able to run watchdog-core.js.
-# Cross-platform resolution (systemd installer etc.) lives in core: node scripts/watchdog-core.js resolve-node.
+# Bootstrap node resolution: resolves runtime node and verifies native module ABI compatibility
 function Test-NodeUsable([string]$FilePath) {
     try {
+        $probeScript = Join-Path $vaultRoot 'scripts\watchdog-core.js'
         $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
         $startInfo.FileName = $FilePath
-        $startInfo.Arguments = '-e "process.exit(+process.versions.node.split(''.'')[0]>=18?0:1)"'
+        if (Test-Path -LiteralPath $probeScript) {
+            $startInfo.Arguments = "`"$probeScript`" probe-node `"$FilePath`" --probe-module better-sqlite3"
+        } else {
+            $startInfo.Arguments = '-e "const v=+process.versions.node.split(''.'')[0];if(v<18)process.exit(2);try{const M=require(''better-sqlite3'');new M('':memory:'').close()}catch(e){process.exit(1)}process.exit(0)"'
+        }
         $startInfo.UseShellExecute = $false
         $startInfo.CreateNoWindow = $true
         $probe = [System.Diagnostics.Process]::Start($startInfo)
-        if (-not $probe.WaitForExit(5000)) {
+        if (-not $probe.WaitForExit(8000)) {
             try { $probe.Kill() } catch {}
             return $false
         }
@@ -297,6 +309,10 @@ while ($true) {
                     Restart-OwnedServer ([int]$cls.listenerPid) $cycle.reason | Out-Null
                 } else {
                     Write-WatchdogLog "CONTRACT_FAILURE reason=$($cycle.reason) action=no_foreign_restart"
+                }
+                if ($cycle.reason -eq 'start' -or $cycle.reason -eq 'listener_missing' -or $cycle.reason -like '*start_failed*') {
+                    Write-WatchdogLog "CIRCUIT_BREAKER consecutive_failures=$consecutiveFailures entering_cooldown=300s"
+                    Start-Sleep -Seconds 300
                 }
                 $consecutiveFailures = 0
             }
