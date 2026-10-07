@@ -170,6 +170,26 @@ sudo systemctl enable --now ai-vault
 sudo systemctl status ai-vault
 ```
 
+**大库冷启动超时与就绪探测 Drop-in 配置（推荐）**：
+当 SQLite 生产数据库体积较大（>1GB）时，系统底层启动加载与 WAL 页面初始化需要额外的 I/O 准备时间。建议添加 Drop-in 覆盖配置，将启动超时放宽至 180s 并在探测前留出 30s 平滑缓冲：
+
+```bash
+sudo mkdir -p /etc/systemd/system/ai-vault.service.d
+cat << 'EOF' | sudo tee /etc/systemd/system/ai-vault.service.d/30-startup-timeout.conf
+[Service]
+TimeoutStartSec=180s
+ExecStartPost=
+ExecStartPost=/usr/bin/sleep 30
+ExecStartPost=/usr/bin/node /opt/ai-vault/app/scripts/watchdog-core.js verify --port 3000 --vault-root /opt/ai-vault/app --expected-version git --expected-contract 1 --token-file /opt/ai-vault/data/.vault-token --server-path /opt/ai-vault/app/server.js
+EOF
+
+# 热重载生效（无需重启服务）
+sudo systemd-analyze verify /etc/systemd/system/ai-vault.service
+sudo systemctl daemon-reload
+```
+
+*回滚方法*：执行 `sudo rm -f /etc/systemd/system/ai-vault.service.d/30-startup-timeout.conf && sudo systemctl daemon-reload`。
+
 **首次启动后**，admin token 会生成在 `/opt/ai-vault/data/.vault-token`：
 ```bash
 sudo cat /opt/ai-vault/data/.vault-token
@@ -309,7 +329,11 @@ sudo logrotate -d /etc/logrotate.d/ai-vault
 
 ### 2.9 配置自动备份
 
-脚本先确认数据库存在及空间充足，再用 `flock`（util-linux）串行执行 SQLite backup、压缩和 `gzip -t` 校验；只有新备份成功后才清理过期文件。数据库缺失、锁冲突、空间不足或备份失败时返回非零并明确告警，保留全部旧备份。按修改时间始终保留最新至少三份 `.gz`，其余日常备份默认保留 7 天、发布前快照 30 天；`MIN_BACKUPS` 可增加但不可低于 3。磁盘不足不会通过先删备份释放空间，应先扩容或另行批准人工处理。`--dry-run` 不创建目录、备份或锁文件，也不追加日志，只预览候选；预览不代表有权在备份失败时清理。
+脚本先确认数据库存在及磁盘空间是否达到动态安全门禁，再用 `flock`（util-linux）串行执行 SQLite backup、压缩和 `gzip -t` 校验；**只有在新备份成功且校验通过后，才清理过期备份**。数据库缺失、锁冲突、空间不足或备份失败时返回非零并明确告警，保留全部旧备份。
+
+- **保留策略**：日常备份按修改时间滚动保留最新 **2 份**（`MIN_BACKUPS=2`）；白名单永久保护历史基线（如 `20260924` 及 `.tar` 归档），严禁任何脚本轮转删除。
+- **动态磁盘安全门禁**：按公式 `数据库实际体积 + 预估压缩体积(60%) + 安全缓冲余量(500MB)` 动态计算。由于备份过程会先生成未压缩 SQLite 快照（约 1.05GB），在 gzip 压缩完成前会与未压缩副本短暂共存，峰值磁盘瞬时占用约为 `1.65 × 数据库体积`。动态门禁可确保磁盘在承受峰值后仍留有至少 500MB 安全缓冲，杜绝备份中途打满数据盘。
+- **干跑预览**：支持 `--dry-run` 参数，仅打印磁盘门禁评估与清理候选，不创建文件、不写日志、不淘汰任何归档。
 
 ```bash
 # 复制备份脚本
@@ -317,10 +341,13 @@ sudo cp scripts/backup-vault.sh /opt/ai-vault/scripts/
 sudo chmod 755 /opt/ai-vault/scripts/backup-vault.sh
 sudo chown avault:avault /opt/ai-vault/scripts/backup-vault.sh
 
+# 测试干跑预览
+sudo -u avault /opt/ai-vault/scripts/backup-vault.sh --dry-run
+
 # 添加 cron 任务（每天凌晨 3 点）
 (sudo crontab -u avault -l 2>/dev/null; echo "0 3 * * * /opt/ai-vault/scripts/backup-vault.sh") | sudo crontab -u avault -
 
-# 手动测试备份
+# 手动触发全量备份测试
 sudo -u avault /opt/ai-vault/scripts/backup-vault.sh
 ls -lh /opt/ai-vault/backups/
 ```
