@@ -2,10 +2,11 @@
 set -eo pipefail
 
 # ==============================================================================
-# AI Vault 数据库全量备份与自动轮转脚本 (根盘临时快照 + 数据盘落盘)
-# 未压缩临时快照写入 /var/tmp (trap 保证清理)
-# 数据盘门禁：预估压缩大小 + 500MB 安全余量
-# 保留策略：最新 2 份日常滚动备份
+# AI Vault Database Full Backup & Rotation Script
+# Temporary uncompressed DB is written to /var/tmp (.partial pattern)
+# Destination receives .partial.gz, verified via gzip -t before atomic rename
+# Root Disk Gate: DB Size + 500MB | Data Disk Gate: Comp Size + 500MB
+# Retention: 2 Rolling Backups (Whitelisted Permanent Archives Strictly Protected)
 # ==============================================================================
 
 BD="${BACKUP_DIR:-/opt/ai-vault/backups}"
@@ -84,7 +85,7 @@ clean_backups() {
       fi
 
       files_to_clean+=("$file")
-    done < <(find "$BD" -maxdepth 1 -type f -name "vault_*.db.gz" ! -name "*.partial.gz" -printf '%T@ %p\0' 2>/dev/null | sort -z -nr)
+    done < <(find "$BD" -maxdepth 1 -type f -name "vault_*.db.gz" ! -name "*.partial" ! -name "*.partial.gz" -printf '%T@ %p\0' 2>/dev/null | sort -z -nr)
   fi
 
   if [ ${#files_to_clean[@]} -eq 0 ]; then
@@ -170,17 +171,20 @@ fi
 # 3. 预览模式
 if [ "$DRY_RUN" = true ]; then
   log "[DRY-RUN] Mode: PREVIEW ONLY. Skipping snapshot creation."
-  log "[DRY-RUN] Uncompressed temp would be: $TD/.vault_<TIMESTAMP>.XXXXXX"
+  log "[DRY-RUN] Uncompressed temp would be: $TD/.vault_<TIMESTAMP>.XXXXXX.partial"
   log "[DRY-RUN] Final archive would be: $BD/vault_<TIMESTAMP>.db.gz"
   clean_backups true
   exit 0
 fi
 
-# 4. 生成备份快照 (未压缩快照写入 /var/tmp，trap 严密保证清理)
+# 4. 生成备份快照 (先写 .partial，完整性校验后原子更名)
 TS=$(date +%Y%m%d_%H%M%S)
-BF=$(mktemp "$TD/.vault_${TS}.XXXXXX")
+BF=$(mktemp "$TD/.vault_${TS}.XXXXXX.partial")
+PARTIAL_DEST="$BD/.vault_${TS}.db.gz.partial"
 FINAL_FILE="$BD/vault_${TS}.db.gz"
-trap 'rm -f -- "$BF" "$BF.gz"' EXIT INT TERM
+
+# 无论任何异常退出，trap 均严格清理残缺中间文件，杜绝垃圾残留
+trap 'rm -f -- "$BF" "$BF.gz" "$PARTIAL_DEST"' EXIT INT TERM
 
 log "Creating database snapshot in $TD (.backup '$BF')..."
 if ! sqlite3 "$DF" ".backup '$BF'"; then
@@ -190,12 +194,25 @@ fi
 
 log "Compressing backup in $TD with gzip..."
 if ! gzip -f "$BF" || ! gzip -t "$BF.gz"; then
-  log "[CRITICAL] Backup compression/verification failed; existing backups preserved, no cleanup performed."
+  log "[CRITICAL] Backup compression/verification failed in $TD; existing backups preserved, no cleanup performed."
   exit 1
 fi
-mv -- "$BF.gz" "$FINAL_FILE"
 
-# 计算并记录 SHA256
+# 跨盘移动为目标目录下的 .partial 文件
+log "Transferring compressed archive to destination ($PARTIAL_DEST)..."
+mv -- "$BF.gz" "$PARTIAL_DEST"
+
+# 目的地文件完整性再校验
+log "Verifying archive integrity at destination..."
+if ! gzip -t "$PARTIAL_DEST"; then
+  log "[CRITICAL] Destination archive verification failed ($PARTIAL_DEST); aborting."
+  exit 1
+fi
+
+# 校验通过，原子重命名为正式归档文件
+mv -- "$PARTIAL_DEST" "$FINAL_FILE"
+
+# 计算并记录 SHA256 校验和
 sha256sum "$FINAL_FILE" > "${FINAL_FILE}.sha256"
 
 FINAL_SIZE=$(stat -c %s "$FINAL_FILE" 2>/dev/null || echo 0)
