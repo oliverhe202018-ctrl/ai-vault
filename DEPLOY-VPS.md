@@ -190,6 +190,36 @@ sudo systemctl daemon-reload
 
 *回滚方法*：执行 `sudo rm -f /etc/systemd/system/ai-vault.service.d/30-startup-timeout.conf && sudo systemctl daemon-reload`。
 
+**日志敏感信息脱敏 Drop-in 配置（systemd 253+）**：
+为防止应用在启动或调试时将明文令牌输出到 journald，配置正则过滤丟弃敏感行：
+
+```bash
+cat << 'EOF' | sudo tee /etc/systemd/system/ai-vault.service.d/35-log-filter.conf
+[Service]
+# 脱敏启动日志中的明文 token 输出（~ 表示丢弃匹配行）
+LogFilterPatterns=~\[AI Vault\] token:
+EOF
+
+# 热重载配置（下次服务重启时生效）
+sudo systemctl daemon-reload
+```
+
+**内存防耗尽与 cgroup 资源边界 Drop-in 配置**：
+生产服务器应配置软硬内存边界，防止单应用内存泄漏拖垮宿主机全局进程：
+
+```bash
+cat << 'EOF' | sudo tee /etc/systemd/system/ai-vault.service.d/40-memory-limit.conf
+[Service]
+# 内存软上限（限流与回收）：超过 2700M 时内核对内存申请线程施加背压并激进回收页缓存，不触发 OOM 杀进程
+MemoryHigh=2700M
+# 内存硬上限（物理隔离保护）：达到 3000M 时由 cgroup 触发局部 OOM Killer，隔离保护整机 SSH 与其他关键业务
+MemoryMax=3000M
+EOF
+
+# 热重载配置（即刻生效，无需重启服务）
+sudo systemctl daemon-reload
+```
+
 **首次启动后**，admin token 会生成在 `/opt/ai-vault/data/.vault-token`：
 ```bash
 sudo cat /opt/ai-vault/data/.vault-token
@@ -329,11 +359,21 @@ sudo logrotate -d /etc/logrotate.d/ai-vault
 
 ### 2.9 配置自动备份
 
-脚本先确认数据库存在及磁盘空间是否达到动态安全门禁，再用 `flock`（util-linux）串行执行 SQLite backup、压缩和 `gzip -t` 校验；**只有在新备份成功且校验通过后，才清理过期备份**。数据库缺失、锁冲突、空间不足或备份失败时返回非零并明确告警，保留全部旧备份。
-
-- **保留策略**：日常备份按修改时间滚动保留最新 **2 份**（`MIN_BACKUPS=2`）；白名单永久保护历史基线（如 `20260924` 及 `.tar` 归档），严禁任何脚本轮转删除。
-- **动态磁盘安全门禁**：按公式 `数据库实际体积 + 预估压缩体积(60%) + 安全缓冲余量(500MB)` 动态计算。由于备份过程会先生成未压缩 SQLite 快照（约 1.05GB），在 gzip 压缩完成前会与未压缩副本短暂共存，峰值磁盘瞬时占用约为 `1.65 × 数据库体积`。动态门禁可确保磁盘在承受峰值后仍留有至少 500MB 安全缓冲，杜绝备份中途打满数据盘。
-- **干跑预览**：支持 `--dry-run` 参数，仅打印磁盘门禁评估与清理候选，不创建文件、不写日志、不淘汰任何归档。
+脚本采用根盘暂存 + 跨盘原子传输 + `.partial` 防损坏设计：
+1. **分盘空间门禁评估**：
+   - 根盘门禁（`/var/tmp`）：`数据库实际体积 + 500MB 安全缓冲`
+   - 数据盘门禁（`/opt/ai-vault/backups`）：`预估压缩体积(60%) + 500MB 安全缓冲`
+2. **持锁安全与陈旧清理**：脚本获取 `flock` 文件锁后，自动扫描并清理历史上因断电或异常崩溃遗留的 `.*.partial*` 临时文件，避免长期累积占用磁盘。
+3. **.partial 写入与原子更名**：
+   - 未压缩 SQLite 快照写入根盘 `/var/tmp/.vault_${TS}.XXXXXX.partial`；
+   - gzip 压缩并通过本地完整性校验后，跨盘移动为目标目录下的 `.vault_${TS}.db.gz.partial`；
+   - 在数据盘执行目的地完整性校验（`gzip -t`）完全通过后，原子 `mv` 为正式归档 `vault_${TS}.db.gz` 并计算 SHA256；
+   - 全链路信号清理：`trap 'rm -f -- "$BF" "$BF.gz" "$PARTIAL_DEST"' EXIT INT TERM` 确保任何阶段异常中断时残缺文件均被 100% 物理清理。
+4. **保留策略与白名单**：
+   - 只有在本次备份完整成功并校验后，才执行过期轮转清理；
+   - 日常备份滚动保留最新 **2 份**（`MIN_BACKUPS=2`）；
+   - 白名单永久保护历史基线（如 `20260924` 及 `.tar` 归档），严禁任何脚本轮转删除。
+5. **干跑预览**：支持 `--dry-run` 参数，仅打印磁盘门禁评估与清理候选，不创建文件、不写日志、不淘汰任何归档。
 
 ```bash
 # 复制备份脚本
