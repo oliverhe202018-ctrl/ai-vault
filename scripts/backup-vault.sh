@@ -144,6 +144,18 @@ if [ "$DRY_RUN" != true ]; then
     log "[CRITICAL] Lock acquisition failed: another backup process holds $BD/.backup.lock. Aborting."
     exit 1
   fi
+
+  # 持锁后清理陈旧未完成的残缺临时文件（如前序异常断电或故障中断遗留）
+  stale_count=0
+  while IFS= read -r -d '' stale_file; do
+    log "Cleaning stale partial file: $(basename "$stale_file")"
+    rm -f -- "$stale_file"
+    stale_count=$((stale_count + 1))
+  done < <(find "$BD" -maxdepth 1 -type f \( -name ".*.partial*" -o -name "*.partial*" \) -print0 2>/dev/null; \
+           find "$TD" -maxdepth 1 -type f \( -name ".vault_*.partial*" -o -name ".*.vault_*.partial*" \) -print0 2>/dev/null)
+  if [ "$stale_count" -gt 0 ]; then
+    log "Cleaned $stale_count stale partial file(s)."
+  fi
 fi
 
 db_bytes=$(stat -c %s "$DF" 2>/dev/null || wc -c < "$DF")
