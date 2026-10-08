@@ -4,8 +4,9 @@
  * Standalone Resumable Vector Backfill Tool
  * Supports:
  *  - Memory-capped execution (--max-old-space-size=512)
+ *  - High-performance batched ONNX SIMD inference (16 chunks/batch)
  *  - Resumability & Idempotency
- *  - Row-level rollback tracking via log file
+ *  - Row-level rollback tracking via JSON log
  *  - sqlite-vec extension integration
  */
 
@@ -14,22 +15,26 @@ const path = require('path');
 const Database = require('better-sqlite3');
 const { pipeline, env } = require('@xenova/transformers');
 
-const DB_PATH = process.env.AI_VAULT_DB || path.resolve(process.env.AI_VAULT_DATA_DIR || '.', 'vault.db');
-const CACHE_DIR = process.env.AI_VAULT_CACHE_DIR || path.resolve('.cache/transformers');
-const TRACKING_FILE = process.env.AI_VAULT_BACKFILL_LOG || path.resolve('artifacts/backfill-inserted-ids.json');
+const DATA_DIR = process.env.AI_VAULT_DATA_DIR ? path.resolve(process.env.AI_VAULT_DATA_DIR) : path.resolve('.');
+const DB_PATH = process.env.AI_VAULT_DB || path.join(DATA_DIR, 'vault.db');
+const CACHE_DIR = process.env.AI_VAULT_CACHE_DIR || path.join(DATA_DIR, '../app/.cache/transformers');
+const TRACKING_FILE = process.env.AI_VAULT_BACKFILL_LOG || path.join(DATA_DIR, 'backfill-inserted-ids.json');
 
 env.cacheDir = CACHE_DIR;
 env.localModelPath = CACHE_DIR;
 
 const isRollback = process.argv.includes('--rollback');
 const dryRun = process.argv.includes('--dry-run');
-const batchSize = 25;
+const batchSize = 16;
 
 async function run() {
-  console.log(`[BACKFILL] Connecting to database: ${DB_PATH}`);
+  console.log(`[BACKFILL] Database path: ${DB_PATH}`);
+  console.log(`[BACKFILL] Model cache: ${CACHE_DIR}`);
+  console.log(`[BACKFILL] Tracking file: ${TRACKING_FILE}`);
+
   const db = new Database(DB_PATH);
   db.pragma('journal_mode = WAL');
-  db.pragma('busy_timeout = 5000');
+  db.pragma('busy_timeout = 10000');
 
   // Try to load sqlite-vec
   let hasVec = false;
@@ -117,12 +122,13 @@ async function run() {
     const batch = pendingRows.slice(i, i + batchSize);
     const writeBatch = [];
 
-    for (const chunk of batch) {
-      const textToEmbed = `${chunk.heading || ''}\n${chunk.text || ''}`.trim().slice(0, 8000);
-      const out = await extractor(textToEmbed, { pooling: 'mean', normalize: true });
-      const floatArray = new Float32Array(out.data);
-      const buffer = Buffer.from(floatArray.buffer, floatArray.byteOffset, floatArray.byteLength);
-      writeBatch.push({ id: chunk.id, buffer });
+    const texts = batch.map(c => `${c.heading || ''}\n${c.text || ''}`.trim().slice(0, 8000) || ' ');
+    const out = await extractor(texts, { pooling: 'mean', normalize: true });
+
+    for (let j = 0; j < batch.length; j++) {
+      const floatSlice = out.data.subarray(j * 512, (j + 1) * 512);
+      const buffer = Buffer.from(floatSlice.buffer, floatSlice.byteOffset, floatSlice.byteLength);
+      writeBatch.push({ id: batch[j].id, buffer });
     }
 
     // Atomic transaction for the batch
@@ -135,15 +141,18 @@ async function run() {
     })(writeBatch);
 
     totalProcessed += batch.length;
-    // Persist tracked IDs checkpoint every 250 items
-    if (totalProcessed % 250 === 0 || totalProcessed === pendingRows.length) {
+    // Persist tracked IDs checkpoint every 200 items
+    if (totalProcessed % 200 === 0 || totalProcessed === pendingRows.length) {
       fs.writeFileSync(TRACKING_FILE, JSON.stringify([...insertedSet]));
       const rate = (totalProcessed / ((Date.now() - startTime) / 1000)).toFixed(1);
-      console.log(`[BACKFILL PROGRESS] ${totalProcessed} / ${pendingRows.length} (${((totalProcessed/pendingRows.length)*100).toFixed(1)}%) - ${rate} chunks/sec`);
+      const pct = ((totalProcessed / pendingRows.length) * 100).toFixed(1);
+      console.log(`[BACKFILL PROGRESS] ${totalProcessed} / ${pendingRows.length} (${pct}%) - ${rate} chunks/sec`);
     }
 
-    // Micro-sleep to yield event loop and allow GC
-    await new Promise(r => setTimeout(r, 10));
+    // Yield to event loop to allow GC and keep memory lean
+    if (totalProcessed % 80 === 0) {
+      await new Promise(r => setTimeout(r, 20));
+    }
   }
 
   fs.writeFileSync(TRACKING_FILE, JSON.stringify([...insertedSet]));
