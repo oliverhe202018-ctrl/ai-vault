@@ -940,6 +940,11 @@ function multiSignalRerank(candidates, notes, scores, mode = 'hybrid') {
   notes.forEach(n => { (noteLinks(n) || []).forEach(() => degree.set(n.id, (degree.get(n.id) || 0) + 1)); });
   const now = Date.now();
   const kindWeights = { '决策': 1.15, 'SOP': 1.10, '项目背景': 1.08, '研究': 1.05, '知识': 1.0 };
+  const envSessionWeight = process.env.AI_VAULT_SESSION_RERANK_WEIGHT;
+  const sessionWeight = envSessionWeight !== undefined && !isNaN(parseFloat(envSessionWeight))
+    ? parseFloat(envSessionWeight)
+    : 0.85;
+
   return candidates.map(candidate => {
     const note = noteById.get(candidate.id);
     const ageDays = note?.updatedAt ? Math.max(0, (now - new Date(note.updatedAt).getTime()) / 86400000) : 365;
@@ -952,10 +957,22 @@ function multiSignalRerank(candidates, notes, scores, mode = 'hybrid') {
     const pureRelevance = mode === 'keyword'
       ? Math.min(bm25Score, 1)
       : (mode === 'vector' ? Math.min(vectorScore, 1) : Math.min(rrfScore * 60, 1));
+
+    const isSession = (candidate.id && String(candidate.id).startsWith('session-')) ||
+                      (candidate.title && String(candidate.title).startsWith('会话 · ')) ||
+                      (note?.id && String(note.id).startsWith('session-')) ||
+                      (note?.title && String(note.title).startsWith('会话 · '));
+
     // 归一化各信号到 0-1
-    const finalScore = (0.55 * pureRelevance) + (0.15 * recency) + (0.15 * Math.min(graph - 1, 1)) + (0.15 * kindWeight / 1.15);
+    let finalScore = (0.55 * pureRelevance) + (0.15 * recency) + (0.15 * Math.min(graph - 1, 1)) + (0.15 * kindWeight / 1.15);
+    if (isSession) {
+      finalScore = finalScore * sessionWeight;
+    }
+
     return {
       ...candidate,
+      isSession: Boolean(isSession),
+      sessionWeight: isSession ? sessionWeight : 1.0,
       pureRelevance: Number(pureRelevance.toFixed(4)),
       scores: {
         vector: Number(vectorScore.toFixed(4)),
@@ -963,6 +980,7 @@ function multiSignalRerank(candidates, notes, scores, mode = 'hybrid') {
         pureRelevance: Number(pureRelevance.toFixed(4)),
         recency: Number(recency.toFixed(4)),
         graph: Number(Math.min(graph - 1, 1).toFixed(4)),
+        sessionWeight: isSession ? Number(sessionWeight.toFixed(4)) : 1.0,
         final: Number(finalScore.toFixed(4))
       },
       score: finalScore
@@ -1015,7 +1033,13 @@ function humanizeHitReason(hitReason, matchedKeywords = [], matchMode = '', scor
     suffix = '并在广泛探索中被关联召回';
   }
 
-  return suffix ? `${primaryDesc}，${suffix}` : primaryDesc;
+  let result = suffix ? `${primaryDesc}，${suffix}` : primaryDesc;
+  if (raw.includes('会话类降权')) {
+    const swMatch = raw.match(/会话类降权\s*(×[\d.]+)/);
+    const tag = swMatch ? swMatch[1] : '×0.85';
+    result += `（会话类降权 ${tag}）`;
+  }
+  return result;
 }
 
 // [EvoX] 检索决策过程 (topK 自适应截断与模式判定) 结构化与自然语言转译
@@ -1119,6 +1143,17 @@ function buildCitationItem(doc, query, terms = [], mode = 'hybrid', intent = nul
     reasons.push('宽泛探索召回');
   } else if (intent === 'precise') {
     reasons.push('精准匹配召回');
+  }
+  const isSession = (doc.id && String(doc.id).startsWith('session-')) ||
+                    (doc.title && String(doc.title).startsWith('会话 · '));
+  const envSessionWeight = process.env.AI_VAULT_SESSION_RERANK_WEIGHT;
+  const sessionWeight = doc.sessionWeight ?? (
+    envSessionWeight !== undefined && !isNaN(parseFloat(envSessionWeight))
+      ? parseFloat(envSessionWeight)
+      : 0.85
+  );
+  if (isSession && sessionWeight !== 1.0) {
+    reasons.push(`会话类降权 ×${sessionWeight}`);
   }
   const hitReason = reasons.length > 0 ? reasons.join(' 且 ') : `${mode}综合相关度匹配`;
 
@@ -4474,5 +4509,6 @@ module.exports = {
   retrieveKeywordMode,
   buildCitationItem,
   humanizeHitReason,
+  multiSignalRerank,
   buildRetrievalDecision
 };
