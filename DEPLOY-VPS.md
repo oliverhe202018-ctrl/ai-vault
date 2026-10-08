@@ -848,7 +848,85 @@ ps aux | grep ai-vault
 
 ---
 
-**最后更新**：2026-08-23
+## 11. 生产环境收尾发布、Drop-in 运维与令牌轮换 SOP (2026-10-08)
+
+### 11.1 服务 Drop-in 完整清单与用途
+
+生产实例配置了 5 项独立的 systemd Drop-in 配置（位于 `/etc/systemd/system/ai-vault.service.d/`）：
+
+1. **`10-location.conf`**：数据存储路径挂载配置（`AI_VAULT_DATA_DIR=/opt/ai-vault/data`）。
+2. **`20-data-mount.conf`**：数据盘挂载依赖声明（确保数据盘挂载完成后再拉起服务）。
+3. **`30-startup-timeout.conf`**：放宽冷启动超时至 180s，并在拉起后留出 30s 缓冲后执行 `watchdog-core verify` 进行精准契约验证与版本钉核验。
+4. **`35-log-filter.conf`**：利用 systemd 253+ 正则过滤器（`LogFilterPatterns=~\[AI Vault\] token:`），拦截丢弃任何意外输出到 journal 的明文令牌日志。
+5. **`40-memory-limit.conf`**：配置 cgroup v2 资源边界：
+   - `MemoryHigh=2700M`：软上限（限流与回收），超限时由内核激进回收文件页缓存并施加纳秒级申请延迟，**不杀死进程**；
+   - `MemoryMax=3000M`：硬上限（物理隔离保护），物理防击穿整机关键 SSH 与交易进程。
+
+### 11.2 新版发布与不可变部署步骤
+
+为避免停机时间过长与磁盘空间膨胀，采用本地快照硬链接部署：
+
+```bash
+# 1. 停机维护前检查空间与进程快照
+df -h /opt/ai-vault/backups /opt/ai-vault/data /var/tmp
+systemctl list-units --type=service --state=running > /tmp/services-before.txt
+ps -eo pid,lstart,user,cmd > /tmp/ps-before.txt
+
+# 2. 停止服务并执行全量备份
+sudo systemctl stop ai-vault
+sudo -u avault /opt/ai-vault/scripts/backup-vault.sh
+
+# 3. 部署新版并硬链接复用 node_modules
+sudo -u avault mv /opt/ai-vault/app /opt/ai-vault/app.rollback-10bfeb8
+sudo -u avault git clone /opt/ai-vault/app.rollback-10bfeb8 /opt/ai-vault/app
+sudo -u avault git -C /opt/ai-vault/app checkout -B main <NEW_COMMIT_HASH>
+sudo -u avault cp -al /opt/ai-vault/app.rollback-10bfeb8/node_modules /opt/ai-vault/app/node_modules
+sudo -u avault cp -p /opt/ai-vault/app.rollback-10bfeb8/.env /opt/ai-vault/app/.env
+sudo -u avault cp -al /opt/ai-vault/app.rollback-10bfeb8/.cache /opt/ai-vault/app/.cache
+
+# 4. 启动新版并验证探活与脱敏
+sudo systemctl start ai-vault
+curl -s http://127.0.0.1:3000/api/health
+```
+
+### 11.3 紧急回滚 SOP
+
+若新版本无法通过健康检查或数据校验异常，执行单步回滚：
+
+```bash
+# 停止故障服务
+sudo systemctl stop ai-vault
+
+# 恢复回滚目录
+sudo rm -rf /opt/ai-vault/app
+sudo -u avault mv /opt/ai-vault/app.rollback-10bfeb8 /opt/ai-vault/app
+
+# 重启旧版并验证
+sudo systemctl start ai-vault
+curl -s http://127.0.0.1:3000/api/health
+```
+
+### 11.4 令牌安全轮换与旧令牌吊销 SOP
+
+```bash
+# 1. 在生产环境通过应用数据层创建新令牌并写审计
+sudo -u avault node -e "
+  const store = require('/opt/ai-vault/app/store');
+  const created = store.createToken('primary-admin-rotated', 'admin');
+  store.writeAudit({ action: 'token_rotate', resourceId: created.id, detail: 'Manual rotation' });
+  require('fs').writeFileSync('/opt/ai-vault/data/.vault-token', created.plaintext.trim(), { mode: 0o600 });
+"
+
+# 2. 验证看门狗与契约探活
+sudo -u avault node /opt/ai-vault/app/scripts/watchdog-core.js verify --port 3000 --vault-root /opt/ai-vault/app --token-file /opt/ai-vault/data/.vault-token
+
+# 3. 同步本地开发环境 .vault-token 后，通过 API 吊销旧令牌
+curl -s -X DELETE -H "Authorization: Bearer <NEW_TOKEN>" http://127.0.0.1:3000/api/tokens/<OLD_TOKEN_ID>
+```
+
+---
+
+**最后更新**：2026-10-08
 **维护者**：AI Vault Team
 
 ## 向量持久化健康与增量回填（2026-10-07）
