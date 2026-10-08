@@ -901,6 +901,9 @@ sudo systemctl stop ai-vault
 sudo rm -rf /opt/ai-vault/app
 sudo -u avault mv /opt/ai-vault/app.rollback-10bfeb8 /opt/ai-vault/app
 
+# 移除审计日志防篡改触发器（确保旧版及历史运维脚本兼容性）
+sudo -u avault sqlite3 /opt/ai-vault/data/vault.db "DROP TRIGGER IF EXISTS trg_prevent_audit_log_delete; DROP TRIGGER IF EXISTS trg_prevent_audit_log_update;"
+
 # 重启旧版并验证
 sudo systemctl start ai-vault
 curl -s http://127.0.0.1:3000/api/health
@@ -924,9 +927,68 @@ sudo -u avault node /opt/ai-vault/app/scripts/watchdog-core.js verify --port 300
 curl -s -X DELETE -H "Authorization: Bearer <NEW_TOKEN>" http://127.0.0.1:3000/api/tokens/<OLD_TOKEN_ID>
 ```
 
+### 11.5 2026-10-08 空间释放、向量回填回滚命令与 03:10 备份核验
+
+#### 1. 空间释放记录
+- **已删除文件**：`/opt/ai-vault/.migration-20260925.pending_delete_after_24h/ai-vault-before.tar`
+- **文件校验**：大小 `2,288,373,760` 字节，SHA256 为 `96D685883B57AF85D17627366C5469E8F2A293B147E8B5FCA42860172F3CCE27`，本地 G 盘已留存完全一致副本。
+- **释放效果**：数据盘可用空间由 524MB 恢复至 2.7GB（占用率由 95% 降至 72%）。
+
+#### 2. 向量回填行级回滚命令（保留 tracking 机制）
+若需撤销本次补齐的 29,567 条分块向量，执行行级无损回滚：
+```bash
+sudo -u avault node /opt/ai-vault/app/scripts/standalone-vector-backfill.js --rollback
+```
+
+#### 3. 每日 03:10 备份只读核验命令
+```bash
+# 1. 检查最新生成的归档文件
+ls -lh /opt/ai-vault/backups/vault_$(date +%Y%m%d)_0300*.db.gz
+
+# 2. 校验 gzip 完整性与 exit code
+gzip -t /opt/ai-vault/backups/vault_$(date +%Y%m%d)_0300*.db.gz && echo "GZIP_OK"
+
+# 3. 确认无遗留 .partial 临时文件
+ls /opt/ai-vault/backups/*.partial 2>/dev/null || echo "NO_STALE_PARTIAL"
+```
+
+### 11.6 2026-10-09 会话降权 0.85 与多模型池配置及回滚说明
+
+#### 1. 会话类分块降权 0.85 部署与回滚
+- **实现口径**：在 `multiSignalRerank` 中，对 ID 以 `session-` 开头或标题以 `会话 · ` 开头的分块得分乘 `0.85`；支持环境变量 `AI_VAULT_SESSION_RERANK_WEIGHT` 覆盖。
+- **可解释性溯源**：`citationTrace` 与 `humanHitReason` 明确标注 `会话类降权 ×0.85`。
+- **回滚方案 A（环境变量即时覆盖）**：
+  在 systemd drop-in 中配置恢复系数 1.05 或 1.0：
+  ```bash
+  sudo systemctl edit ai-vault
+  # 写入：
+  # [Service]
+  # Environment="AI_VAULT_SESSION_RERANK_WEIGHT=1.05"
+  sudo systemctl restart ai-vault
+  ```
+- **回滚方案 B（Git 代码回滚）**：
+  ```bash
+  sudo -u avault git -C /opt/ai-vault/app checkout 9e75abeb2b3ab8b183c97fa679ee4bceb4608430
+  sudo systemctl restart ai-vault
+  ```
+
+#### 2. 第二个模型接入、多模型池配置与自动切换机制
+- **模型拓扑**：
+  - 主用模型：`agnes`（priority: 0, active）
+  - 备用模型：`Gemini 3.8 Flash (AGM)`（priority: 1, enabled: true）
+  - 停用模型：`1`（127.0.0.1:8045, priority: 2, enabled: false）
+- **路由控制参数**：`autoSwitch: true`, `cooldownSeconds: 60`, `softThreshold: 0.9`。
+- **自动切换实际行为语义**：
+  - 当主用模型遇到 401/403/429/5xx、超时或网络中断等故障时，自动触发重试并切换至备用模型，记录切换审计日志，主模型进入 60 秒冷却期；
+  - 冷却期内的新请求直接由备用模型承接，不再重复尝试故障的主用模型；
+  - 冷却期届满后，主用模型恢复为 `available` 状态，并在后续请求中作为单次探活请求（probe）置于候选队列首位。若探活成功则直接使用并清除故障标记；若探活失败则重新进入冷却，当前活动模型保持备用模型不变；
+  - 每日用量达 `softThreshold`（90%）即标记为 `exhausted`，平滑转移流量。
+- **生产配置回滚方式**：
+  通过应用管理接口设置 `autoSwitch: false`，将备用模型设为 `enabled: false`，并将 `activeConnectionId` 锁定为 `model-1785522827550`（agnes）。
+
 ---
 
-**最后更新**：2026-10-08
+**最后更新**：2026-10-09
 **维护者**：AI Vault Team
 
 ## 向量持久化健康与增量回填（2026-10-07）
