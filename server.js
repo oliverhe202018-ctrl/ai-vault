@@ -139,10 +139,10 @@ const KNOWLEDGE_TEMPLATES = {
   '知识': '# 知识：\n\n## 核心结论\n\n## 适用条件\n\n## 示例\n\n## 关联\n'
 };
 
-// [SIMPLIFIED] 固定 token 启动日志
+// [SIMPLIFIED] 固定 token 启动日志（敏感信息脱敏，不输出明文）
 const VAULT_TOKEN = store.initTokens();
 store.ensureBootstrapAdminToken(VAULT_TOKEN); // [P0] 引导 token 幂等入库，防全新库冷启动 401 死锁
-console.log(`[AI Vault] token: ${VAULT_TOKEN}`);
+console.log(`[AI Vault] token configured: ***${String(VAULT_TOKEN || '').slice(-4)}`);
 
 function defaultData() {
   return {
@@ -4351,7 +4351,7 @@ const listener = () => {
   const proto = USE_TLS ? 'https' : 'http';
   const host = BIND_HOST === '0.0.0.0' ? 'localhost' : BIND_HOST;
   console.log(`[AI Vault] running at ${proto}://${host}:${PORT} (bind=${BIND_HOST}, tls=${USE_TLS})`);
-  console.log(`[AI Vault] token: ${VAULT_TOKEN}`);
+  console.log(`[AI Vault] token configured: ***${String(VAULT_TOKEN || '').slice(-4)}`);
   console.log(`[AI Vault] embedder status: ${embedder.getStatus().status}`); // [P2-T1]
   console.log(`[AI Vault] vector backend: ${vectorStore.getStatus().backend} (chunks=${vectorStore.getStatus().chunkCount})`); // [P2-T1]
   maybeRunDailySync();
@@ -4405,19 +4405,44 @@ function runDailySelfCheck() {
   return { ranAt: new Date().toISOString(), totalNotes: total, notesLast24h: last24h, duplicateTitleClusters: clusterAgg.clusters, duplicateTitleRatio: Number(dupRatio.toFixed(3)), pendingProposals: pending, alerts };
 }
 
+async function runDailySelfCheckAsync() {
+  const db = store.getDb();
+  const total = db.prepare('SELECT COUNT(*) c FROM notes').get().c;
+  await new Promise(resolve => setImmediate(resolve));
+  const last24h = db.prepare("SELECT COUNT(*) c FROM notes WHERE datetime(created_at) >= datetime('now','-1 day')").get().c;
+  await new Promise(resolve => setImmediate(resolve));
+  const clusterAgg = db.prepare(`
+    SELECT COUNT(*) AS clusters, COALESCE(SUM(size),0) AS clustered
+    FROM (SELECT COUNT(*) AS size FROM notes
+          WHERE COALESCE(merged_to,'')='' AND COALESCE(supersedes_id,'')=''
+          GROUP BY project_id, title HAVING COUNT(*)>=2)`).get();
+  await new Promise(resolve => setImmediate(resolve));
+  const pending = db.prepare("SELECT COUNT(*) c FROM archive_queue WHERE status='pending'").get().c;
+  const dupRatio = total ? Number(clusterAgg.clustered) / total : 0;
+  const alerts = [];
+  if (last24h > ALERT_MAX_DAILY_NOTES) alerts.push({ type: 'note-influx', message: `近24h新增笔记 ${last24h} 条，超过阈值 ${ALERT_MAX_DAILY_NOTES}，疑似批量噪音写入`, value: last24h, threshold: ALERT_MAX_DAILY_NOTES });
+  if (dupRatio > ALERT_DUP_TITLE_RATIO) alerts.push({ type: 'duplicate-title-ratio', message: `同名标题簇笔记占比 ${(dupRatio * 100).toFixed(1)}%（${clusterAgg.clusters} 组 / ${clusterAgg.clustered} 条），超过阈值 ${(ALERT_DUP_TITLE_RATIO * 100).toFixed(0)}%`, value: Number(dupRatio.toFixed(3)), threshold: ALERT_DUP_TITLE_RATIO });
+  if (pending > ALERT_PENDING_BACKLOG) alerts.push({ type: 'pending-backlog', message: `pending 归档提案积压 ${pending} 条，超过阈值 ${ALERT_PENDING_BACKLOG}`, value: pending, threshold: ALERT_PENDING_BACKLOG });
+  alerts.forEach(alert => console.warn(`[AI Vault][self-check][${alert.type}] ${alert.message}`));
+  return { ranAt: new Date().toISOString(), totalNotes: total, notesLast24h: last24h, duplicateTitleClusters: clusterAgg.clusters, duplicateTitleRatio: Number(dupRatio.toFixed(3)), pendingProposals: pending, alerts };
+}
+
 // ── [P0-1] 每日维护扫描调度：低价值 + 新鲜度扫描首次接入真实定时器（此前从未被任何调度器执行）──
 const DAILY_SCAN_HOUR = Math.min(Math.max(Number(process.env.AI_VAULT_DAILY_SCAN_HOUR) || 4, 0), 23);
 let dailyScanDoneDate = '';
-function maybeRunDailyMaintenanceScans() {
+async function maybeRunDailyMaintenanceScans() {
   const now = new Date();
   const today = now.toISOString().slice(0, 10);
   if (dailyScanDoneDate === today || now.getHours() < DAILY_SCAN_HOUR) return;
   dailyScanDoneDate = today; // 当天只执行一次（含失败）；提案侧另有按日指纹幂等兜底
   try {
     const triggerEvent = 'daily-timer';
+    await new Promise(resolve => setImmediate(resolve));
     const low = lowValueScan.runLowValueScan({ triggerEvent, summaryCap: 80 });
+    await new Promise(resolve => setImmediate(resolve));
     const fresh = freshnessScan.runFreshnessScan({ triggerEvent });
-    lastSelfCheckResult = runDailySelfCheck();
+    await new Promise(resolve => setImmediate(resolve));
+    lastSelfCheckResult = await runDailySelfCheckAsync();
     const detail = { lowValueCandidates: low.candidates.length, lowValueProposals: low.proposals.filter(p => p.inserted).length, freshnessCandidates: fresh.candidateCount, freshnessProposals: fresh.proposals.filter(p => p.inserted).length, alerts: lastSelfCheckResult.alerts.map(a => a.type) };
     store.writeAudit({ tokenId: null, tokenName: 'system', action: 'daily_maintenance_scan', ip: '127.0.0.1', detail: JSON.stringify(detail) });
     console.log(`[AI Vault] daily maintenance scan done: ${JSON.stringify(detail)}`);
@@ -4426,8 +4451,9 @@ function maybeRunDailyMaintenanceScans() {
     store.writeAudit({ tokenId: null, tokenName: 'system', action: 'daily_maintenance_scan', ip: '127.0.0.1', detail: JSON.stringify({ error: error.message }) });
   }
 }
-setInterval(maybeRunDailyMaintenanceScans, 10 * 60 * 1000).unref();
-maybeRunDailyMaintenanceScans(); // 启动补跑：当天已过调度窗口且尚未执行时立即跑一次
+setInterval(() => { maybeRunDailyMaintenanceScans().catch(() => {}); }, 10 * 60 * 1000).unref();
+// [ASYNC-BOOT] 启动解耦：延后 15 秒并在异步宏任务中执行，绝不阻塞启动阶段的事件循环与端口探活
+setTimeout(() => { maybeRunDailyMaintenanceScans().catch(() => {}); }, 15000).unref();
 
 module.exports = {
   chunkNote,
