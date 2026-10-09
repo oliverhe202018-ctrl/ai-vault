@@ -234,6 +234,8 @@ Linux 定时备份使用 `scripts/backup-vault.sh`，依赖 sqlite3、gzip 和 u
 
 # 多模型池配置（Windows / Linux）
 
+模型业务回复只读取 `message.content`；缺失、null 或空白内容按可重试错误交给路由处理，不显示推理文本。失败尝试仍统计上游报告的 completion/total token，reasoning token 单独记录且不重复相加。此行为两端一致，无新增启动配置。Linux 观察期的令牌 stdin 与备份权限命令见 [VPS 部署指南](DEPLOY-VPS.md)，核查与验证见 [2026-10-09 报告](docs/reasoning-memory-20261009.md)。
+
 “设置 → 大模型连接”支持模型卡片、当前模型、启用和优先级、每日调用/Token 软上限及自动切换。自动切换默认关闭；单模型测试始终只测试选定模型。密钥仍仅保存在 `AI_VAULT_DATA_DIR/vault_secrets.json`，不进入数据库和导出。
 
 首次访问模型配置时先以 SQLite backup 备份 `AI_VAULT_DB`（包含 WAL），随后幂等迁移旧配置；Windows/Linux 均需要数据库目录可写并预留一份数据库空间。没有新增依赖或启动环境变量。VPS 拉取新代码后需要重启；本次开发没有推送或部署。完整设计、用量计量边界和验证见 [多模型池说明](docs/model-pool-20261007.md)。

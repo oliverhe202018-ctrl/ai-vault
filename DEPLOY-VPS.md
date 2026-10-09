@@ -943,13 +943,13 @@ sudo -u avault node /opt/ai-vault/app/scripts/standalone-vector-backfill.js --ro
 #### 3. 每日 03:10 备份只读核验命令
 ```bash
 # 1. 检查最新生成的归档文件
-ls -lh /opt/ai-vault/backups/vault_$(date +%Y%m%d)_0300*.db.gz
+sudo -u avault bash -c 'ls -lh /opt/ai-vault/backups/vault_$(date +%Y%m%d)_0300*.db.gz'
 
 # 2. 校验 gzip 完整性与 exit code
-gzip -t /opt/ai-vault/backups/vault_$(date +%Y%m%d)_0300*.db.gz && echo "GZIP_OK"
+sudo -u avault bash -c 'gzip -t /opt/ai-vault/backups/vault_$(date +%Y%m%d)_0300*.db.gz && echo "GZIP_OK"'
 
 # 3. 确认无遗留 .partial 临时文件
-ls /opt/ai-vault/backups/*.partial 2>/dev/null || echo "NO_STALE_PARTIAL"
+sudo -u avault bash -c 'shopt -s nullglob; files=(/opt/ai-vault/backups/*.partial); if ((${#files[@]})); then ls -l -- "${files[@]}"; else echo "NO_STALE_PARTIAL"; fi'
 ```
 
 ### 11.6 2026-10-09 会话降权 0.85 与多模型池配置及回滚说明
@@ -984,9 +984,56 @@ ls /opt/ai-vault/backups/*.partial 2>/dev/null || echo "NO_STALE_PARTIAL"
   - 冷却期届满后，主用模型恢复为 `available` 状态，并在后续请求中作为单次探活请求（probe）置于候选队列首位。若探活成功则直接使用并清除故障标记；若探活失败则重新进入冷却，当前活动模型保持备用模型不变；
   - 每日用量达 `softThreshold`（90%）即标记为 `exhausted`，平滑转移流量。
 - **生产配置回滚方式**：
-  通过应用管理接口设置 `autoSwitch: false`，将备用模型设为 `enabled: false`，并将 `activeConnectionId` 锁定为 `model-1785522827550`（agnes）。
+  若需彻底恢复至变更前基准状态，可参考本地归档的原始配置快照 `D:\project\ai-vault\artifacts\vps_evidence\chat_model_snapshot_pre_step4.json`，通过应用管理接口（`POST /api/model-config`）恢复旧配置：将 `autoSwitch` 设置为 `false`，将备用模型设为 `enabled: false`，并将 `activeConnectionId` 锁定为 `model-1785522827550`（agnes）。
+
+#### 3. 部署后“一周观察期”只读运维巡检命令清单
+生产上线后的一周观察期内，所有巡检严格执行只读命令，禁止任何破坏性写入：
+
+```bash
+# 1. 基础健康检查与 Node 内存（重点观察 version、pid、heapUsedMb、rssMb）
+curl -s http://127.0.0.1:3000/api/health | jq .
+
+# 2. 内核 cgroup 内存使用与 memory.events（重点关注 high 计数与 oom 是否为 0）
+systemctl show ai-vault --property=MemoryCurrent,MemoryPeak,MemoryHigh,MemoryMax
+cat /sys/fs/cgroup/system.slice/ai-vault.service/memory.events
+
+# 3. 查看自部署以来的系统错误日志（正常应无任何报错 entries）
+journalctl -u ai-vault -p err..emerg --since "2026-10-09 03:16:00" --no-pager
+
+# 4. 查看模型路由状态、最近切换记录（lastSwitch）与今日各模型调用量（需带 Write 令牌）
+sudo -u avault bash -c 'printf "Authorization: Bearer %s\n" "$(cat /opt/ai-vault/data/.vault-token)" | curl --fail --silent --show-error --header @- http://127.0.0.1:3000/api/model-config' | jq '{
+  activeConnectionId: .activeConnectionId,
+  autoSwitch: .autoSwitch,
+  lastSwitch: .lastSwitch,
+  connections: [.connections[] | {id: .id, name: .name, priority: .priority, status: .status, todayUsage: .todayUsage}]
+}'
+
+# 5. 只读检查数据库中最近 20 次模型调用事件（查看是否有连续 failover 或异常耗时）
+sudo -u avault sqlite3 -readonly /opt/ai-vault/data/vault.db \
+  "SELECT id, event_type, connection_id, model, success, duration_ms, error_code, created_at FROM usage_events ORDER BY id DESC LIMIT 20;"
+
+# 6. 先核对库内实际动作名，再检查代码定义的 model_pool_switch
+sudo -u avault sqlite3 -readonly /opt/ai-vault/data/vault.db \
+  "SELECT action, COUNT(*) FROM audit_log GROUP BY action;"
+sudo -u avault grep -n "audit('model_pool_switch'" /opt/ai-vault/app/model-pool.js
+# 当前没有该动作行只说明未见持久化审计；同时核对命令 4 的 lastSwitch。
+sudo -u avault sqlite3 -readonly /opt/ai-vault/data/vault.db \
+  "SELECT id, action, resource_id, detail, timestamp FROM audit_log WHERE action='model_pool_switch' ORDER BY id DESC LIMIT 10;"
+
+# 7. 每日定时冷备归档状态与磁盘余量（需 avault 权限访问 backups 目录；确保保留 2 份归档且可用空间 >= 2GB）
+sudo -u avault bash -c 'ls -lha /opt/ai-vault/backups/vault_*.db.gz*'
+df -BM /opt/ai-vault
+```
 
 ---
+
+2026-10-09 13:29:48 的运行时保护由 ai-trader 半日任务的人类授权执行：
+`systemctl set-property --runtime ai-vault.service MemoryHigh=1536M`。
+它通过 `/run/systemd/system.control/ai-vault.service.d/50-MemoryHigh.conf` 覆盖
+持久化的 `2700M`，持久化文件 SHA256 未改变，`MemoryMax=3000M` 未改变。
+“生产冻结”须披露此跨任务例外。撤销必须取得明确授权后只删除该运行时
+MemoryHigh drop-in 并 `daemon-reload`，不使用会撤销其他配置的 `systemctl revert`。
+此次核查已找到授权，故保留覆盖。详见 [核查报告](docs/reasoning-memory-20261009.md)。
 
 **最后更新**：2026-10-09
 **维护者**：AI Vault Team
