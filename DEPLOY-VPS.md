@@ -986,6 +986,11 @@ sudo -u avault bash -c 'shopt -s nullglob; files=(/opt/ai-vault/backups/*.partia
 - **生产配置回滚方式**：
   若需彻底恢复至变更前基准状态，可参考本地归档的原始配置快照 `D:\project\ai-vault\artifacts\vps_evidence\chat_model_snapshot_pre_step4.json`，通过应用管理接口（`POST /api/model-config`）恢复旧配置：将 `autoSwitch` 设置为 `false`，将备用模型设为 `enabled: false`，并将 `activeConnectionId` 锁定为 `model-1785522827550`（agnes）。
 
+> **运维安全警示（运行时属性与 systemctl revert 禁令）**：
+> 撤销或修改 systemd 运行时属性（通过 `--runtime` 注入的参数）时，**绝对禁止使用 `systemctl revert`**！
+> `systemctl revert` 会连带清空 `/etc/systemd/system/ai-vault.service.d/` 目录下的全部持久化加固 drop-in 配置（包括 10-location.conf、20-data-mount.conf、30-startup-timeout.conf、35-log-filter.conf、40-memory-limit.conf 等核心文件）。
+> 所有 `--runtime` 设置的内存限制等属性在系统重启后会自动失效；若需即时恢复，必须使用显式命令（如 `sudo systemctl set-property --runtime ai-vault MemoryHigh=2700M && sudo systemctl daemon-reload`），切勿使用 revert。
+
 #### 3. 部署后“一周观察期”只读运维巡检命令清单
 生产上线后的一周观察期内，所有巡检严格执行只读命令，禁止任何破坏性写入：
 
