@@ -64,13 +64,16 @@ check('已有侧 trim+空项过滤', m3.join(',') === 'A,B,C', m3.join(','));
 console.log('\n--- 4. 动态端到端 ---');
 const TMP_DB = path.join(os.tmpdir(), `vault-suggest-tags-${Date.now()}.db`);
 process.env.AI_VAULT_DB = TMP_DB;
+process.env.AI_VAULT_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'vault-suggest-tags-data-'));
+process.env.AI_VAULT_CACHE_DIR = path.join(process.env.AI_VAULT_DATA_DIR, 'cache');
+process.env.AI_VAULT_INSTANCE_ID_FILE = path.join(process.env.AI_VAULT_DATA_DIR, 'instance');
 process.env.PORT = '3387';
 process.env.ARCHIVE_TRIGGER_ENABLED = 'false';
 
 const store = require('../../store');
 // 关键隔离：在 require server（绑定 loadSecrets）之前覆盖密钥读写，绝不触碰真实 vault_secrets.json
 store.loadSecrets = () => ({ apiKeys: { 'stub-conn': 'test-key' } });
-store.saveSecrets = () => { throw new Error('测试禁止写 vault_secrets.json'); };
+store.saveSecrets = () => {}; // pool.save persists into this in-memory fixture only.
 const adminToken = store.createToken('suggest-tags-test', 'admin').plaintext;
 
 let stubMode = 'ok';
@@ -89,7 +92,7 @@ async function postSuggest(body) {
 (async () => {
   await new Promise(resolve => stub.listen(0, '127.0.0.1', resolve));
   const stubPort = stub.address().port;
-  require('../../server');
+  const app = require('../../server');
   let ready = false;
   for (let i = 0; i < 40 && !ready; i++) {
     try { const r = await fetch('http://127.0.0.1:3387/api/model-config', { headers: { 'x-vault-token': adminToken } }); ready = r.ok; } catch { await new Promise(r => setTimeout(r, 250)); }
@@ -108,7 +111,8 @@ async function postSuggest(body) {
   // 4.3 配置连接（直写临时 DB 的 model_settings，绕过密钥文件），stub 返回含重复标签 → 验证格式与服务端去重
   const data = store.loadData();
   data.modelSettings = { activeConnectionId: 'stub-conn', connections: [{ id: 'stub-conn', name: 'Stub', baseUrl: `http://127.0.0.1:${stubPort}/v1`, model: 'stub-model', enabled: true, updatedAt: new Date().toISOString() }] };
-  store.saveData(data);
+  // The pool was initialized by the earlier config read; update its authoritative rows.
+  await require('../../model-pool').save(data.modelSettings);
   stubMode = 'ok';
   const ok = await postSuggest({ title: 'SQLite 向量检索方案', content: 'AI Vault 使用 sqlite-vec 做向量检索，Phase3 引入 chunk overlap。' });
   check('返回 200 且 success=true', ok.status === 200 && ok.body.success === true, `实际 ${ok.status} ${JSON.stringify(ok.body)}`);
@@ -118,11 +122,16 @@ async function postSuggest(body) {
   const up500 = await postSuggest({ title: 't', content: 'c' });
   check('上游 500 返回 400（错误透传/兜底）', up500.status === 400 && /boom|模型请求失败/.test(up500.body.error || ''), `实际 ${up500.status} ${up500.body.error}`);
   // 4.5 上游返回非 JSON → 400 降级
+  store.getDb().prepare('UPDATE chat_model_pool SET cooldown_until=NULL,last_error=NULL,last_error_at=NULL WHERE id=?').run('stub-conn');
   stubMode = 'badjson';
   const bad = await postSuggest({ title: 't', content: 'c' });
   check('非 JSON 返回 400（有效 JSON 校验）', bad.status === 400 && (bad.body.error || '').includes('模型返回的不是有效 JSON'), `实际 ${bad.status} ${bad.body.error}`);
 
-  stub.close();
+  app.server.closeAllConnections();
+  await new Promise(resolve => app.server.close(resolve));
+  stub.closeAllConnections();
+  await new Promise(resolve => stub.close(resolve));
+  store.getDb().close();
   try { fs.unlinkSync(TMP_DB); } catch {}
   console.log('\n' + '='.repeat(60));
   console.log(`suggest-tags: ${passed} passed, ${failed} failed`);

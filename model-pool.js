@@ -10,6 +10,7 @@ function beijingDay(now = Date.now()) {
 }
 function dayStart(now) { return `${beijingDay(now)}T00:00:00+08:00`; }
 function classifyError(error) {
+  if (error.code === 'MODEL_EMPTY_CONTENT') return { retry: true, reason: 'empty_content' };
   const status = Number(error.status || 0);
   const text = String(error.message || '').toLowerCase();
   if (status === 401 || status === 403) return { retry: true, reason: 'credentials' };
@@ -196,7 +197,7 @@ async function route(connectionId, invoke, options = {}) {
       throw error;
     } finally {
       inFlight.set(connection.id, Math.max(0, (inFlight.get(connection.id) || 1) - 1));
-      record({ connection: effective, source: options.source, projectId: options.projectId, success: !error, durationMs: Date.now() - began, errorCode: error ? classifyError(error).reason : null, metadata: { ...(result?.usage || {}), switched, switchReason: switchReason || '', singleTest: single, error: error ? redact(error.message, options.overrideApiKey) : '', httpStatus: Number(error?.status || 0) } });
+      record({ connection: effective, source: options.source, projectId: options.projectId, success: !error, durationMs: Date.now() - began, errorCode: error ? classifyError(error).reason : null, metadata: { ...(result?.usage || error?.usage || {}), switched, switchReason: switchReason || '', singleTest: single, error: error ? redact(error.message, options.overrideApiKey) : '', httpStatus: Number(error?.status || 0) } });
     }
   }
 }

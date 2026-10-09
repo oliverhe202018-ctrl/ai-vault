@@ -439,6 +439,7 @@ function modelEndpoint(baseUrl) {
 
 function classifyModelError(err) {
   if (!err) return 'unknown_error';
+  if (err.code === 'MODEL_EMPTY_CONTENT') return 'empty_content';
   const msg = String(err.message || '').toLowerCase();
   if (msg.includes('未配置') || msg.includes('请先') || msg.includes('尚未保存 api key') || msg.includes('invalid') || msg.includes('required')) {
     return 'validation';
@@ -510,17 +511,22 @@ async function callSingleConfiguredModel(data, connectionId, messages, options =
         error.status = response.status;
         throw error;
       }
-      const rawContent = payload.choices?.[0]?.message?.content ?? payload.choices?.[0]?.message?.reasoning_content;
-      if (rawContent === undefined || rawContent === null || (typeof rawContent === 'string' && !rawContent.trim() && !payload.choices?.[0]?.message?.reasoning_content)) {
-        throw new Error('模型没有返回可用内容');
-      }
       const providerUsage = payload.usage || {};
       tokenUsage = {
         inputTokens: Number(providerUsage.prompt_tokens ?? providerUsage.input_tokens) || 0,
         outputTokens: Number(providerUsage.completion_tokens ?? providerUsage.output_tokens) || 0,
-        totalTokens: Number(providerUsage.total_tokens) || 0
+        totalTokens: Number(providerUsage.total_tokens) || 0,
+        // Reasoning tokens are already included in completion_tokens; do not add twice.
+        reasoningTokens: Number(providerUsage.completion_tokens_details?.reasoning_tokens) || 0
       };
       if (!tokenUsage.totalTokens) tokenUsage.totalTokens = tokenUsage.inputTokens + tokenUsage.outputTokens;
+      const rawContent = payload.choices?.[0]?.message?.content;
+      if (rawContent === undefined || rawContent === null || (typeof rawContent === 'string' && !rawContent.trim())) {
+        const error = new Error('模型没有返回可用回复内容');
+        error.code = 'MODEL_EMPTY_CONTENT';
+        error.usage = tokenUsage;
+        throw error;
+      }
       callSuccess = true;
       const effectiveConn = connection || { id: connId, name: '临时测试', baseUrl: targetBaseUrl, model: modelName, enabled: true };
       return { connection: publicModelConnection({ ...effectiveConn, model: modelName }, secrets), content: typeof rawContent === 'string' ? rawContent : JSON.stringify(rawContent), durationMs: Date.now() - startTime, usage: tokenUsage };
