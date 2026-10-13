@@ -99,48 +99,82 @@ CREATE INDEX IF NOT EXISTS idx_edit_proposals_status
 为了将生产风险降至最低，本次升级强制实施**两批次渐进式上线**：
 
 ### 3.1 第一批上线 (Batch 1: 只读投影与版本治理)
-- **包含提交**：
-  - `eaed91a` (P0: 受控单向 Markdown 投影 CLI)
-  - `d17fa39` (P1: 专用取代动作与版本链追溯)
-  - `c01d346` (Docs: 设计规范指南)
-- **风险等级**：**极低 (Low Risk)**
-  - **无任何数据库 Schema 变更**（`supersedes_id` 字段自系统初始化即存在）；
-  - 核心业务为只读算法与对已有字段的赋值操作。
-- **验证步骤**：
-  1. VPS 备份当前 `vault.db`；
-  2. 部署 Batch 1 代码并重启服务；
-  3. 执行 `curl http://127.0.0.1:3000/api/health` 确认服务存活；
-  4. 运行本地 CLI 导出验证受控投影：`node scripts/export-markdown.js --dry-run`；
-  5. 在 Web 界面验证现有笔记可正常查看与检索。
-- **回滚命令**：
-  若出现非预期异常，可秒级无损回滚：
-  ```bash
-  git checkout 81f60b5  # 或 git reset --hard HEAD~3
-  systemctl restart ai-vault
-  ```
-- **次日备份门禁 (Next-Day Backup Gate)**：
-  - 观察 24 小时；
-  - 检查次日凌晨自动化备份任务 `scripts/backup-vault.sh` 是否正常生成 `.db.gz` 且退出码为 0；
-  - 检查次日早晨自检审计日志 `daily_maintenance_scan` 是否正常；
-  - 确认全量备份通过后，方可签署批准部署第二批次。
+- **包含提交栈**（由分支 `release/openknowledge-batch1` 承载）：
+  1. `80ed6d4` (`feat(export): P0 - implement controlled one-way markdown projection with manifest and tests`)
+  2. `8dc394d` (`feat(supersede): P1 - implement dedicated note supersede action, version chain API, and UI inspection`)
+  3. `2b34081` (`fix(governance): require admin approval for supersede and export API, add Batch 1 release gate`)
+  4. `8e75304` (`docs: add OpenKnowledge batch split verification and deployment roadmap`)
+  5. 以及当前门禁加固提交（`docs(release): harden Batch 1 SQLite backup and deterministic deployment gate`）。
+- **风险等级与影响范围评估**：
+  **无新增 schema 迁移；P1 含受 admin 保护的知识取代写入能力。默认上线验收不对任何现有生产笔记执行取代、合并或导出，只验证健康、CLI dry-run、现有检索和版本链只读接口。**
+
+#### 3.1.1 部署前备份铁律（严禁裸复制 cp）
+- **WAL 模式数据安全红线**：AI Vault 生产库运行于 SQLite WAL 模式，活跃进程中未 checkpoint 的数据驻留于 `-wal`，锁状态由 `-shm` 管理。**绝对禁止直接使用 `cp vault.db vault.db.bak` 等裸文件复制命令作为部署前备份**（裸复制可能读取到未提交事务或半写页面导致备份损坏）；
+- **执行规范备份脚本**：部署前必须在 VPS 手工运行已经严格验收的 `scripts/backup-vault.sh`；
+- **四重完整性核验门禁**：仅当新生成的 `.db.gz` 备份文件通过以下四重检验后，才允许进入代码部署：
+  1. `gzip -t /path/to/backup.db.gz` 完整性校验返回 0；
+  2. `sha256sum -c /path/to/backup.db.gz.sha256` 校验通过；
+  3. 备份文件大小处于合理区间（> 100MB 压缩体量）；
+  4. 备份文件时间戳精确对应当前时间；
+- **禁止保留未校验裸副本**：严禁在 VPS 数据盘额外保留任何未经验证的裸 `.db` 副本，防止磁盘膨胀与历史混淆。
+
+#### 3.1.2 确定性 Git 部署流程（严禁裸 git pull）
+禁止在 VPS 上执行无约束的 `git pull origin main`，必须实施全确定性哈希比对与分离头指针部署：
+1. **本地环境确认**：本地确认 `release/openknowledge-batch1` 的预期 head 为 8e75304（或包含本门禁加固提交后的最终完整 SHA）；
+2. **本地敏感泄露静态扫描**：对 `origin/main..release/openknowledge-batch1` 执行令牌、模型密钥、`vault_secrets.json`、`.vault-token`、`*.db`、`model2.key` 扫描；
+3. **经用户批准后，推送**：
+   ```bash
+   git push origin release/openknowledge-batch1:main
+   ```
+4. **VPS 仅执行**：
+   ```bash
+   git fetch origin main
+   git rev-parse origin/main
+   # 必须确认输出精确等于 8e75304 的完整 SHA（或最新提交完整 SHA）
+   git checkout --detach <Batch1完整SHA>
+   git status --porcelain
+   ```
+5. **单次重启服务**：仅当工作树完全干净（`git status --porcelain` 输出为空）且 Commit 严格匹配时，执行一次服务重启：
+   ```bash
+   systemctl restart ai-vault
+   ```
+6. **VPS 严禁执行的操作**：严禁在 VPS 上执行 `npm install`、`npm rebuild`、`git pull`、`git merge`、`git reset --hard` 以及任何无关的磁盘清理或文件修改；
+7. **确定性无损回滚流程**：
+   若出现任何非预期异常，必须使用已记录的线上基准完整 SHA `81f60b50b63fa2655f44cf4d083dae0cd173b644`，采用同样的 fetch + 精确 checkout + 单次 restart 方式秒级回滚：
+   ```bash
+   git fetch origin main
+   git checkout --detach 81f60b50b63fa2655f44cf4d083dae0cd173b644
+   systemctl restart ai-vault
+   ```
+
+#### 3.1.3 Batch 1 上线后只读验收清单
+上线后仅执行纯只读功能与健康验收，**严禁对任何生产笔记执行创建、编辑、取代或合并**：
+1. `curl http://127.0.0.1:3000/api/health`：返回体中的 `version` 字段精确等于 Batch 1 完整 Commit SHA；
+2. `curl http://127.0.0.1:3000/api/system/vector-health`：验证覆盖率、向量维度（512）与 error 状态均正常；
+3. **导出 API 熔断校验**：在未设置 `AI_VAULT_ENABLE_MARKDOWN_EXPORT_API` 环境变量时，使用 admin token 访问 `POST /api/export/markdown` 严格返回 `403 Forbidden`；
+4. **取代接口权限校验**：使用 `write` token 访问 `POST /api/notes/:id/supersede` 严格返回 `403 Forbidden` (`admin scope required`)；
+5. **版本链只读回溯校验**：使用 `read` token 查询 `GET /api/notes/:id/version-chain` 返回 `200 OK`（仅对已存在的历史笔记查询，不改动任何数据）；
+6. **检索只读抽检**：关键词检索、向量检索、混合检索各执行 1 次只读查询，验证检索链路未受影响；
+7. **稳定性观察点**：在部署后 5 分钟与 30 分钟分别记录 `/api/health` 内存使用（heapUsedMb、rssMb）、`memory.events` 与 systemd journal 错误；
+8. **次日 03:15 只读核验备份**：次日早晨 03:15 检查 cron 定时备份产物，确认 `scripts/backup-vault.sh` 成功生成新的压缩归档，且 `audit_log` 包含 `daily_maintenance_scan` 记录。
 
 ---
 
 ### 3.2 第二批上线 (Batch 2: 提案式编辑与 Diff 审查)
-- **包含提交**：
-  - `ce04f66` (P2: `note_edit_proposals` 表与并排 Diff 审查流转)
+- **包含提交**：由分支 `release/openknowledge-batch2` 承载，在 Batch 1 顶端独立追加 P2 实现（`note_edit_proposals` 表与并排 Diff 审查流转）；
 - **前置依赖条件**：
-  - Batch 1 已稳定运行 >= 24 小时；
-  - 次日自动备份门禁 100% 绿灯；
-  - 人工正式批准。
+  - Batch 1 已在线上稳定运行 >= 24 小时；
+  - 次日 03:15 自动备份门禁 100% 绿灯；
+  - 经用户人工正式签署批准；
 - **发布操作**：
-  1. VPS 再次制作数据库快照；
-  2. 拉取 `ce04f66` 提交；
-  3. 重启服务（`store.js` 在服务就绪前毫秒级自动创建 `note_edit_proposals` 表及索引）；
-  4. Web 端验证新建编辑提案与并排 Diff 界面。
+  1. VPS 运行 `scripts/backup-vault.sh` 并完成四重校验；
+  2. 经批准后推送 `git push origin release/openknowledge-batch2:main`；
+  3. VPS 执行确定性 `git fetch origin main` 与 `git checkout --detach <Batch2完整SHA>`；
+  4. 执行一次 `systemctl restart ai-vault`（`store.js` 启动时毫秒级自动完成纯增量幂等建表 `note_edit_proposals`）；
+  5. Web 端验证新建编辑提案与并排 Diff 界面；
 - **回滚预案**：
-  - 若代码需要紧急回滚至 Batch 1 或历史版本，直接检出旧版本代码并重启；
-  - 前序测试已证实：历史代码可在包含 `note_edit_proposals` 表的数据库上正常读写并自动忽略该表，无需执行 DROP TABLE。
+  - 若代码需要紧急回滚至 Batch 1，直接检出 Batch 1 完整 Commit SHA 并重启服务；
+  - 历史版本兼容性测试已证实：旧版代码在包含 `note_edit_proposals` 表的数据库上完全正常读写，无需执行 `DROP TABLE`。
 
 ---
 
