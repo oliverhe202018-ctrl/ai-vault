@@ -3215,6 +3215,35 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { suggestions: archiveSuggestions(notes, buildGraphCached(notes, { includeSuggested: false }, `inbox:${query.project || 'all'}`)) });
   }
   if (pathname === '/api/export' && method === 'GET') return sendJson(res, 200, { version: 2, exportedAt: new Date().toISOString(), ...data });
+  if (pathname === '/api/export/markdown' && method === 'POST') {
+    try {
+      const body = await parseJsonBody(req);
+      const requestedDir = String(body.outDir || 'artifacts/markdown-export').trim();
+      const allowedBase = path.resolve(__dirname, 'artifacts');
+      const resolvedDir = path.resolve(__dirname, requestedDir);
+      const relative = path.relative(allowedBase, resolvedDir);
+      if (relative.startsWith('..') || path.isAbsolute(relative) || resolvedDir === __dirname) {
+        return sendJson(res, 400, { error: 'Forbidden outDir: export target must reside strictly inside artifacts/' });
+      }
+      const { exportMarkdown } = require('./scripts/export-markdown');
+      const result = exportMarkdown({
+        dbFile: store.DB_FILE,
+        outDir: resolvedDir,
+        projectId: body.projectId ? String(body.projectId).trim() : null,
+        dryRun: Boolean(body.dryRun)
+      });
+      store.writeAudit({
+        tokenId: authInfo?.id,
+        tokenName: authInfo?.name,
+        action: 'export_markdown',
+        ip: req.socket.remoteAddress,
+        detail: JSON.stringify({ outDir: resolvedDir, totalNotes: result.totalNotes || 0, dryRun: Boolean(result.dryRun) })
+      });
+      return sendJson(res, 200, result);
+    } catch (err) {
+      return sendJson(res, 500, { error: err.message || 'Export failed' });
+    }
+  }
   if (pathname === '/api/sources' && method === 'GET') return sendJson(res, 200, { sources: buildSources(data.notes, query.project, { includeExpired: query.includeExpired === '1' }) });
   if (pathname === '/api/sync/status' && method === 'GET') {
     ensureSessionInbox();
