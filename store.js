@@ -2032,7 +2032,7 @@ function searchVecKnn(queryVec, topK = 50, projectId, options = {}) {
     const params = [buf, projectId];
 
     if (!includeExpired) {
-      sql += ` AND (n.valid_until IS NULL OR n.valid_until > ?)`;
+      sql += ` AND (n.valid_until IS NULL OR n.valid_until > ?) AND (n.supersedes_id IS NULL OR n.supersedes_id = '')`;
       params.push(nowIso);
     }
     sql += ` ORDER BY distance LIMIT ?`;
@@ -2209,6 +2209,195 @@ function markNoteSuperseded(noteId, supersededBy) {
   getDb().prepare('UPDATE notes SET valid_until=?, supersedes_id=? WHERE id=?')
     .run(new Date().toISOString(), supersededBy, noteId);
 }
+
+function supersedeNote({ oldId, newNoteId, reason = '', allowCrossProject = false, operator = 'api', tokenId = null, ip = null }) {
+  if (!oldId || typeof oldId !== 'string' || !oldId.trim()) {
+    const err = new Error('Invalid oldNoteId: must be non-empty string');
+    err.statusCode = 400;
+    throw err;
+  }
+  if (!newNoteId || typeof newNoteId !== 'string' || !newNoteId.trim()) {
+    const err = new Error('Invalid newNoteId: must be non-empty string');
+    err.statusCode = 400;
+    throw err;
+  }
+  const cleanOldId = oldId.trim();
+  const cleanNewId = newNoteId.trim();
+  if (cleanOldId === cleanNewId) {
+    const err = new Error('Cannot supersede note with itself');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const conn = getDb();
+  const oldNote = conn.prepare('SELECT * FROM notes WHERE id = ?').get(cleanOldId);
+  if (!oldNote) {
+    const err = new Error(`Old note not found: ${cleanOldId}`);
+    err.statusCode = 404;
+    throw err;
+  }
+  const newNote = conn.prepare('SELECT * FROM notes WHERE id = ?').get(cleanNewId);
+  if (!newNote) {
+    const err = new Error(`New note not found: ${cleanNewId}`);
+    err.statusCode = 404;
+    throw err;
+  }
+
+  const nowIso = new Date().toISOString();
+
+  // 旧笔记若已被取代，不可重复取代
+  if (oldNote.supersedes_id && String(oldNote.supersedes_id).trim()) {
+    const err = new Error(`Old note is already superseded by ${oldNote.supersedes_id}`);
+    err.statusCode = 400;
+    throw err;
+  }
+
+  // 循环取代检测 (A -> B -> A)
+  let curr = cleanNewId;
+  const visited = new Set([cleanOldId]);
+  while (curr) {
+    if (curr === cleanOldId) {
+      const err = new Error('Circular supersession detected: target note chains back to old note');
+      err.statusCode = 400;
+      throw err;
+    }
+    visited.add(curr);
+    const row = conn.prepare('SELECT supersedes_id FROM notes WHERE id = ?').get(curr);
+    curr = (row && row.supersedes_id && row.supersedes_id.trim()) ? row.supersedes_id.trim() : null;
+  }
+
+  // 新笔记不能已被取代
+  if (newNote.supersedes_id && String(newNote.supersedes_id).trim()) {
+    const err = new Error(`New note is itself superseded by ${newNote.supersedes_id}`);
+    err.statusCode = 400;
+    throw err;
+  }
+
+  // 新笔记不能已过期
+  if (newNote.valid_until && newNote.valid_until <= nowIso) {
+    const err = new Error('New note is already expired and cannot supersede other notes');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  // 同项目校验
+  const isCrossProject = oldNote.project_id !== newNote.project_id;
+  if (isCrossProject && !allowCrossProject) {
+    const err = new Error(`Cross-project supersession rejected (old: ${oldNote.project_id}, new: ${newNote.project_id}). Explicit allowCrossProject required.`);
+    err.statusCode = 400;
+    throw err;
+  }
+
+  // 精确 SQL 更新与审计追加（在事务内原子完成）
+  const tx = conn.transaction(() => {
+    conn.prepare(`
+      UPDATE notes
+      SET valid_until = ?, supersedes_id = ?, updated_at = ?
+      WHERE id = ?
+    `).run(nowIso, cleanNewId, nowIso, cleanOldId);
+
+    conn.prepare(`
+      INSERT OR REPLACE INTO links (source_id, target_id, type, rel_type, score, similarity, created_at)
+      VALUES (?, ?, 'semantic', 'supersedes', 1.0, 1.0, ?)
+    `).run(cleanNewId, cleanOldId, nowIso);
+
+    writeAudit({
+      tokenId: tokenId || null,
+      tokenName: operator || 'api',
+      action: 'note_supersede',
+      resourceId: cleanOldId,
+      ip: ip || null,
+      detail: JSON.stringify({
+        oldId: cleanOldId,
+        newNoteId: cleanNewId,
+        reason: reason || null,
+        crossProject: isCrossProject,
+        oldProjectId: oldNote.project_id,
+        newProjectId: newNote.project_id,
+        operator: operator || 'api'
+      })
+    });
+  });
+  tx();
+
+  return {
+    oldId: cleanOldId,
+    newNoteId: cleanNewId,
+    validUntil: nowIso,
+    updatedAt: nowIso,
+    reason: reason || null,
+    crossProject: isCrossProject
+  };
+}
+
+function getVersionChain(noteId) {
+  if (!noteId || typeof noteId !== 'string') return null;
+  const cleanId = noteId.trim();
+  const conn = getDb();
+  const start = conn.prepare('SELECT id, project_id, title, kind, kind_tier, created_at, updated_at, valid_from, valid_until, supersedes_id FROM notes WHERE id = ?').get(cleanId);
+  if (!start) return null;
+
+  const allNodes = new Map();
+  allNodes.set(start.id, start);
+
+  const queue = [start.id];
+  while (queue.length > 0) {
+    const currId = queue.shift();
+    const node = allNodes.get(currId);
+    if (!node) continue;
+
+    // 向后查找（被谁取代）
+    if (node.supersedes_id && node.supersedes_id.trim()) {
+      const nextId = node.supersedes_id.trim();
+      if (!allNodes.has(nextId)) {
+        const nextRow = conn.prepare('SELECT id, project_id, title, kind, kind_tier, created_at, updated_at, valid_from, valid_until, supersedes_id FROM notes WHERE id = ?').get(nextId);
+        if (nextRow) {
+          allNodes.set(nextId, nextRow);
+          queue.push(nextId);
+        }
+      }
+    }
+
+    // 向前查找（取代了谁）
+    const prevRows = conn.prepare('SELECT id, project_id, title, kind, kind_tier, created_at, updated_at, valid_from, valid_until, supersedes_id FROM notes WHERE supersedes_id = ?').all(currId);
+    for (const prev of prevRows) {
+      if (!allNodes.has(prev.id)) {
+        allNodes.set(prev.id, prev);
+        queue.push(prev.id);
+      }
+    }
+  }
+
+  const nodes = Array.from(allNodes.values());
+  nodes.sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
+
+  // 当前版本：supersedes_id 为空或者最后创建的节点
+  const latestNode = nodes.find(n => !n.supersedes_id || !n.supersedes_id.trim()) || nodes[nodes.length - 1];
+
+  const formattedChain = nodes.map(n => ({
+    id: n.id,
+    title: n.title,
+    kind: n.kind,
+    kindTier: n.kind_tier,
+    projectId: n.project_id,
+    createdAt: n.created_at,
+    updatedAt: n.updated_at,
+    validUntil: n.valid_until,
+    supersedesId: n.supersedes_id,
+    isCurrent: (n.id === latestNode.id),
+    isRequested: (n.id === cleanId),
+    status: (!n.supersedes_id || !n.supersedes_id.trim()) ? 'active' : 'superseded'
+  }));
+
+  return {
+    requestedId: cleanId,
+    currentVersionId: latestNode.id,
+    isCurrent: (cleanId === latestNode.id),
+    chain: formattedChain,
+    versions: formattedChain
+  };
+}
+
 function getCurrentNotes(projectId, options = {}) {
   const includeExpired = options?.includeExpired === true;
   const nowIso = options?.nowIso || new Date().toISOString();
@@ -2219,8 +2408,8 @@ function getCurrentNotes(projectId, options = {}) {
     return getDb().prepare(sql).all(projectId ? [projectId] : []).map(rowToNote);
   }
   const sql = projectId
-    ? "SELECT * FROM notes WHERE project_id=? AND (valid_until IS NULL OR valid_until > ?) ORDER BY updated_at DESC"
-    : "SELECT * FROM notes WHERE (valid_until IS NULL OR valid_until > ?) ORDER BY updated_at DESC";
+    ? "SELECT * FROM notes WHERE project_id=? AND (valid_until IS NULL OR valid_until > ?) AND (supersedes_id IS NULL OR supersedes_id = '') ORDER BY updated_at DESC"
+    : "SELECT * FROM notes WHERE (valid_until IS NULL OR valid_until > ?) AND (supersedes_id IS NULL OR supersedes_id = '') ORDER BY updated_at DESC";
   return getDb().prepare(sql).all(projectId ? [projectId, nowIso] : [nowIso]).map(rowToNote);
 }
 
@@ -2746,7 +2935,7 @@ module.exports = {
   mergeProjects,
   saveEntity, listEntities, saveEntityLink, getEntityLinks, getNoteEntities, getCrossProjectEntities,
   saveHandoff, getLatestHandoff, listHandoffs,
-  markNoteSuperseded, getCurrentNotes, computeContentHash, findNoteIdByHash,
+  rowToNote, markNoteSuperseded, supersedeNote, getVersionChain, getCurrentNotes, computeContentHash, findNoteIdByHash,
   getMocBaseNotes, findActiveMoc, saveMocNote,
   getProjectDigestBaseNotes, listProjectDigests, findLatestProjectDigest, saveProjectDigestNote,
   recordUsageEvent, getUsageSummary, getUsageTimeseries, getUsageBreakdown, getRecentUsageEvents

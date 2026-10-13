@@ -645,7 +645,9 @@ function retrievalIndexNotes(notes, options = {}) {
   const includeExpired = options?.includeExpired === true;
   const nowIso = options?.nowIso || new Date().toISOString();
   const latestDigestByProject = new Map();
-  const candidates = includeExpired ? notes : notes.filter(note => isNoteActive(note, nowIso));
+  const candidates = includeExpired
+    ? (options?.includeCollapsed === true ? notes : notes.filter(n => !n.supersedesId && !n.supersedes_id))
+    : notes.filter(note => (!note.supersedesId && !note.supersedes_id) && isNoteActive(note, nowIso));
   candidates.forEach(note => {
     if (note.kind !== 'project-digest' || note.source !== 'project-digest-generated') return;
     const projectId = note.projectId || 'personal-vault';
@@ -4111,11 +4113,71 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 201, { success: true, note });
     } catch (error) { return sendJson(res, 400, { error: error.message || 'Invalid JSON' }); }
   }
+  if (pathname.startsWith('/api/notes/') && pathname.endsWith('/version-chain') && method === 'GET') {
+    const id = decodeURIComponent(pathname.slice('/api/notes/'.length, -'/version-chain'.length));
+    const chain = store.getVersionChain(id);
+    if (!chain) return sendJson(res, 404, { error: 'Note not found' });
+    return sendJson(res, 200, chain);
+  }
+  if (pathname.startsWith('/api/notes/') && pathname.endsWith('/supersede') && method === 'POST') {
+    const oldId = decodeURIComponent(pathname.slice('/api/notes/'.length, -'/supersede'.length));
+    try {
+      const body = await parseJsonBody(req);
+      const newNoteId = body.newNoteId ? String(body.newNoteId).trim() : '';
+      const reason = body.reason ? String(body.reason).trim() : '';
+      const allowCrossProject = Boolean(body.allowCrossProject);
+
+      const result = store.supersedeNote({
+        oldId,
+        newNoteId,
+        reason,
+        allowCrossProject,
+        operator: authInfo?.name || 'api',
+        tokenId: authInfo?.id,
+        ip: req.socket.remoteAddress
+      });
+
+      const oldInMemory = data.notes.find(n => n.id === oldId);
+      if (oldInMemory) {
+        oldInMemory.supersedesId = newNoteId;
+        oldInMemory.validUntil = result.validUntil;
+        oldInMemory.updatedAt = result.updatedAt;
+      }
+
+      return sendJson(res, 200, { success: true, ...result });
+    } catch (err) {
+      const status = err.statusCode || (err.message && err.message.includes('not found') ? 404 : 400);
+      return sendJson(res, status, { error: err.message || 'Supersede operation failed' });
+    }
+  }
   if (pathname.startsWith('/api/notes/') && method === 'GET') {
     const id = decodeURIComponent(pathname.slice('/api/notes/'.length));
-    const note = data.notes.find(item => item.id === id);
-    if (!note) return sendJson(res, 404, { error: 'Note not found' });
-    return sendJson(res, 200, { note });
+    let note = data.notes.find(item => item.id === id);
+    if (!note) {
+      const dbRow = store.getDb().prepare('SELECT * FROM notes WHERE id = ?').get(id);
+      if (!dbRow) return sendJson(res, 404, { error: 'Note not found' });
+      note = store.rowToNote(dbRow);
+    }
+    let supersededBy = null;
+    const targetSupersedeId = note.supersedesId || note.supersedes_id;
+    if (targetSupersedeId) {
+      const target = store.getDb().prepare('SELECT id, title, created_at, updated_at FROM notes WHERE id = ?').get(targetSupersedeId);
+      if (target) {
+        supersededBy = { id: target.id, title: target.title, createdAt: target.created_at, updatedAt: target.updated_at };
+      } else {
+        supersededBy = { id: targetSupersedeId, title: '未知笔记' };
+      }
+    }
+    const prevRows = store.getDb().prepare('SELECT id, title, created_at, updated_at FROM notes WHERE supersedes_id = ?').all(note.id);
+    const supersededNotes = prevRows.map(r => ({ id: r.id, title: r.title, createdAt: r.created_at, updatedAt: r.updated_at }));
+
+    return sendJson(res, 200, {
+      note: {
+        ...note,
+        supersededBy,
+        supersededNotes
+      }
+    });
   }
   if (pathname.startsWith('/api/notes/') && method === 'PUT') {
     try {
