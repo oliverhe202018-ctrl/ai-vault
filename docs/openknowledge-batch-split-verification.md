@@ -35,9 +35,10 @@ origin/main (81f60b5 线上生产基线)
 | `8dc394d` | feat(supersede) | `feat(supersede): P1 - implement dedicated note supersede action, version chain API, and UI inspection` | 取代动作 `supersedeNote`、DAG 拓扑版本链、活跃检索排除、P1 UI |
 | `2b34081` | fix(governance)| `fix(governance): require admin approval for supersede and export API, add Batch 1 release gate` | export API 默认 403 熔断与 opt-in 开关、supersede admin 鉴权、P0/P1 权限测试、门禁文档 |
 | `8e75304` | docs | `docs: add OpenKnowledge batch split verification and deployment roadmap` | 初始双分支拆分核验报告与发布路径规范 |
-| `(本轮)` | docs(release)| `docs(release): harden Batch 1 SQLite backup and deterministic deployment gate` | 部署前备份强制脚本四重核验、确定性 Git 部署流程与上线后只读验收清单 |
+| `b044286` | docs(release)| `docs(release): harden Batch 1 SQLite backup and deterministic deployment gate` | 部署前备份强制脚本四重核验、确定性 Git 部署流程 |
+| `(本轮)` | docs(release)| `docs(release): correct Batch 1 version and audit-write verification gates` | 版本双重核验口径、生产验收审计写入边界界定与纯只读验收范围 |
 
-- **总提交数**：5 个提交
+- **总提交数**：6 个提交
 - **风险等级与影响范围评估**：
   **无新增 schema 迁移；P1 含受 admin 保护的知识取代写入能力。默认上线验收不对任何现有生产笔记执行取代、合并或导出，只验证健康、CLI dry-run、现有检索和版本链只读接口。**
 
@@ -163,16 +164,32 @@ origin/main (81f60b5 线上生产基线)
    systemctl restart ai-vault
    ```
 
-#### 5.1.3 Batch 1 上线后只读验收清单
-上线后仅执行纯只读功能与健康验收，**严禁对任何生产笔记执行创建、编辑、取代或合并**：
-1. `curl http://127.0.0.1:3000/api/health`：返回体中的 `version` 字段精确等于 Batch 1 完整 Commit SHA；
-2. `curl http://127.0.0.1:3000/api/system/vector-health`：验证覆盖率、向量维度（512）与 error 状态均正常；
-3. **导出 API 熔断校验**：在未设置 `AI_VAULT_ENABLE_MARKDOWN_EXPORT_API` 环境变量时，使用 admin token 访问 `POST /api/export/markdown` 严格返回 `403 Forbidden`；
-4. **取代接口权限校验**：使用 `write` token 访问 `POST /api/notes/:id/supersede` 严格返回 `403 Forbidden` (`admin scope required`)；
-5. **版本链只读回溯校验**：使用 `read` token 查询 `GET /api/notes/:id/version-chain` 返回 `200 OK`（仅对已存在的历史笔记查询，不改动任何数据）；
-6. **检索只读抽检**：关键词检索、向量检索、混合检索各执行 1 次只读查询，验证检索链路未受影响；
-7. **稳定性观察点**：在部署后 5 分钟与 30 分钟分别记录 `/api/health` 内存使用（heapUsedMb、rssMb）、`memory.events` 与 systemd journal 错误；
-8. **次日 03:15 只读核验备份**：次日早晨 03:15 检查 cron 定时备份产物，确认 `scripts/backup-vault.sh` 成功生成新的压缩归档，且 `audit_log` 包含 `daily_maintenance_scan` 记录。
+#### 5.1.3 Batch 1 上线后生产验收清单与审计写入边界
+上线后严格执行纯只读与无副作用验收，**严禁对任何生产笔记执行创建、编辑、取代或合并**：
+
+1. **版本双重核验口径**：
+   - 在 VPS 上执行：
+     ```bash
+     git rev-parse HEAD
+     ```
+     输出必须精确等于 Batch 1 预期完整 SHA；
+   - 访问 `/api/health`（`curl http://127.0.0.1:3000/api/health`），返回的 `version` 字段必须精确等于 Batch 1 短 SHA（7 位）；
+   - **两项同时成立才算部署版本正确**。
+
+2. **生产验收中的审计写入边界（严禁在生产发送故意越权请求）**：
+   - **越权与熔断审计机制**：在当前安全架构设计中，若使用 `write` token 请求 `POST /api/notes/:id/supersede` 并被 403 拒绝时，按安全设计会主动追加 `forbidden_write` 或 `forbidden_admin` 审计；当 HTTP export 处于默认关闭时，即便以 `admin` token 访问被 403 拒绝，也会追加 `forbidden_export_disabled` 安全审计；
+   - **非只读性质界定**：上述拦截均会导致数据库 `audit_log` 产生物理写入与行递增，**因此这些不是“只读验收”**；
+   - **生产验收边界铁律**：第一批默认生产验收**不得发送故意越权请求，也不得调用 export API**。权限矩阵与分权边界**仅以本地隔离库回归测试 (`tests/regression/test-p0-p1-permission-matrix.js`) 作为唯一上线证据**，生产环境严禁通过故意触发写入失败审计来做验收。
+
+3. **第一批生产验收唯一包含项（全只读与无副作用）**：
+   - 手工备份脚本执行和 `gzip -t` / `sha256sum -c` 四重核验；
+   - VPS 上执行 `git rev-parse HEAD` 输出精确完整 SHA；
+   - `curl http://127.0.0.1:3000/api/health` 返回 `version` 精确短 SHA；
+   - `curl http://127.0.0.1:3000/api/system/vector-health` 覆盖、维度（512）和 error 正常；
+   - CLI 工具只读干跑验证：`node scripts/export-markdown.js --dry-run`；
+   - 关键词、混合、向量检索各执行一次只读查询（只查现有笔记，不创建笔记、不执行 supersede）；
+   - 部署后 5 分钟和 30 分钟记录 `/api/health` 内存、`memory.events`、journal 错误；
+   - 次日 03:15 只读核验新备份产物与 `daily_maintenance_scan` 记录。
 
 ---
 
