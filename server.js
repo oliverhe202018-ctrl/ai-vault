@@ -3218,6 +3218,26 @@ const server = http.createServer(async (req, res) => {
   }
   if (pathname === '/api/export' && method === 'GET') return sendJson(res, 200, { version: 2, exportedAt: new Date().toISOString(), ...data });
   if (pathname === '/api/export/markdown' && method === 'POST') {
+    if (process.env.AI_VAULT_ENABLE_MARKDOWN_EXPORT_API !== 'true') {
+      store.writeAudit({
+        tokenId: authInfo?.id,
+        tokenName: authInfo?.name,
+        action: 'forbidden_export_disabled',
+        ip: req.socket.remoteAddress,
+        detail: pathname
+      });
+      return sendJson(res, 403, { error: 'Forbidden: Markdown export HTTP API is disabled by default. Set AI_VAULT_ENABLE_MARKDOWN_EXPORT_API=true to enable, or use CLI scripts/export-markdown.js instead.' });
+    }
+    if (authInfo?.scope !== 'admin') {
+      store.writeAudit({
+        tokenId: authInfo?.id,
+        tokenName: authInfo?.name,
+        action: 'forbidden_admin',
+        ip: req.socket.remoteAddress,
+        detail: pathname
+      });
+      return sendJson(res, 403, { error: 'Forbidden: admin scope required' });
+    }
     try {
       const body = await parseJsonBody(req);
       const requestedDir = String(body.outDir || 'artifacts/markdown-export').trim();
@@ -4120,6 +4140,16 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, chain);
   }
   if (pathname.startsWith('/api/notes/') && pathname.endsWith('/supersede') && method === 'POST') {
+    if (authInfo?.scope !== 'admin') {
+      store.writeAudit({
+        tokenId: authInfo?.id,
+        tokenName: authInfo?.name,
+        action: 'forbidden_admin',
+        ip: req.socket.remoteAddress,
+        detail: pathname
+      });
+      return sendJson(res, 403, { error: 'Forbidden: admin scope required' });
+    }
     const oldId = decodeURIComponent(pathname.slice('/api/notes/'.length, -'/supersede'.length));
     try {
       const body = await parseJsonBody(req);
