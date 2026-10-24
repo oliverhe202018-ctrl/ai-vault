@@ -856,59 +856,215 @@ function deleteNote(id) {
   conn.prepare('DELETE FROM chunks WHERE note_id=?').run(id);
   conn.prepare('DELETE FROM notes WHERE id=?').run(id);
 }
-// [P2] 向量相似度检索：写入 permanent 笔记时检查同一 project 下的高度相似现有笔记
+// [C17-fix] 模块级并发控制与限频跳过日志
+let similarityCheckRunning = false;
+let similarityCheckSkipCount = 0;
+let lastSkipLogTime = 0;
+
+function logSimilaritySkip(reason) {
+  similarityCheckSkipCount++;
+  const now = Date.now();
+  if (now - lastSkipLogTime >= 10000) {
+    lastSkipLogTime = now;
+    console.warn(`[AI Vault] findSimilarPermanent skipped (${reason}), total skipped: ${similarityCheckSkipCount}`);
+  }
+}
+
+function getSimilarityCheckStats() {
+  return { running: similarityCheckRunning, skipCount: similarityCheckSkipCount };
+}
+
+// [P2][C17-fix] 向量相似度检索：写入 permanent 笔记时检查同一 project 下的高度相似现有笔记
 async function findSimilarPermanent(content, projectId, excludeNoteId, options = {}) {
   const threshold = Number(options.threshold) || 0.85;
+  const timeoutMs = Number(options.timeoutMs || process.env.SIMILARITY_CHECK_TIMEOUT_MS) || 1500;
   let embedder;
   try { embedder = require('./embedder'); } catch { return null; }
-  const useMock = options.queryEmbedding && options.existingEmbeddings;
-  if (!useMock) {
-    const status = embedder.getStatus();
-    if (status.status !== 'ready') return null;
+
+  // 并发上限 1：若已有检查在运行，快速跳过，累加计数器并限频日志
+  if (similarityCheckRunning) {
+    logSimilaritySkip('busy: concurrency limit reached');
+    return null;
   }
-  let queryVec = options.queryEmbedding;
-  if (!queryVec) {
-    const embedded = await embedder.embed([content]);
-    if (!embedded || !embedded[0]) return null;
-    queryVec = embedded[0];
+
+  if (!options.queryEmbedding) {
+    const status = embedder.getStatus ? embedder.getStatus() : { status: 'unavailable' };
+    if (status.status !== 'ready') {
+      logSimilaritySkip(`embedder status: ${status.status}`);
+      return null;
+    }
+    if (typeof embedder.isBusy === 'function' && embedder.isBusy()) {
+      logSimilaritySkip('embedder busy');
+      return null;
+    }
   }
+
   const conn = getDb();
-  const permanentNotes = conn.prepare(`
-    SELECT id, title, content FROM notes
+  // 前置轻量校验：同项目是否存在未合并的 permanent 候选笔记（排除自身）
+  const hasCandidates = conn.prepare(`
+    SELECT 1 FROM notes
     WHERE project_id = ? AND COALESCE(kind_tier, 'literature') = 'permanent'
       AND COALESCE(merged_to, '') = '' AND id != ?
-  `).all(projectId, excludeNoteId);
-  if (!permanentNotes.length) return null;
-  let existingVecs = options.existingEmbeddings;
-  if (!existingVecs) {
-    const existingContents = permanentNotes.map(n => String(n.content || '').slice(0, 8000));
-    existingVecs = await embedder.embed(existingContents);
-  }
-  let bestMatch = null;
-  let bestSim = 0;
+    LIMIT 1
+  `).get(projectId, excludeNoteId);
+  if (!hasCandidates) return null;
+
+  similarityCheckRunning = true;
   const startTime = Date.now();
-  for (let i = 0; i < permanentNotes.length; i++) {
-    if (!existingVecs || !existingVecs[i]) continue;
-    const sim = embedder.cosineSimilarity(queryVec, existingVecs[i]);
-    if (sim > bestSim) { bestSim = sim; bestMatch = permanentNotes[i]; }
-  }
-  const result = (bestMatch && bestSim >= threshold) ? { existingNoteId: bestMatch.id, existingTitle: bestMatch.title, similarity: Number(bestSim.toFixed(4)) } : null;
-  recordUsageEvent({
-    eventType: 'similarity_check',
-    source: 'findSimilarPermanent',
-    projectId,
-    noteId: excludeNoteId,
-    success: 1,
-    durationMs: Date.now() - startTime,
-    resultCount: result ? 1 : 0,
-    metadata: {
-      found: Boolean(result),
-      warning: result ? result.similarity : null,
-      status: result ? 'warning' : 'pass'
+
+  const doCheck = async () => {
+    try {
+      // 1. 获取新笔记正文向量（只嵌入一次）
+      let queryVec = options.queryEmbedding;
+      if (!queryVec) {
+        const embedded = await embedder.embed([content]);
+        if (!embedded || !embedded[0]) return null;
+        queryVec = embedded[0];
+      }
+      if (!Array.isArray(queryVec) && !(queryVec instanceof Float32Array)) return null;
+
+      // 断言/校验向量已单位化
+      let normSq = 0;
+      for (let i = 0; i < queryVec.length; i++) normSq += queryVec[i] * queryVec[i];
+      if (Math.abs(normSq - 1.0) > 0.01) {
+        const norm = Math.sqrt(normSq);
+        if (norm > 0) {
+          const normalized = new Float32Array(queryVec.length);
+          for (let i = 0; i < queryVec.length; i++) normalized[i] = queryVec[i] / norm;
+          queryVec = normalized;
+        }
+      }
+
+      // 2. 兼容测试 mock 路径（options.existingEmbeddings）
+      if (options.existingEmbeddings && Array.isArray(options.existingEmbeddings)) {
+        const permanentNotes = conn.prepare(`
+          SELECT id, title FROM notes
+          WHERE project_id = ? AND COALESCE(kind_tier, 'literature') = 'permanent'
+            AND COALESCE(merged_to, '') = '' AND id != ?
+        `).all(projectId, excludeNoteId);
+        let bestMatch = null;
+        let bestSim = 0;
+        for (let i = 0; i < permanentNotes.length; i++) {
+          if (!options.existingEmbeddings[i]) continue;
+          const sim = embedder.cosineSimilarity(queryVec, options.existingEmbeddings[i]);
+          if (sim > bestSim) { bestSim = sim; bestMatch = permanentNotes[i]; }
+        }
+        const result = (bestMatch && bestSim >= threshold)
+          ? { existingNoteId: bestMatch.id, existingTitle: bestMatch.title, similarity: Number(bestSim.toFixed(4)) }
+          : null;
+        recordUsageEvent({
+          eventType: 'similarity_check',
+          source: 'findSimilarPermanent',
+          projectId,
+          noteId: excludeNoteId,
+          success: 1,
+          durationMs: Date.now() - startTime,
+          resultCount: result ? 1 : 0,
+          metadata: { found: Boolean(result), warning: result ? result.similarity : null, status: result ? 'warning' : 'pass' }
+        });
+        return result;
+      }
+
+      // 3. 生产路径：复用 chunk_embeddings，限定同项目 permanent，距离换算 Sim = 1 - d^2/2
+      let bestMatch = null;
+      let bestSim = 0;
+
+      if (hasVecSupport()) {
+        try {
+          const float32 = queryVec instanceof Float32Array ? queryVec : new Float32Array(queryVec);
+          const buf = Buffer.from(float32.buffer, float32.byteOffset, float32.byteLength);
+          const row = conn.prepare(`
+            SELECT c.note_id, n.title, vec_distance_L2(v.embedding, ?) AS dist
+            FROM notes n
+            JOIN chunks c ON c.note_id = n.id
+            JOIN chunk_embeddings v ON v.chunk_id = c.id
+            WHERE n.project_id = ?
+              AND COALESCE(n.kind_tier, 'literature') = 'permanent'
+              AND COALESCE(n.merged_to, '') = ''
+              AND n.id != ?
+            ORDER BY dist ASC
+            LIMIT 1
+          `).get(buf, projectId, excludeNoteId);
+
+          if (row && row.dist != null) {
+            const d = Number(row.dist);
+            const sim = Math.max(0, Math.min(1, 1 - (d * d) / 2));
+            bestSim = sim;
+            bestMatch = { id: row.note_id, title: row.title };
+          }
+        } catch (vecErr) {
+          console.warn('[AI Vault] vec0 query in findSimilarPermanent failed, falling back to chunks BLOB:', vecErr.message);
+        }
+      }
+
+      // 4. 降级路径：若 vec0 返回空或未命中，回退到 chunks.embedding BLOB 计算点积
+      if (!bestMatch) {
+        const rows = conn.prepare(`
+          SELECT c.note_id, n.title, c.embedding
+          FROM notes n
+          JOIN chunks c ON c.note_id = n.id
+          WHERE n.project_id = ?
+            AND COALESCE(n.kind_tier, 'literature') = 'permanent'
+            AND COALESCE(n.merged_to, '') = ''
+            AND n.id != ?
+            AND c.embedding IS NOT NULL
+        `).all(projectId, excludeNoteId);
+
+        for (let i = 0; i < rows.length; i++) {
+          const buf = rows[i].embedding;
+          if (!buf || buf.length < 2048) continue;
+          const f32 = new Float32Array(buf.buffer, buf.byteOffset, buf.byteLength / 4);
+          let dot = 0;
+          for (let d = 0; d < 512; d++) dot += queryVec[d] * f32[d];
+          if (dot > bestSim) {
+            bestSim = dot;
+            bestMatch = { id: rows[i].note_id, title: rows[i].title };
+          }
+        }
+      }
+
+      const result = (bestMatch && bestSim >= threshold)
+        ? { existingNoteId: bestMatch.id, existingTitle: bestMatch.title, similarity: Number(bestSim.toFixed(4)) }
+        : null;
+
+      recordUsageEvent({
+        eventType: 'similarity_check',
+        source: 'findSimilarPermanent',
+        projectId,
+        noteId: excludeNoteId,
+        success: 1,
+        durationMs: Date.now() - startTime,
+        resultCount: result ? 1 : 0,
+        metadata: { found: Boolean(result), warning: result ? result.similarity : null, status: result ? 'warning' : 'pass' }
+      });
+      return result;
+    } finally {
+      similarityCheckRunning = false;
     }
+  };
+
+  let timerId = null;
+  const timeoutPromise = new Promise(resolve => {
+    timerId = setTimeout(() => {
+      logSimilaritySkip(`timeout (> ${timeoutMs}ms)`);
+      resolve({ timedOut: true });
+    }, timeoutMs);
   });
-  return result;
+
+  try {
+    const outcome = await Promise.race([doCheck(), timeoutPromise]);
+    if (outcome && outcome.timedOut) {
+      return null;
+    }
+    return outcome;
+  } catch (err) {
+    console.warn('[AI Vault] findSimilarPermanent error:', err.message);
+    return null;
+  } finally {
+    if (timerId) clearTimeout(timerId);
+  }
 }
+
 function getNote(id) {
   const row = getDb().prepare('SELECT * FROM notes WHERE id=?').get(id);
   return row ? rowToNote(row) : null;
@@ -2920,7 +3076,7 @@ function ensureAuditProtectionTriggers(conn = getDb()) {
 module.exports = {
   recordNoteFeedback, updateProjectCodeIndexStatus, updateProjectLocation, updateNotesSourceLocation, ensureNullIdTrigger, ensureAuditProtectionTriggers,
   DATA_DIR, DB_FILE, SECRETS_FILE, TOKEN_FILE, getDb, migrateSchema, hasVecSupport,
-  loadData, getIndexSummary, getNotesSummary, getNoteIssues, getOverviewNoteStats, saveData, saveNote, deleteNote, getNote, mergeNote, findSimilarPermanent, recordRetrievalHits,
+  loadData, getIndexSummary, getNotesSummary, getNoteIssues, getOverviewNoteStats, saveData, saveNote, deleteNote, getNote, mergeNote, findSimilarPermanent, getSimilarityCheckStats, recordRetrievalHits,
   saveLink, clearLinks, deleteLinksForNotes, listLinks,
   listChunks, listChunksBatch, listNoteIdsWithChunks, saveChunkEmbedding, saveChunkEmbeddingVec, listVectorSyncFailures, checkVectorConsistency, searchVecKnn, deleteChunkEmbeddings, replaceChunks, getFirstChunkHashes,
   loadArchiveProposals, getArchiveProposal, updateArchiveProposalProject, getArchiveProposalByFingerprint, createArchiveProposal, saveArchiveProposal, saveArchiveProposals, deleteArchiveProposal, acceptArchiveProposal, acceptArchiveProposalWithNote,
