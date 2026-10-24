@@ -969,6 +969,8 @@ async function findSimilarPermanent(content, projectId, excludeNoteId, options =
       let bestMatch = null;
       let bestSim = 0;
 
+      let vecSearchAvailable = false;
+
       if (hasVecSupport()) {
         try {
           const float32 = queryVec instanceof Float32Array ? queryVec : new Float32Array(queryVec);
@@ -986,6 +988,8 @@ async function findSimilarPermanent(content, projectId, excludeNoteId, options =
             LIMIT 1
           `).get(buf, projectId, excludeNoteId);
 
+          vecSearchAvailable = true;
+
           if (row && row.dist != null) {
             const d = Number(row.dist);
             const sim = Math.max(0, Math.min(1, 1 - (d * d) / 2));
@@ -994,11 +998,12 @@ async function findSimilarPermanent(content, projectId, excludeNoteId, options =
           }
         } catch (vecErr) {
           console.warn('[AI Vault] vec0 query in findSimilarPermanent failed, falling back to chunks BLOB:', vecErr.message);
+          vecSearchAvailable = false;
         }
       }
 
-      // 4. 降级路径：若 vec0 返回空或未命中，回退到 chunks.embedding BLOB 计算点积
-      if (!bestMatch) {
+      // 4. 降级路径：仅在向量检索不可用（未加载 sqlite-vec 或 vec0 查询异常）时才回退到 chunks BLOB 计算点积
+      if (!vecSearchAvailable) {
         const rows = conn.prepare(`
           SELECT c.note_id, n.title, c.embedding
           FROM notes n
