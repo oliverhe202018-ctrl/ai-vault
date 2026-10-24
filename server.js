@@ -811,8 +811,8 @@ function retrievalIndexNotes(notes, options = {}) {
   const nowIso = options?.nowIso || new Date().toISOString();
   const latestDigestByProject = new Map();
   const candidates = includeExpired
-    ? (options?.includeCollapsed === true ? notes : notes.filter(n => !n.supersedesId && !n.supersedes_id))
-    : notes.filter(note => (!note.supersedesId && !note.supersedes_id) && isNoteActive(note, nowIso));
+    ? (options?.includeCollapsed === true ? notes : notes.filter(n => !n.supersedesId && !n.supersedes_id && !n.mergedTo && !n.merged_to))
+    : notes.filter(note => (!note.supersedesId && !note.supersedes_id && !note.mergedTo && !note.merged_to) && isNoteActive(note, nowIso));
   candidates.forEach(note => {
     if (note.kind !== 'project-digest' || note.source !== 'project-digest-generated') return;
     const projectId = note.projectId || 'personal-vault';
@@ -1217,7 +1217,7 @@ function computeAdaptiveCutoff(candidates, query, requestedLimit, options = {}) 
 
 // retrieveKeywordMode — Phase 1 同步纯关键词路径（保留作为 benchmark baseline 与降级方案）
 function retrieveKeywordMode(data, query, projectId, limit = 3, options = {}) {
-  const index = ensureVaultIndex(data, options);
+  const index = options?.index || ensureVaultIndex(data, options);
   const terms = tokenize(query); // [P1-T3]
   const documents = index.documents.filter(document => !projectId || document.projectId === projectId);
   const allowed = new Set(documents.map(document => document.id));
@@ -5024,5 +5024,9 @@ module.exports = {
   scheduleVectorRetry,
   humanizeHitReason,
   multiSignalRerank,
-  buildRetrievalDecision
+  buildRetrievalDecision,
+  tokenize,
+  normalizeTags,
+  buildVaultIndex,
+  ensureVaultIndex
 };
