@@ -383,6 +383,7 @@ ${recentResearch}
 // [P2-T1][P2-T4][P1-T1] 全量重建向量 + 自动连线（防抖后调用）
 async function rebuildVectorsAndAutoLinks(data, targetIds = null) {
   return vectorHealth.exclusive(async () => {
+  await waitForVaultIndexReady(data);
   let docsToCheck = [];
   if (targetIds && targetIds.length > 0) {
     if (cachedIncrementalIndex) {
@@ -836,12 +837,82 @@ class IncrementalVaultIndex {
   }
 }
 
+// [C22-Step1] 启动时分片预构建索引
+// 分片大小反推：本地实测全量构建 3,134 篇耗时约 4,800ms，每篇均摊约 1.53ms。
+// 为保证单次分片执行时间控制在约 40ms 以内（远低于 100ms 探活周期），反推分片大小为 25 篇。
+const INDEX_PREBUILD_CHUNK_SIZE = 25;
+
 let cachedIncrementalIndex = null;
+let vaultIndexReady = false;
+let isIndexBuilding = false;
+let vaultIndexReadyPromise = null;
+let resolveVaultIndexReady = null;
+
+function resetVaultIndexReadyPromise() {
+  vaultIndexReady = false;
+  isIndexBuilding = false;
+  vaultIndexReadyPromise = new Promise(resolve => {
+    resolveVaultIndexReady = resolve;
+  });
+}
+resetVaultIndexReadyPromise();
+
+async function initializeVaultIndexAsync(data, options = {}) {
+  if (isIndexBuilding) return vaultIndexReadyPromise;
+  isIndexBuilding = true;
+  try {
+    const nowIso = options.nowIso || new Date().toISOString();
+    const includeExpired = options.includeExpired === true;
+    if (!cachedIncrementalIndex || cachedIncrementalIndex.includeExpired !== includeExpired) {
+      cachedIncrementalIndex = new IncrementalVaultIndex(null, { includeExpired, nowIso });
+    }
+    const notes = data?.notes || (typeof loadData === 'function' ? loadData().notes : []);
+    const indexedNotes = retrievalIndexNotes(notes, { includeExpired, nowIso });
+    for (let i = 0; i < indexedNotes.length; i += INDEX_PREBUILD_CHUNK_SIZE) {
+      const slice = indexedNotes.slice(i, i + INDEX_PREBUILD_CHUNK_SIZE);
+      for (const note of slice) {
+        cachedIncrementalIndex.updateNote(note, 'upsert');
+      }
+      await new Promise(r => setImmediate(r));
+    }
+    vaultIndexReady = true;
+    if (resolveVaultIndexReady) resolveVaultIndexReady();
+    return cachedIncrementalIndex;
+  } finally {
+    isIndexBuilding = false;
+  }
+}
+
+function triggerIndexPrebuildIfNeeded(data, options = {}) {
+  if (!isIndexBuilding && !vaultIndexReady) {
+    initializeVaultIndexAsync(data, options).catch(err => {
+      console.warn('[AI Vault] index prebuild failed:', err.message);
+    });
+  }
+}
+
+async function waitForVaultIndexReady(data = null, timeoutMs = 60000) {
+  if (vaultIndexReady && cachedIncrementalIndex) return cachedIncrementalIndex;
+  triggerIndexPrebuildIfNeeded(data);
+  const deadline = Date.now() + timeoutMs;
+  while (!vaultIndexReady) {
+    await Promise.race([
+      vaultIndexReadyPromise,
+      new Promise(r => setTimeout(r, 20))
+    ]);
+    if (Date.now() > deadline) {
+      console.warn('[AI Vault] index ready timeout, proceeding with current index state');
+      break;
+    }
+  }
+  return cachedIncrementalIndex;
+}
 
 function ensureVaultIndex(data, options = {}) {
   const includeExpired = options?.includeExpired === true;
   if (!cachedIncrementalIndex || cachedIncrementalIndex.includeExpired !== includeExpired) {
-    cachedIncrementalIndex = new IncrementalVaultIndex(data, options);
+    cachedIncrementalIndex = new IncrementalVaultIndex(null, options);
+    triggerIndexPrebuildIfNeeded(data, options);
   }
   return cachedIncrementalIndex.getIndex();
 }
@@ -849,22 +920,6 @@ function ensureVaultIndex(data, options = {}) {
 function buildVaultIndex(data, options = {}) {
   const temp = new IncrementalVaultIndex(data, options);
   return temp.getIndex();
-}
-
-async function rebuildVaultIndexAsync(data, options = {}) {
-  const nextIndex = new IncrementalVaultIndex(null, options);
-  const nowIso = options.nowIso || new Date().toISOString();
-  const indexedNotes = retrievalIndexNotes(data.notes, { includeExpired: options.includeExpired === true, nowIso });
-  const BATCH_SIZE = 100;
-  for (let i = 0; i < indexedNotes.length; i += BATCH_SIZE) {
-    const slice = indexedNotes.slice(i, i + BATCH_SIZE);
-    for (const note of slice) {
-      nextIndex.updateNote(note, 'upsert');
-    }
-    await new Promise(r => setImmediate(r));
-  }
-  cachedIncrementalIndex = nextIndex;
-  return cachedIncrementalIndex.getIndex();
 }
 
 function buildSources(notes, projectId, options = {}) {
@@ -1361,6 +1416,7 @@ function buildCitationItem(doc, query, terms = [], mode = 'hybrid', intent = nul
 // mode: 'keyword' | 'vector' | 'hybrid'（默认 hybrid）
 // [2A] 默认排除已失效（valid_until <= now）的笔记；支持 options.includeExpired=true 保留
 async function hybridRetrieve(data, query, projectId, limit, mode = 'hybrid', options = {}) {
+  await waitForVaultIndexReady(data);
   const startTime = Date.now();
   const includeExpired = options?.includeExpired === true || options?.includeExpired === '1';
   const nowIso = options?.nowIso || new Date().toISOString();
@@ -3008,19 +3064,22 @@ const server = http.createServer(async (req, res) => {
   }
   if (pathname === '/api/templates' && method === 'GET') return sendJson(res, 200, { templates: KNOWLEDGE_TEMPLATES });
   if (pathname === '/api/memory' && method === 'GET') {
+    await waitForVaultIndexReady(data);
     const project = data.projects.find(item => item.id === query.project);
     const notes = getMemoryContext(data, query.q, query.limit, query.project); // [P1-T7]
     return sendJson(res, 200, { query: query.q || '', project: projectId, notes, markdown: memoryMarkdown(notes, query.q, project) });
   }
   if (pathname === '/api/index' && method === 'GET') {
+    await waitForVaultIndexReady(data);
     const index = ensureVaultIndex(data);
     const embedStatus = embedder.getStatus();
     const vecStatus = vectorStore.getStatus();
     return sendJson(res, 200, { ...index, vectorStatus: embedStatus.status === 'ready' && vecStatus.backend !== 'none' ? 'ready' : 'unavailable', vectorBackend: vecStatus.backend, vectorDimension: vecStatus.dimension, vectorChunkCount: vecStatus.chunkCount, embedderModel: embedStatus.model });
   }
   if (pathname === '/api/index/rebuild' && method === 'POST') {
-    const index = buildVaultIndex(data);
-    cachedIndex = null; // [P3-T1] 清缓存，下次 ensureVaultIndex 重建
+    resetVaultIndexReadyPromise();
+    await initializeVaultIndexAsync(data);
+    const index = ensureVaultIndex(data);
     store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'index_rebuild', ip: req.socket.remoteAddress });
     return sendJson(res, 200, { success: true, index });
   }
@@ -4686,7 +4745,7 @@ const listener = () => {
   maybeRunDailySync();
   setTimeout(runScheduledArchiveQueueMaintenance, 0);
   setTimeout(() => { initializeVectorStore().catch(e => console.warn('[AI Vault] startup vector build failed:', e.message)); }, 0);
-  setTimeout(() => { try { ensureVaultIndex(loadData()); } catch(e){} }, 0);
+  setTimeout(() => { initializeVaultIndexAsync(loadData()).catch(e => console.warn('[AI Vault] startup index build failed:', e.message)); }, 0);
 };
 // [任务C] 无 TLS 且绑定非回环地址时的显著启动警告：容器内绑 0.0.0.0 是端口映射前提，但是否暴露公网应由宿主侧端口映射/反代控制
 if (!USE_TLS && BIND_HOST !== '127.0.0.1' && BIND_HOST !== 'localhost' && BIND_HOST !== '::1') {
@@ -4803,6 +4862,10 @@ module.exports = {
   hybridRetrieve,
   retrieveKeywordMode,
   buildCitationItem,
+  waitForVaultIndexReady,
+  initializeVaultIndexAsync,
+  getVaultIndexReady: () => vaultIndexReady,
+  resetVaultIndexReadyPromise,
   humanizeHitReason,
   multiSignalRerank,
   buildRetrievalDecision
