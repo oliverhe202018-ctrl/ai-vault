@@ -291,11 +291,18 @@ function saveData(data) {
 
 // [P2-T1][P2-T4] 防抖：短时间内多次 save 只跑一次向量/autoLinks 更新
 let vectorUpdateTimer = null;
-function scheduleVectorAndLinksUpdate(data) {
+const pendingUpdatedNoteIds = new Set();
+function scheduleVectorAndLinksUpdate(data, noteIds = null) {
+  if (noteIds) {
+    if (Array.isArray(noteIds)) noteIds.forEach(id => pendingUpdatedNoteIds.add(id));
+    else pendingUpdatedNoteIds.add(noteIds);
+  }
   if (vectorUpdateTimer) clearTimeout(vectorUpdateTimer);
   vectorUpdateTimer = setTimeout(async () => {
     vectorUpdateTimer = null;
-    try { await rebuildVectorsAndAutoLinks(data); }
+    const targetIds = pendingUpdatedNoteIds.size > 0 ? Array.from(pendingUpdatedNoteIds) : null;
+    pendingUpdatedNoteIds.clear();
+    try { await rebuildVectorsAndAutoLinks(data, targetIds); }
     catch (error) { vectorHealth.failure('', 'background_repair', error); console.warn('[AI Vault] background vector/links update failed:', error.message); }
     // [P3-T2] 检查是否需要自动生成 handoff
     try { await autoGenerateHandoffIfNeeded(data); }
@@ -374,21 +381,27 @@ ${recentResearch}
 }
 
 // [P2-T1][P2-T4][P1-T1] 全量重建向量 + 自动连线（防抖后调用）
-async function rebuildVectorsAndAutoLinks(data) {
+async function rebuildVectorsAndAutoLinks(data, targetIds = null) {
   return vectorHealth.exclusive(async () => {
-  const index = ensureVaultIndex(data);
-  const existingHashes = store.getFirstChunkHashes();
+  let docsToCheck = [];
+  if (targetIds && targetIds.length > 0) {
+    if (cachedIncrementalIndex) {
+      docsToCheck = targetIds.map(id => cachedIncrementalIndex.docMap.get(id)).filter(Boolean);
+    } else {
+      const index = ensureVaultIndex(data);
+      docsToCheck = index.documents.filter(d => targetIds.includes(d.id));
+    }
+  } else {
+    const index = ensureVaultIndex(data);
+    docsToCheck = index.documents;
+  }
   const changedNotes = [];
-  let backupPath = null;
-  for (const doc of index.documents) {
-    // Legacy invalid notes remain untouched; never produce chunks with empty IDs.
+  const getFirstHashStmt = store.getDb().prepare('SELECT hash FROM chunks WHERE note_id=? AND seq=0');
+  for (const doc of docsToCheck) {
     if (!String(doc.id || '').trim()) continue;
     const first = doc.chunks[0];
-    if (first && existingHashes.get(doc.id) === contentHash(`${doc.hash}:${first.heading}:${first.text.slice(0, 200)}`)) continue;
-    if (!backupPath) {
-      backupPath = path.join(store.DATA_DIR, `vector-edit-backup-${Date.now()}.db`);
-      await store.getDb().backup(backupPath);
-    }
+    const existingHash = getFirstHashStmt.get(doc.id)?.hash;
+    if (first && existingHash === contentHash(`${doc.hash}:${first.heading}:${first.text.slice(0, 200)}`)) continue;
     const changed = store.getDb().transaction(() => {
       const current = store.getNote(doc.id);
       if (!current || contentHash(current.content) !== doc.hash || current.projectId !== doc.projectId || !isNoteActive(current)) return false;
@@ -398,9 +411,33 @@ async function rebuildVectorsAndAutoLinks(data) {
     }).immediate();
     if(changed) changedNotes.push(doc.id);
   }
-  const before = vectorHealth.health();
-  const result = before.coverage?.missing ? await vectorHealth.repair({dryRun:false,lockHeld:true,backupPath}) : {after:before,processed:0};
+  await new Promise(r => setImmediate(r));
+  // Embed changed notes directly without calling full database repair or triggering backup
+  console.time("rebuild:docsCheckLoop");
+  // ...
+  console.timeEnd("rebuild:docsCheckLoop");
+  let generated = 0;
+  console.time("rebuild:embedLoop");
+  for (const noteId of changedNotes) {
+    const rows = store.getDb().prepare('SELECT id, heading, text, embedding FROM chunks WHERE note_id=?').all(noteId);
+    for (const row of rows) {
+      if (row.embedding && row.embedding.length === 2048) continue;
+      try {
+        const res = await embedder.embed([`${row.heading}\n${row.text}`]);
+        if (res && res[0]) {
+          const vec = new Float32Array(res[0]);
+          store.saveChunkEmbedding(row.id, vec);
+          store.saveChunkEmbeddingVec(row.id, vec);
+          generated++;
+        }
+      } catch (e) {
+        console.warn('[AI Vault] per-note embedding failed for chunk:', row.id, e.message);
+      }
+    }
+  }
   // Generate links from persisted vectors, without materializing the whole index.
+  console.timeEnd("rebuild:embedLoop");
+  console.time("rebuild:linksLoop");
   for (const noteId of changedNotes) {
     const row = store.getDb().prepare('SELECT embedding,project_id FROM chunks WHERE note_id=? AND length(embedding)=2048 LIMIT 1').get(noteId);
     if (!row) continue;
@@ -412,7 +449,9 @@ async function rebuildVectorsAndAutoLinks(data) {
       if(hit.docId!==noteId && hit.similarity>0.72 && !rejected.has(hit.docId)) store.saveLink(noteId,hit.docId,'semantic',Number((hit.similarity*12).toFixed(2)),hit.similarity,'similar');
     }
   }
-  return {total:result.after.coverage.actual,added:result.processed,reused:result.after.coverage.actual-result.processed,backend:'sqlite-vec',changed:result.processed>0};
+  console.timeEnd("rebuild:linksLoop");
+  const totalVec = store.getDb().prepare('SELECT count(*) as c FROM chunk_embeddings').get().c;
+  return {total:totalVec,added:generated,reused:Math.max(0, totalVec-generated),backend:'sqlite-vec',changed:changedNotes.length>0};
   });
 }
 
@@ -4053,6 +4092,7 @@ const server = http.createServer(async (req, res) => {
       }
       store.saveNote(note);
       if (cachedIncrementalIndex) cachedIncrementalIndex.updateNote(note, 'upsert');
+      scheduleVectorAndLinksUpdate(data, note.id);
       recordSaveMemoryEvent(note.id, note.title, projectId);
       store.clearPendingAutoProposals(projectId);
       store.enqueueJob('entity-extract', { noteId: note.id }, { dedupeKey: note.id });
@@ -4233,6 +4273,7 @@ const server = http.createServer(async (req, res) => {
       }
       store.saveNote(note);
       if (cachedIncrementalIndex) cachedIncrementalIndex.updateNote(note, 'upsert');
+      scheduleVectorAndLinksUpdate(data, note.id);
       recordSaveMemoryEvent(note.id, note.title, projectId); // [P1-T4-fix] save_memory 成功后刷新触发条件（不新建 proposal）
       store.clearPendingAutoProposals(projectId);            // [P1-T4-fix] 清理本项目 pending 自动建议
       store.enqueueJob('entity-extract', { noteId: note.id }, { dedupeKey: note.id }); // [P2-T5-fix] 低风险队列闭环证明（幂等入队）
@@ -4352,6 +4393,7 @@ const server = http.createServer(async (req, res) => {
       }
       store.saveNote(note);
       if (cachedIncrementalIndex) cachedIncrementalIndex.updateNote(note, 'upsert');
+      scheduleVectorAndLinksUpdate(data, note.id);
       store.enqueueJob('entity-extract', { noteId: note.id }, { dedupeKey: note.id }); // [P2-T5-fix] 更新后幂等重提取
       return sendJson(res, 200, { success: true, note });
     } catch { return sendJson(res, 400, { error: 'Invalid JSON' }); }
