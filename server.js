@@ -4047,8 +4047,11 @@ const server = http.createServer(async (req, res) => {
         }
       }
       data.notes.unshift(note);
-      if (!data.categories.includes(note.category)) data.categories.push(note.category);
-      saveData(data);
+      if (!data.categories.includes(note.category)) {
+        data.categories.push(note.category);
+        store.getDb().prepare("INSERT OR IGNORE INTO categories (project_id,name) VALUES (?,?)").run(projectId, note.category);
+      }
+      store.saveNote(note);
       if (cachedIncrementalIndex) cachedIncrementalIndex.updateNote(note, 'upsert');
       recordSaveMemoryEvent(note.id, note.title, projectId);
       store.clearPendingAutoProposals(projectId);
@@ -4224,8 +4227,11 @@ const server = http.createServer(async (req, res) => {
         if (existing) return sendJson(res, 200, { success: true, note: existing, reused: true });
       }
       data.notes.unshift(note);
-      if (!data.categories.includes(note.category)) data.categories.push(note.category);
-      saveData(data);
+      if (!data.categories.includes(note.category)) {
+        data.categories.push(note.category);
+        store.getDb().prepare("INSERT OR IGNORE INTO categories (project_id,name) VALUES (?,?)").run(projectId, note.category);
+      }
+      store.saveNote(note);
       if (cachedIncrementalIndex) cachedIncrementalIndex.updateNote(note, 'upsert');
       recordSaveMemoryEvent(note.id, note.title, projectId); // [P1-T4-fix] save_memory 成功后刷新触发条件（不新建 proposal）
       store.clearPendingAutoProposals(projectId);            // [P1-T4-fix] 清理本项目 pending 自动建议
@@ -4340,8 +4346,11 @@ const server = http.createServer(async (req, res) => {
       const effectiveKindTier = body.kind_tier || (body.kind !== undefined ? (pinAllowedUpdate ? 'permanent' : 'literature') : (current.kindTier || 'literature'));
       const note = { ...current, title: body.title === undefined ? current.title : String(body.title || '未命名笔记'), kind: validKindUpdate, category: body.category === undefined ? current.category : String(body.category || '未分类'), projectId, tags: body.tags === undefined ? current.tags : normalizeTags(body.tags), pin: effectivePin, content: body.content === undefined ? current.content : String(body.content), source: body.source === undefined ? (current.source || '') : String(body.source), kindTier: effectiveKindTier, updatedAt: new Date().toISOString() };
       data.notes[index] = note;
-      if (!data.categories.includes(note.category)) data.categories.push(note.category);
-      saveData(data);
+      if (!data.categories.includes(note.category)) {
+        data.categories.push(note.category);
+        store.getDb().prepare("INSERT OR IGNORE INTO categories (project_id,name) VALUES (?,?)").run(projectId, note.category);
+      }
+      store.saveNote(note);
       if (cachedIncrementalIndex) cachedIncrementalIndex.updateNote(note, 'upsert');
       store.enqueueJob('entity-extract', { noteId: note.id }, { dedupeKey: note.id }); // [P2-T5-fix] 更新后幂等重提取
       return sendJson(res, 200, { success: true, note });
