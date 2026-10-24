@@ -730,6 +730,7 @@ class IncrementalVaultIndex {
       tags: normalizeTags(note.tags),
       source: sourcePath(note),
       bytes: byteSize(note.content),
+      contentLength: typeof note.content === 'string' ? note.content.length : 0,
       hash: contentHash(note.content),
       updatedAt: note.updatedAt,
       kindTier: note.kindTier || 'literature',
@@ -779,6 +780,32 @@ class IncrementalVaultIndex {
         this.inverted[token] = filtered;
       }
     });
+  }
+
+  reconcile(data, options = {}) {
+    const notes = data?.notes || [];
+    const seenIds = new Set();
+    const nowIso = options.nowIso || new Date().toISOString();
+
+    for (const note of notes) {
+      if (!note || !String(note.id || '').trim()) continue;
+      seenIds.add(note.id);
+      const doc = this.docMap.get(note.id);
+      const noteContentLen = typeof note.content === 'string' ? note.content.length : 0;
+      const noteUpdated = note.updatedAt || '';
+
+      if (!doc) {
+        this.updateNote(note, 'upsert');
+      } else if (doc.updatedAt !== noteUpdated || doc.contentLength !== noteContentLen || doc.projectId !== (note.projectId || 'personal-vault')) {
+        this.updateNote(note, 'upsert');
+      }
+    }
+
+    for (const [docId, doc] of this.docMap.entries()) {
+      if (!seenIds.has(docId)) {
+        this.updateNote({ id: docId }, 'delete');
+      }
+    }
   }
 
   updateNote(note, action = 'upsert') {
@@ -913,6 +940,8 @@ function ensureVaultIndex(data, options = {}) {
   if (!cachedIncrementalIndex || cachedIncrementalIndex.includeExpired !== includeExpired) {
     cachedIncrementalIndex = new IncrementalVaultIndex(null, options);
     triggerIndexPrebuildIfNeeded(data, options);
+  } else if (vaultIndexReady && data?.notes) {
+    cachedIncrementalIndex.reconcile(data, options);
   }
   return cachedIncrementalIndex.getIndex();
 }
