@@ -662,12 +662,25 @@ function retrievalIndexNotes(notes, options = {}) {
   });
 }
 
-// [P1-T4] 索引格式升级 v2：inverted[token]=[{docId,tf,chunkIds}]，记录 docCount/avgDocLen/docLen
-function buildVaultIndex(data, options = {}) {
-  const documents = retrievalIndexNotes(data.notes, options).map(note => {
+// [C20] 增量倒排索引类：就地维护 docMap、inverted postings、totalDocLen
+class IncrementalVaultIndex {
+  constructor(initialData, options = {}) {
+    this.includeExpired = options.includeExpired === true;
+    this.options = options;
+    this.docMap = new Map();
+    this.inverted = Object.create(null);
+    this.totalDocLen = 0;
+    this.version = 2;
+    this.generatedAt = new Date().toISOString();
+    if (initialData?.notes) {
+      this.rebuildFull(initialData);
+    }
+  }
+
+  _buildDoc(note) {
     const chunks = chunkNote(note);
     const metaTokens = tokenize([note.title, note.kind, note.category, ...normalizeTags(note.tags), sourcePath(note)].join(' '));
-    const docLen = chunks.reduce((sum, chunk) => sum + chunk.tokens.length, 0); // [P1-T4] 全部 chunk token 总数
+    const docLen = chunks.reduce((sum, chunk) => sum + chunk.tokens.length, 0);
     return {
       id: note.id,
       projectId: note.projectId || 'personal-vault',
@@ -686,15 +699,19 @@ function buildVaultIndex(data, options = {}) {
       lastFeedbackAt: note.lastFeedbackAt || null,
       tokens: metaTokens,
       chunks,
-      docLen
+      docLen,
+      supersedesId: note.supersedesId || note.supersedes_id || null,
+      supersededBy: note.supersededBy || note.superseded_by || null,
+      mergedTo: note.mergedTo || note.merged_to || null,
+      expiresAt: note.expiresAt || note.expires_at || null
     };
-  });
-  const inverted = Object.create(null);
-  documents.forEach(document => {
+  }
+
+  _addDocToInverted(doc) {
     const tfMap = new Map();
     const chunkMap = new Map();
-    document.tokens.forEach(token => tfMap.set(token, (tfMap.get(token) || 0) + 1));
-    document.chunks.forEach(chunk => {
+    doc.tokens.forEach(token => tfMap.set(token, (tfMap.get(token) || 0) + 1));
+    doc.chunks.forEach(chunk => {
       chunk.tokens.forEach(token => {
         tfMap.set(token, (tfMap.get(token) || 0) + 1);
         if (!chunkMap.has(token)) chunkMap.set(token, new Set());
@@ -702,30 +719,113 @@ function buildVaultIndex(data, options = {}) {
       });
     });
     tfMap.forEach((tf, token) => {
-      if (!Array.isArray(inverted[token])) inverted[token] = [];
-      inverted[token].push({ docId: document.id, tf, chunkIds: chunkMap.has(token) ? [...chunkMap.get(token)] : [] }); // [P1-T4]
+      if (!Array.isArray(this.inverted[token])) this.inverted[token] = [];
+      this.inverted[token].push({ docId: doc.id, tf, chunkIds: chunkMap.has(token) ? Array.from(chunkMap.get(token)) : [] });
     });
-  });
-  const docCount = documents.length; // [P1-T4]
-  const avgDocLen = docCount ? documents.reduce((sum, doc) => sum + doc.docLen, 0) / docCount : 0; // [P1-T4]
-  return { version: 2, generatedAt: new Date().toISOString(), fingerprint: documents.map(document => `${document.id}:${document.updatedAt}:${document.hash}`).join('|'), docCount, avgDocLen, documents, inverted };
+  }
+
+  _removeDocFromInverted(doc) {
+    const tokens = new Set(doc.tokens);
+    doc.chunks.forEach(c => {
+      if (c.tokens) c.tokens.forEach(t => tokens.add(t));
+    });
+    tokens.forEach(token => {
+      const postings = this.inverted[token];
+      if (!postings) return;
+      const filtered = postings.filter(p => p.docId !== doc.id);
+      if (filtered.length === 0) {
+        delete this.inverted[token];
+      } else {
+        this.inverted[token] = filtered;
+      }
+    });
+  }
+
+  updateNote(note, action = 'upsert') {
+    if (!note || !String(note.id || '').trim()) return;
+    const nowIso = this.options.nowIso || new Date().toISOString();
+    const active = this.includeExpired
+      ? (!note.supersedesId && !note.supersedes_id && !note.mergedTo && !note.merged_to)
+      : (isNoteActive(note, nowIso) && !note.supersedesId && !note.supersedes_id && !note.mergedTo && !note.merged_to);
+
+    const oldDoc = this.docMap.get(note.id);
+    if (oldDoc) {
+      this._removeDocFromInverted(oldDoc);
+      this.totalDocLen -= oldDoc.docLen;
+      this.docMap.delete(note.id);
+    }
+
+    if (action !== 'delete' && active) {
+      const newDoc = this._buildDoc(note);
+      this.docMap.set(newDoc.id, newDoc);
+      this.totalDocLen += newDoc.docLen;
+      this._addDocToInverted(newDoc);
+    }
+
+    this.generatedAt = new Date().toISOString();
+  }
+
+  rebuildFull(data) {
+    const nowIso = this.options.nowIso || new Date().toISOString();
+    const indexedNotes = retrievalIndexNotes(data.notes, { includeExpired: this.includeExpired, nowIso });
+    this.docMap.clear();
+    this.inverted = Object.create(null);
+    this.totalDocLen = 0;
+
+    for (const note of indexedNotes) {
+      const doc = this._buildDoc(note);
+      this.docMap.set(doc.id, doc);
+      this.totalDocLen += doc.docLen;
+      this._addDocToInverted(doc);
+    }
+    this.generatedAt = new Date().toISOString();
+  }
+
+  getIndex() {
+    const documents = Array.from(this.docMap.values());
+    const docCount = documents.length;
+    const avgDocLen = docCount ? this.totalDocLen / docCount : 0;
+    return {
+      version: 2,
+      generatedAt: this.generatedAt,
+      fingerprint: documents.map(d => `${d.id}:${d.updatedAt}:${d.hash}`).join('|'),
+      docCount,
+      avgDocLen,
+      documents,
+      inverted: this.inverted
+    };
+  }
 }
 
-// [P3-T1] 索引改为内存缓存（SQLite 为唯一数据源，不再写 vault_index.json）
-let cachedIndex = null;
-let cachedFingerprint = '';
-let cachedIncludeExpired = false;
+let cachedIncrementalIndex = null;
+
 function ensureVaultIndex(data, options = {}) {
   const includeExpired = options?.includeExpired === true;
-  const nowIso = options?.nowIso || new Date().toISOString();
-  const subOpts = { includeExpired, nowIso };
-  const indexedNotes = retrievalIndexNotes(data.notes, subOpts);
-  const fingerprint = (includeExpired ? 'exp:' : 'act:') + indexedNotes.map(note => `${note.id}:${note.updatedAt}:${contentHash(note.content)}`).join('|');
-  if (cachedIndex && cachedFingerprint === fingerprint && cachedIncludeExpired === includeExpired) return cachedIndex;
-  cachedIndex = buildVaultIndex(data, subOpts);
-  cachedFingerprint = fingerprint;
-  cachedIncludeExpired = includeExpired;
-  return cachedIndex;
+  if (!cachedIncrementalIndex || cachedIncrementalIndex.includeExpired !== includeExpired) {
+    cachedIncrementalIndex = new IncrementalVaultIndex(data, options);
+  }
+  return cachedIncrementalIndex.getIndex();
+}
+
+function buildVaultIndex(data, options = {}) {
+  const temp = new IncrementalVaultIndex(data, options);
+  return temp.getIndex();
+}
+
+async function rebuildVaultIndexAsync(data, options = {}) {
+  const nextIndex = new IncrementalVaultIndex(null, options);
+  const nowIso = options.nowIso || new Date().toISOString();
+  const indexedNotes = retrievalIndexNotes(data.notes, { includeExpired: options.includeExpired === true, nowIso });
+  const BATCH_SIZE = 100;
+  for (let i = 0; i < indexedNotes.length; i += BATCH_SIZE) {
+    const slice = indexedNotes.slice(i, i + BATCH_SIZE);
+    for (const note of slice) {
+      nextIndex.updateNote(note, 'upsert');
+    }
+    await new Promise(r => setImmediate(r));
+  }
+  cachedIncrementalIndex = nextIndex;
+  return cachedIncrementalIndex.getIndex();
 }
 
 function buildSources(notes, projectId, options = {}) {
@@ -888,7 +988,7 @@ function retrieveKeywordMode(data, query, projectId, limit = 3, options = {}) {
     if (metaBonus) scores.set(document.id, (scores.get(document.id) || 0) + metaBonus);
   });
   const candidateDocuments = documents.filter(document => scores.has(document.id)).map(document => ({ ...document, score: scores.get(document.id), pureRelevance: Number(scores.get(document.id).toFixed(4)) }))
-    .sort((left, right) => right.score - left.score || String(right.updatedAt).localeCompare(String(left.updatedAt)))
+    .sort((left, right) => right.score - left.score || String(right.updatedAt).localeCompare(String(left.updatedAt)) || String(left.id).localeCompare(String(right.id)))
     .slice(0, Math.min(Math.max(Number(limit) || 3, 1), 30));
   const topScore = candidateDocuments[0]?.score || 0;
   const maxPossible = Math.max(terms.length * 5, 1);
@@ -3949,6 +4049,7 @@ const server = http.createServer(async (req, res) => {
       data.notes.unshift(note);
       if (!data.categories.includes(note.category)) data.categories.push(note.category);
       saveData(data);
+      if (cachedIncrementalIndex) cachedIncrementalIndex.updateNote(note, 'upsert');
       recordSaveMemoryEvent(note.id, note.title, projectId);
       store.clearPendingAutoProposals(projectId);
       store.enqueueJob('entity-extract', { noteId: note.id }, { dedupeKey: note.id });
@@ -3979,6 +4080,7 @@ const server = http.createServer(async (req, res) => {
         data.notes.unshift(...imported);
         imported.forEach(note => { if (!data.categories.includes(note.category)) data.categories.push(note.category); });
         saveData(data);
+        if (cachedIncrementalIndex) imported.forEach(n => cachedIncrementalIndex.updateNote(n, 'upsert'));
       }
       store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'note_batch', ip: req.socket.remoteAddress, detail: `imported=${imported.length} skipped=${skipped.length}` });
       if (!imported.length && skipped.length) return sendJson(res, 200, { success: true, imported: 0, skipped, notes: [] });
@@ -4089,7 +4191,15 @@ const server = http.createServer(async (req, res) => {
       if (result.merged) {
         // 直写 DB 后同步内存快照，防止后续 saveData 全量回写把 merged_to/source 冲回旧值（既有隐患，随 P0 一并修复）
         const memSource = data.notes.find(item => item.id === sourceId);
-        if (memSource) { memSource.mergedTo = targetId; memSource.source = `merged:${new Date().toISOString().slice(0, 10)}`; }
+        if (memSource) {
+          memSource.mergedTo = targetId;
+          memSource.source = `merged:${new Date().toISOString().slice(0, 10)}`;
+          if (cachedIncrementalIndex) {
+            cachedIncrementalIndex.updateNote(memSource, 'upsert');
+            const targetNote = store.getNote(targetId);
+            if (targetNote) cachedIncrementalIndex.updateNote(targetNote, 'upsert');
+          }
+        }
       }
       store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'note_merge', resource_id: sourceId, details: JSON.stringify({ targetId, merged: result.merged }), ip: req.socket.remoteAddress });
       return sendJson(res, 200, { success: true, ...result });
@@ -4116,6 +4226,7 @@ const server = http.createServer(async (req, res) => {
       data.notes.unshift(note);
       if (!data.categories.includes(note.category)) data.categories.push(note.category);
       saveData(data);
+      if (cachedIncrementalIndex) cachedIncrementalIndex.updateNote(note, 'upsert');
       recordSaveMemoryEvent(note.id, note.title, projectId); // [P1-T4-fix] save_memory 成功后刷新触发条件（不新建 proposal）
       store.clearPendingAutoProposals(projectId);            // [P1-T4-fix] 清理本项目 pending 自动建议
       store.enqueueJob('entity-extract', { noteId: note.id }, { dedupeKey: note.id }); // [P2-T5-fix] 低风险队列闭环证明（幂等入队）
@@ -4172,7 +4283,10 @@ const server = http.createServer(async (req, res) => {
         oldInMemory.supersedesId = newNoteId;
         oldInMemory.validUntil = result.validUntil;
         oldInMemory.updatedAt = result.updatedAt;
+        if (cachedIncrementalIndex) cachedIncrementalIndex.updateNote(oldInMemory, 'upsert');
       }
+      const newNote = store.getNote(newNoteId);
+      if (cachedIncrementalIndex && newNote) cachedIncrementalIndex.updateNote(newNote, 'upsert');
 
       return sendJson(res, 200, { success: true, ...result });
     } catch (err) {
@@ -4228,6 +4342,7 @@ const server = http.createServer(async (req, res) => {
       data.notes[index] = note;
       if (!data.categories.includes(note.category)) data.categories.push(note.category);
       saveData(data);
+      if (cachedIncrementalIndex) cachedIncrementalIndex.updateNote(note, 'upsert');
       store.enqueueJob('entity-extract', { noteId: note.id }, { dedupeKey: note.id }); // [P2-T5-fix] 更新后幂等重提取
       return sendJson(res, 200, { success: true, note });
     } catch { return sendJson(res, 400, { error: 'Invalid JSON' }); }
@@ -4239,6 +4354,7 @@ const server = http.createServer(async (req, res) => {
     if (!existed) return sendJson(res, 404, { error: 'Note not found' });
     store.deleteNote(id);
     data.notes = data.notes.filter(note => note.id !== id);
+    if (cachedIncrementalIndex) cachedIncrementalIndex.updateNote({ id }, 'delete');
     store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'note_delete', resource_id: id, ip: req.socket.remoteAddress }); // [P3-T2]
     return sendJson(res, 200, { success: true });
   }
@@ -4519,6 +4635,7 @@ const listener = () => {
   maybeRunDailySync();
   setTimeout(runScheduledArchiveQueueMaintenance, 0);
   setTimeout(() => { initializeVectorStore().catch(e => console.warn('[AI Vault] startup vector build failed:', e.message)); }, 0);
+  setTimeout(() => { try { ensureVaultIndex(loadData()); } catch(e){} }, 0);
 };
 // [任务C] 无 TLS 且绑定非回环地址时的显著启动警告：容器内绑 0.0.0.0 是端口映射前提，但是否暴露公网应由宿主侧端口映射/反代控制
 if (!USE_TLS && BIND_HOST !== '127.0.0.1' && BIND_HOST !== 'localhost' && BIND_HOST !== '::1') {
