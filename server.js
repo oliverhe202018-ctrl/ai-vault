@@ -292,6 +292,106 @@ function saveData(data) {
 // [P2-T1][P2-T4] 防抖：短时间内多次 save 只跑一次向量/autoLinks 更新
 let vectorUpdateTimer = null;
 const pendingUpdatedNoteIds = new Set();
+// [C22-Step3] 嵌入重试（指数退避 5s / 15s / 45s，最多 3 次）
+const RETRY_BACKOFF_MS = [5000, 15000, 45000];
+const activeRetryTimers = new Set();
+let lastRetryAlertAt = 0;
+
+function scheduleVectorRetry(data, targetIds, attempt = 1, customDelay = null) {
+  if (!targetIds || targetIds.length === 0) return;
+  if (attempt > 3) {
+    const now = Date.now();
+    if (now - lastRetryAlertAt > 60000) {
+      lastRetryAlertAt = now;
+      console.warn(`[AI Vault ALERT] Bounded self-healing: vector embedding retry exceeded max (3 attempts) for notes:`, targetIds);
+    }
+    return;
+  }
+  const delay = customDelay !== null ? customDelay : (RETRY_BACKOFF_MS[attempt - 1] || 45000);
+  console.log(`[AI Vault] scheduling vector embedding retry attempt ${attempt}/3 in ${delay}ms for ${targetIds.length} notes`);
+  const timer = setTimeout(async () => {
+    activeRetryTimers.delete(timer);
+    try {
+      await rebuildVectorsAndAutoLinks(data, targetIds);
+      console.log(`[AI Vault] vector embedding retry attempt ${attempt} succeeded for ${targetIds.length} notes`);
+    } catch (err) {
+      console.warn(`[AI Vault] vector embedding retry attempt ${attempt} failed: ${err.message}`);
+      scheduleVectorRetry(data, targetIds, attempt + 1);
+    }
+  }, delay);
+  timer.unref();
+  activeRetryTimers.add(timer);
+}
+
+// [C22-Step3] 空闲扫描器：每 5 分钟最多补 32 个缺嵌入分块，最新笔记优先，批间让出事件循环
+let lastIdleAlertAt = 0;
+async function runIdleVectorSelfHealing(limit = 32) {
+  if (!embedder) return { processed: 0, reason: 'embedder_not_configured' };
+  if (embedder.getStatus().status !== 'ready') {
+    try { await embedder.ensurePipeline(); } catch(e) {}
+  }
+  if (embedder.getStatus().status !== 'ready') return { processed: 0, reason: 'embedder_not_ready' };
+  
+  const nowIso = new Date().toISOString();
+  const db = store.getDb();
+  let rows = [];
+  try {
+    rows = db.prepare(`
+      SELECT c.id, c.note_id, c.heading, c.text, c.embedding
+      FROM chunks c
+      JOIN notes n ON n.id = c.note_id
+      LEFT JOIN chunk_embeddings_rowids v ON v.id = c.id
+      WHERE trim(COALESCE(n.id,'')) <> ''
+        AND (n.valid_until IS NULL OR n.valid_until > ?)
+        AND (v.id IS NULL OR c.embedding IS NULL OR length(c.embedding) <> 2048)
+      ORDER BY n.updated_at DESC, c.seq ASC
+      LIMIT ?
+    `).all(nowIso, Math.max(1, Math.min(32, Number(limit) || 32)));
+  } catch (err) {
+    console.warn('[AI Vault] idle self-healing query failed:', err.message);
+    return { processed: 0, error: err.message };
+  }
+
+  if (rows.length === 0) return { processed: 0 };
+
+  let processed = 0;
+  for (const row of rows) {
+    try {
+      let vec = null;
+      if (row.embedding && row.embedding.length === 2048) {
+        vec = new Float32Array(row.embedding.buffer, row.embedding.byteOffset, 512);
+      } else {
+        const res = await embedder.embed([`${row.heading}\n${row.text}`]);
+        if (res && res[0]) {
+          vec = new Float32Array(res[0]);
+          store.saveChunkEmbedding(row.id, vec);
+        }
+      }
+      if (vec) {
+        store.saveChunkEmbeddingVec(row.id, vec);
+        processed++;
+      }
+    } catch (err) {
+      vectorHealth.failure(row.id, 'idle_healing', err);
+      const now = Date.now();
+      if (now - lastIdleAlertAt > 60000) {
+        lastIdleAlertAt = now;
+        console.warn(`[AI Vault ALERT] idle self-healing embedding failed for chunk ${row.id}: ${err.message}`);
+      }
+    }
+    await new Promise(r => setImmediate(r));
+  }
+
+  return { processed };
+}
+
+const IDLE_HEALING_INTERVAL_MS = 5 * 60 * 1000;
+setInterval(() => {
+  runIdleVectorSelfHealing().catch(err => {
+    console.warn('[AI Vault] idle self-healing tick failed:', err.message);
+  });
+}, IDLE_HEALING_INTERVAL_MS).unref();
+
 function scheduleVectorAndLinksUpdate(data, noteIds = null) {
   if (noteIds) {
     if (Array.isArray(noteIds)) noteIds.forEach(id => pendingUpdatedNoteIds.add(id));
@@ -302,8 +402,15 @@ function scheduleVectorAndLinksUpdate(data, noteIds = null) {
     vectorUpdateTimer = null;
     const targetIds = pendingUpdatedNoteIds.size > 0 ? Array.from(pendingUpdatedNoteIds) : null;
     pendingUpdatedNoteIds.clear();
-    try { await rebuildVectorsAndAutoLinks(data, targetIds); }
-    catch (error) { vectorHealth.failure('', 'background_repair', error); console.warn('[AI Vault] background vector/links update failed:', error.message); }
+    try {
+      await rebuildVectorsAndAutoLinks(data, targetIds);
+    } catch (error) {
+      vectorHealth.failure('', 'background_repair', error);
+      console.warn('[AI Vault] background vector/links update failed:', error.message);
+      if (targetIds && targetIds.length > 0) {
+        scheduleVectorRetry(data, targetIds, 1);
+      }
+    }
     // [P3-T2] 检查是否需要自动生成 handoff
     try { await autoGenerateHandoffIfNeeded(data); }
     catch (error) { console.warn('[AI Vault] auto handoff generation failed:', error.message); }
@@ -387,7 +494,17 @@ async function rebuildVectorsAndAutoLinks(data, targetIds = null) {
   let docsToCheck = [];
   if (targetIds && targetIds.length > 0) {
     if (cachedIncrementalIndex) {
-      docsToCheck = targetIds.map(id => cachedIncrementalIndex.docMap.get(id)).filter(Boolean);
+      docsToCheck = targetIds.map(id => {
+        let doc = cachedIncrementalIndex.docMap.get(id);
+        if (!doc) {
+          const n = data?.notes?.find(item => item.id === id) || store.getNote(id);
+          if (n) {
+            cachedIncrementalIndex.updateNote(n, 'upsert');
+            doc = cachedIncrementalIndex.docMap.get(id);
+          }
+        }
+        return doc;
+      }).filter(Boolean);
     } else {
       const index = ensureVaultIndex(data);
       docsToCheck = index.documents.filter(d => targetIds.includes(d.id));
@@ -397,20 +514,28 @@ async function rebuildVectorsAndAutoLinks(data, targetIds = null) {
     docsToCheck = index.documents;
   }
   const changedNotes = [];
-  const getFirstHashStmt = store.getDb().prepare('SELECT hash FROM chunks WHERE note_id=? AND seq=0');
+  const getFirstChunkStmt = store.getDb().prepare('SELECT hash, embedding FROM chunks WHERE note_id=? AND seq=0');
   for (const doc of docsToCheck) {
     if (!String(doc.id || '').trim()) continue;
     const first = doc.chunks[0];
-    const existingHash = getFirstHashStmt.get(doc.id)?.hash;
-    if (first && existingHash === contentHash(`${doc.hash}:${first.heading}:${first.text.slice(0, 200)}`)) continue;
-    const changed = store.getDb().transaction(() => {
-      const current = store.getNote(doc.id);
-      if (!current || contentHash(current.content) !== doc.hash || current.projectId !== doc.projectId || !isNoteActive(current)) return false;
-      vectorHealth.deleteNoteVectors(doc.id);
-      store.replaceChunks(doc.id, doc.chunks.map(c => ({ id:c.id,heading:c.heading,text:c.text,hash:contentHash(`${doc.hash}:${c.heading}:${c.text.slice(0, 200)}`) })));
-      return true;
-    }).immediate();
-    if(changed) changedNotes.push(doc.id);
+    const existingRow = getFirstChunkStmt.get(doc.id);
+    const hashMatches = first && existingRow && existingRow.hash === contentHash(`${doc.hash}:${first.heading}:${first.text.slice(0, 200)}`);
+    const hasEmbedding = existingRow && existingRow.embedding && existingRow.embedding.length === 2048;
+
+    if (hashMatches && hasEmbedding) continue;
+
+    if (!hashMatches) {
+      const changed = store.getDb().transaction(() => {
+        const current = store.getNote(doc.id);
+        if (!current || contentHash(current.content) !== doc.hash || current.projectId !== doc.projectId || !isNoteActive(current)) return false;
+        vectorHealth.deleteNoteVectors(doc.id);
+        store.replaceChunks(doc.id, doc.chunks.map(c => ({ id:c.id,heading:c.heading,text:c.text,hash:contentHash(`${doc.hash}:${c.heading}:${c.text.slice(0, 200)}`) })));
+        return true;
+      }).immediate();
+      if (changed) changedNotes.push(doc.id);
+    } else if (!hasEmbedding) {
+      changedNotes.push(doc.id);
+    }
   }
   await new Promise(r => setImmediate(r));
   // Embed changed notes directly without calling full database repair or triggering backup
@@ -4895,6 +5020,8 @@ module.exports = {
   initializeVaultIndexAsync,
   getVaultIndexReady: () => vaultIndexReady,
   resetVaultIndexReadyPromise,
+  runIdleVectorSelfHealing,
+  scheduleVectorRetry,
   humanizeHitReason,
   multiSignalRerank,
   buildRetrievalDecision
