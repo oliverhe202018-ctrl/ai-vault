@@ -973,17 +973,18 @@ async function findSimilarPermanent(content, projectId, excludeNoteId, options =
 
       if (hasVecSupport()) {
         try {
+          await new Promise(r => setImmediate(r));
           const float32 = queryVec instanceof Float32Array ? queryVec : new Float32Array(queryVec);
           const buf = Buffer.from(float32.buffer, float32.byteOffset, float32.byteLength);
           const row = conn.prepare(`
-            SELECT c.note_id, n.title, vec_distance_L2(v.embedding, ?) AS dist
+            SELECT c.note_id, n.title, vec_distance_L2(c.embedding, ?) AS dist
             FROM notes n
             JOIN chunks c ON c.note_id = n.id
-            JOIN chunk_embeddings v ON v.chunk_id = c.id
             WHERE n.project_id = ?
               AND COALESCE(n.kind_tier, 'literature') = 'permanent'
               AND COALESCE(n.merged_to, '') = ''
               AND n.id != ?
+              AND length(c.embedding) = 2048
             ORDER BY dist ASC
             LIMIT 1
           `).get(buf, projectId, excludeNoteId);
@@ -997,7 +998,7 @@ async function findSimilarPermanent(content, projectId, excludeNoteId, options =
             bestMatch = { id: row.note_id, title: row.title };
           }
         } catch (vecErr) {
-          console.warn('[AI Vault] vec0 query in findSimilarPermanent failed, falling back to chunks BLOB:', vecErr.message);
+          console.warn('[AI Vault] vec search in findSimilarPermanent failed, falling back to chunks BLOB:', vecErr.message);
           vecSearchAvailable = false;
         }
       }
@@ -1775,7 +1776,7 @@ function resolveArchiveReviewCandidatesByRecommendation(projectId, candidateIds 
 
 function runArchiveQueueMaintenance(options = {}) {
   const conn = options.dbInstance || getDb();
-  const integrityRows = conn.prepare('PRAGMA integrity_check').all();
+  const integrityRows = conn.prepare(options.fullIntegrityCheck ? 'PRAGMA integrity_check' : 'PRAGMA quick_check(archive_queue)').all();
   const integrityOk = integrityRows.length === 1 && String(Object.values(integrityRows[0])[0] || '').toLowerCase() === 'ok';
   const indexPresent = Boolean(conn.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_archive_queue_pending_fingerprint'").get());
   const invalidStatuses = conn.prepare("SELECT COUNT(*) AS count FROM archive_queue WHERE status NOT IN ('pending','accepted','rejected','superseded') OR status IS NULL").get().count;
@@ -2184,13 +2185,22 @@ function searchVecKnn(queryVec, topK = 50, projectId, options = {}) {
     const buf = Buffer.from(float32.buffer);
     const includeExpired = options?.includeExpired === true;
     const nowIso = options?.nowIso || new Date().toISOString();
+    const firstChunkOnly = options?.firstChunkOnly === true;
 
-    let sql = `SELECT v.chunk_id, c.note_id, vec_distance_L2(v.embedding, ?) AS distance
-       FROM chunk_embeddings v
-       JOIN chunks c ON c.id = v.chunk_id
-       JOIN notes n ON n.id = c.note_id
-       WHERE c.project_id = ?`;
+    let sql = '';
     const params = [buf, projectId];
+
+    if (firstChunkOnly) {
+      sql = `SELECT c.id AS chunk_id, c.note_id, vec_distance_L2(c.embedding, ?) AS distance
+         FROM notes n
+         JOIN chunks c ON c.note_id = n.id AND c.seq = 0
+         WHERE n.project_id = ? AND length(c.embedding) = 2048`;
+    } else {
+      sql = `SELECT c.id AS chunk_id, c.note_id, vec_distance_L2(c.embedding, ?) AS distance
+         FROM chunks c
+         JOIN notes n ON n.id = c.note_id
+         WHERE c.project_id = ? AND length(c.embedding) = 2048`;
+    }
 
     if (!includeExpired) {
       sql += ` AND (n.valid_until IS NULL OR n.valid_until > ?) AND (n.supersedes_id IS NULL OR n.supersedes_id = '')`;

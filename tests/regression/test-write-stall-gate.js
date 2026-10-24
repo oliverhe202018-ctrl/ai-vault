@@ -39,15 +39,19 @@ async function httpRequest(options, postData = null) {
   console.log('C17 写入停顿验证门禁测试（本地大库夹具实测 - 真实推理与鉴权）');
   console.log('='.repeat(70));
 
-  const origDbPath = path.resolve('vault.db');
+  const origDbPath = process.env.AI_VAULT_FIXTURE || (fs.existsSync('vault_clean_snapshot.db') ? path.resolve('vault_clean_snapshot.db') : path.resolve('vault.db'));
   const initialHash = sha256File(origDbPath);
   console.log(`[FIXTURE] 原 vault.db SHA256: ${initialHash}`);
 
-  // 1. 创建独立只读副本
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vault-bench-'));
+  // 1. 创建独立只读副本（项目级隔离：定向至 D 盘防回流）
+  const baseTmpDir = process.env.VAULT_TEST_TMP || 'D:\\Temp\\ai-vault';
+  if (!fs.existsSync(baseTmpDir)) fs.mkdirSync(baseTmpDir, { recursive: true });
+  const tmpDir = fs.mkdtempSync(path.join(baseTmpDir, 'vault-bench-'));
   const benchDbPath = path.join(tmpDir, 'vault-bench.db');
-  fs.copyFileSync(origDbPath, benchDbPath);
-  console.log(`[FIXTURE] 拷贝大库至临时路径: ${benchDbPath}`);
+  let passed = false;
+  try {
+    fs.copyFileSync(origDbPath, benchDbPath);
+    console.log(`[FIXTURE] 拷贝大库至临时路径: ${benchDbPath}`);
 
   const checkDb = new Database(benchDbPath, { readonly: false });
   // 清理临时副本中的历史空 ID 行（与 119 线上 0 空 ID 对齐）
@@ -81,7 +85,8 @@ async function httpRequest(options, postData = null) {
   console.log('[EMBEDDER] 推理模型就绪:', embedder.getStatus().status);
 
   const server = require('../../server');
-  await new Promise(r => setTimeout(r, 1000));
+  await server.waitForVaultIndexReady();
+  await new Promise(r => setTimeout(r, 500));
   console.log(`[SERVER] 修复版服务已在端口 ${PORT} 启动`);
 
   // 3. 在保存期间启动并发健康检查轮询（每 100ms 一次）
@@ -211,12 +216,13 @@ async function httpRequest(options, postData = null) {
   ];
   console.table(matrix);
 
-  const passed = maxHealthMs <= 1000 && postRes.statusCode === 201 && hashUnchanged;
+  passed = maxHealthMs <= 1000 && postRes.statusCode === 201 && hashUnchanged;
   console.log(`\n验收结论: 修复版最大停顿 = ${maxHealthMs.toFixed(2)}ms <= 1,000ms 门禁要求, POST状态=${postRes.statusCode}: ${passed ? '✅ 通过' : '❌ 失败'}`);
-
-  try {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  } catch {}
+  } finally {
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {}
+  }
 
   process.exit(passed ? 0 : 1);
 })();

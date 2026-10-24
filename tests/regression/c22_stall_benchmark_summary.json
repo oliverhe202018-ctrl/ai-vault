@@ -1,0 +1,103 @@
+{
+  "fixture": {
+    "notes": 4161,
+    "nonBlankNotes": 3134,
+    "chunks": 140424
+  },
+  "scalingRatioTo119": {
+    "notesRatio": "3134 / 4489 = 69.8%",
+    "chunksRatio": "140424 / 175613 = 80.0%"
+  },
+  "extrapolationFactor": 2.04,
+  "coldStart": {
+    "runs": [
+      {
+        "run": 1,
+        "median": 1,
+        "max": 259,
+        "count": 72,
+        "csv": "D:\\project\\ai-vault\\benchmark_c22_csvs\\cold_start_run_1.csv"
+      },
+      {
+        "run": 2,
+        "median": 1,
+        "max": 274,
+        "count": 72,
+        "csv": "D:\\project\\ai-vault\\benchmark_c22_csvs\\cold_start_run_2.csv"
+      },
+      {
+        "run": 3,
+        "median": 1,
+        "max": 280,
+        "count": 72,
+        "csv": "D:\\project\\ai-vault\\benchmark_c22_csvs\\cold_start_run_3.csv"
+      },
+      {
+        "run": 4,
+        "median": 1,
+        "max": 255,
+        "count": 73,
+        "csv": "D:\\project\\ai-vault\\benchmark_c22_csvs\\cold_start_run_4.csv"
+      },
+      {
+        "run": 5,
+        "median": 1,
+        "max": 276,
+        "count": 72,
+        "csv": "D:\\project\\ai-vault\\benchmark_c22_csvs\\cold_start_run_5.csv"
+      }
+    ],
+    "medianOfMedians": 1,
+    "maxOfMaxes": 280,
+    "medianOfMaxes": 274,
+    "passed": true
+  },
+  "steadyState": {
+    "runs": [
+      {
+        "run": 1,
+        "postDuration": 491,
+        "median": 1,
+        "max": 258,
+        "count": 38,
+        "csv": "D:\\project\\ai-vault\\benchmark_c22_csvs\\steady_state_run_1.csv"
+      },
+      {
+        "run": 2,
+        "postDuration": 276,
+        "median": 1,
+        "max": 266,
+        "count": 38,
+        "csv": "D:\\project\\ai-vault\\benchmark_c22_csvs\\steady_state_run_2.csv"
+      },
+      {
+        "run": 3,
+        "postDuration": 431,
+        "median": 1,
+        "max": 199,
+        "count": 40,
+        "csv": "D:\\project\\ai-vault\\benchmark_c22_csvs\\steady_state_run_3.csv"
+      },
+      {
+        "run": 4,
+        "postDuration": 264,
+        "median": 1,
+        "max": 225,
+        "count": 38,
+        "csv": "D:\\project\\ai-vault\\benchmark_c22_csvs\\steady_state_run_4.csv"
+      },
+      {
+        "run": 5,
+        "postDuration": 400,
+        "median": 1,
+        "max": 194,
+        "count": 40,
+        "csv": "D:\\project\\ai-vault\\benchmark_c22_csvs\\steady_state_run_5.csv"
+      }
+    ],
+    "medianOfMedians": 1,
+    "maxOfMaxes": 266,
+    "medianOfMaxes": 225,
+    "passed": true
+  }
+}

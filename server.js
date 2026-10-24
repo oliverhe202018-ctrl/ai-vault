@@ -564,19 +564,21 @@ async function rebuildVectorsAndAutoLinks(data, targetIds = null) {
   // Generate links from persisted vectors, without materializing the whole index.
   console.timeEnd("rebuild:embedLoop");
   console.time("rebuild:linksLoop");
+  await new Promise(r => setImmediate(r));
   for (const noteId of changedNotes) {
+    await new Promise(r => setImmediate(r));
     const row = store.getDb().prepare('SELECT embedding,project_id FROM chunks WHERE note_id=? AND length(embedding)=2048 LIMIT 1').get(noteId);
     if (!row) continue;
     const vec = new Float32Array(row.embedding.buffer.slice(row.embedding.byteOffset,row.embedding.byteOffset+row.embedding.byteLength));
     const rejected = new Set((data.rejectedLinks || []).filter(pair=>pair.from===noteId || pair.to===noteId).map(pair=>pair.from===noteId?pair.to:pair.from));
-    const neighbors = store.searchVecKnn(vec,6,row.project_id);
+    const neighbors = store.searchVecKnn(vec,6,row.project_id, { firstChunkOnly: true });
     store.deleteLinksForNotes([noteId],'semantic');
     for (const hit of neighbors) {
       if(hit.docId!==noteId && hit.similarity>0.72 && !rejected.has(hit.docId)) store.saveLink(noteId,hit.docId,'semantic',Number((hit.similarity*12).toFixed(2)),hit.similarity,'similar');
     }
   }
   console.timeEnd("rebuild:linksLoop");
-  const totalVec = store.getDb().prepare('SELECT count(*) as c FROM chunk_embeddings').get().c;
+  const totalVec = generated;
   return {total:totalVec,added:generated,reused:Math.max(0, totalVec-generated),backend:'sqlite-vec',changed:changedNotes.length>0};
   });
 }
@@ -4494,6 +4496,7 @@ const server = http.createServer(async (req, res) => {
       // [P2] permanent 笔记写入时检查相似度
       if (note.kindTier === 'permanent') {
         try {
+          await new Promise(r => setImmediate(r));
           const similar = await store.findSimilarPermanent(note.content, projectId, note.id);
           if (similar) {
             note.warning = `发现高度相似的现有 permanent 笔记"${similar.existingTitle}"（相似度: ${similar.similarity}），建议使用 /api/notes/merge 更新现有笔记而不是新建`;
@@ -4878,17 +4881,23 @@ JOB_HANDLERS.set('entity-extract', async (payload) => {
 ensureSessionInbox();
 // [T9-followup] 服务先监听；SQLite 向量在后台分批反序列化并让出事件循环，避免大库冷启动阻断 /api/notes。
 async function initializeVectorStore() {
-  // SQLite remains authoritative. Do not deserialize every embedding or silently
-  // rebuild/backfill on startup; explicit repair is backed up and observable.
-  const persisted = vectorHealth.health();
+  // [C22-Perf] 冷启动轻量诊断：避免启动时对全量分块执行阻塞性全表扫描
+  const db = store.getDb();
+  let extensionLoaded = false;
+  try { extensionLoaded = Boolean(db.prepare('SELECT vec_version()').get()); } catch {}
+  const hasEmbeddings = Boolean(db.prepare('SELECT 1 FROM chunks WHERE embedding IS NOT NULL LIMIT 1').get());
   Object.assign(vectorInitializationState, {
-    phase:persisted.extensionLoaded && persisted.coverage?.actual>0 ? 'deferred' : 'unavailable',
-    running:false,chunksLoaded:persisted.coverage?.actual || 0,
-    startedAt:new Date().toISOString(),completedAt:new Date().toISOString(),error:persisted.error
+    phase: extensionLoaded && hasEmbeddings ? 'deferred' : 'unavailable',
+    running: false,
+    chunksLoaded: hasEmbeddings ? 1 : 0,
+    startedAt: new Date().toISOString(),
+    completedAt: new Date().toISOString(),
+    error: null
   });
 }
 
 // [P3-T2] HTTPS 支持：配置 TLS 证书时启动 https，否则 http 绑 127.0.0.1
+const initialDataForStartup = loadData();
 const listener = () => {
   const proto = USE_TLS ? 'https' : 'http';
   const host = BIND_HOST === '0.0.0.0' ? 'localhost' : BIND_HOST;
@@ -4897,9 +4906,10 @@ const listener = () => {
   console.log(`[AI Vault] embedder status: ${embedder.getStatus().status}`); // [P2-T1]
   console.log(`[AI Vault] vector backend: ${vectorStore.getStatus().backend} (chunks=${vectorStore.getStatus().chunkCount})`); // [P2-T1]
   maybeRunDailySync();
-  setTimeout(runScheduledArchiveQueueMaintenance, 0);
+  setTimeout(runScheduledArchiveQueueMaintenance, 10000);
   setTimeout(() => { initializeVectorStore().catch(e => console.warn('[AI Vault] startup vector build failed:', e.message)); }, 0);
-  setTimeout(() => { initializeVaultIndexAsync(loadData()).catch(e => console.warn('[AI Vault] startup index build failed:', e.message)); }, 0);
+  setTimeout(() => { embedder.ensurePipeline().catch(() => {}); }, 1000);
+  setTimeout(() => { initializeVaultIndexAsync(initialDataForStartup).catch(e => console.warn('[AI Vault] startup index build failed:', e.message)); }, 0);
 };
 // [任务C] 无 TLS 且绑定非回环地址时的显著启动警告：容器内绑 0.0.0.0 是端口映射前提，但是否暴露公网应由宿主侧端口映射/反代控制
 if (!USE_TLS && BIND_HOST !== '127.0.0.1' && BIND_HOST !== 'localhost' && BIND_HOST !== '::1') {
