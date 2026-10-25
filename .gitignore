@@ -72,3 +72,6 @@ scripts/_*.sh
 # Local Bridge configuration & credentials
 bridge-config.json
 *.bridge.token
+
+# Benchmark CSVs
+benchmark_c*_csvs/
