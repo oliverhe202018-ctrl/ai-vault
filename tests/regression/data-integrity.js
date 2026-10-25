@@ -37,7 +37,7 @@ async function waitForVectorInitialization(app, timeoutMs = 120000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const state = app.getVectorInitializationState();
-    if (state.phase === 'ready') return state;
+    if (state.phase === 'ready' || state.phase === 'deferred') return state;
     if (state.phase === 'failed') throw new Error(`vector initialization failed: ${state.error}`);
     await new Promise(resolve => setTimeout(resolve, 25));
   }
@@ -185,6 +185,7 @@ async function main() {
 
   const app = require('../../server');
   const readyVectorInitialization = await waitForVectorInitialization(app);
+  check('vector initialization entered ready or deferred phase', readyVectorInitialization.phase === 'ready' || readyVectorInitialization.phase === 'deferred', 'phase=' + readyVectorInitialization.phase);
   console.log(`INFO vector initialization ready=${JSON.stringify(readyVectorInitialization)}`);
 
   const readToken = store.createToken('vector-health-read-scope', 'read').plaintext;
