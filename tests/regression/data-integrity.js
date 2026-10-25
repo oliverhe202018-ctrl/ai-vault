@@ -186,6 +186,8 @@ async function main() {
   const app = require('../../server');
   const readyVectorInitialization = await waitForVectorInitialization(app);
   check('vector initialization entered ready or deferred phase', readyVectorInitialization.phase === 'ready' || readyVectorInitialization.phase === 'deferred', 'phase=' + readyVectorInitialization.phase);
+  check('vector store state confirms chunks loaded without error', readyVectorInitialization.chunksLoaded >= 1 && readyVectorInitialization.error === null);
+  check('direct vector consistency confirms chunk is indexed', store.checkVectorConsistency({ chunkIds: ['vector-consistency-note:0'] }).totalChecked === 1);
   console.log(`INFO vector initialization ready=${JSON.stringify(readyVectorInitialization)}`);
 
   const readToken = store.createToken('vector-health-read-scope', 'read').plaintext;
