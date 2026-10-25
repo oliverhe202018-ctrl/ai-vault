@@ -139,6 +139,44 @@ async function testSelfHealingFailures() {
   assert.ok(healthFailures.length >= 32, 'Failed chunks must be exposed in health records');
   console.log(`[HEAL-HEALTH] Unresolved failure records exposed: ${healthFailures.length}`);
 
+
+  // Run 5: Test 6-hour backoff retry (simulate 7 hours elapsed since last attempt for bad-chunk-0)
+  console.log('\n--- Run 5: Test 6h backoff exhaustion retry ---');
+  const sevenHoursAgo = new Date(Date.now() - 7 * 3600 * 1000).toISOString();
+  store.getDb().prepare('UPDATE vector_sync_failures SET attempted_at=? WHERE chunk_id=?').run(sevenHoursAgo, 'bad-chunk-0');
+  // Temporarily allow bad-chunk-0 to succeed
+  embedder.embed = async (texts) => {
+    const text = texts[0] || '';
+    if (text.includes('Bad chunk content 0')) {
+      return [new Float32Array(512)];
+    }
+    if (text.includes('Bad chunk content')) {
+      throw new Error('SIMULATED_CHUNK_EMBED_FAILURE');
+    }
+    return origEmbed(texts);
+  };
+  const res5 = await serverMod.runIdleVectorSelfHealing(1);
+  console.log('[HEAL-RUN-5] 6h retry processed: ' + res5.processed);
+  assert.strictEqual(res5.processed, 1, 'bad-chunk-0 must be retried after 6h backoff window expires');
+
+  // Run 6: Test reboot retry (simulate failure logged before server boot time for bad-chunk-1)
+  console.log('\n--- Run 6: Test reboot retry for failures prior to boot ---');
+  const preBootTime = new Date((serverMod.SERVER_BOOT_TIME_SEC - 100) * 1000).toISOString();
+  store.getDb().prepare('UPDATE vector_sync_failures SET attempted_at=? WHERE chunk_id=?').run(preBootTime, 'bad-chunk-1');
+  embedder.embed = async (texts) => {
+    const text = texts[0] || '';
+    if (text.includes('Bad chunk content 1')) {
+      return [new Float32Array(512)];
+    }
+    if (text.includes('Bad chunk content')) {
+      throw new Error('SIMULATED_CHUNK_EMBED_FAILURE');
+    }
+    return origEmbed(texts);
+  };
+  const res6 = await serverMod.runIdleVectorSelfHealing(1);
+  console.log('[HEAL-RUN-6] Pre-boot failure retry processed: ' + res6.processed);
+  assert.strictEqual(res6.processed, 1, 'bad-chunk-1 must be retried after server reboot');
+
   // Restore embedder
   embedder.embed = origEmbed;
 

@@ -328,6 +328,7 @@ function scheduleVectorRetry(data, targetIds, attempt = 1, customDelay = null) {
 }
 
 // [C22-Step3] 空闲扫描器：每 5 分钟最多补 32 个缺嵌入分块，最新笔记优先，批间让出事件循环
+const SERVER_BOOT_TIME_SEC = Math.floor(Date.now() / 1000);
 let lastIdleAlertAt = 0;
 async function runIdleVectorSelfHealing(limit = 32) {
   if (!embedder) return { processed: 0, reason: 'embedder_not_configured' };
@@ -358,11 +359,12 @@ async function runIdleVectorSelfHealing(limit = 32) {
         AND (
           f.fail_count IS NULL
           OR f.fail_count < 3
-          OR (? - strftime('%s', f.last_attempted_at)) > min(3600, 60 * (1 << min(6, f.fail_count - 3)))
+          OR (? - strftime('%s', f.last_attempted_at)) > min(21600, 60 * (1 << min(9, f.fail_count - 3)))
+          OR strftime('%s', f.last_attempted_at) < ?
         )
       ORDER BY n.updated_at DESC, c.seq ASC
       LIMIT ?
-    `).all(nowIso, nowSec, Math.max(1, Math.min(32, Number(limit) || 32)));
+    `).all(nowIso, nowSec, SERVER_BOOT_TIME_SEC, Math.max(1, Math.min(32, Number(limit) || 32)));
   } catch (err) {
     console.warn('[AI Vault] idle self-healing query failed:', err.message);
     return { processed: 0, error: err.message };
@@ -5089,5 +5091,6 @@ module.exports = {
   tokenize,
   normalizeTags,
   buildVaultIndex,
+  SERVER_BOOT_TIME_SEC,
   ensureVaultIndex
 };
