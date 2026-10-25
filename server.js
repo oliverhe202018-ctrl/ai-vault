@@ -904,15 +904,16 @@ class IncrementalVaultIndex {
     tokens.forEach(token => {
       const postings = this.inverted[token];
       if (!postings) return;
-      const filtered = postings.filter(p => p.docId !== doc.id);
-      if (filtered.length === 0) {
-        delete this.inverted[token];
-      } else {
-        this.inverted[token] = filtered;
+      const idx = postings.findIndex(p => p.docId === doc.id);
+      if (idx !== -1) {
+        if (postings.length === 1) {
+          delete this.inverted[token];
+        } else {
+          postings.splice(idx, 1);
+        }
       }
     });
   }
-
   reconcile(data, options = {}) {
     const notes = data?.notes || [];
     const seenIds = new Set();
@@ -925,23 +926,33 @@ class IncrementalVaultIndex {
       const noteContentLen = typeof note.content === 'string' ? note.content.length : 0;
       const noteUpdated = note.updatedAt || '';
 
+      const active = this.includeExpired
+        ? (!note.supersedesId && !note.supersedes_id && !note.mergedTo && !note.merged_to)
+        : (isNoteActive(note, nowIso) && !note.supersedesId && !note.supersedes_id && !note.mergedTo && !note.merged_to);
+
+      if (!active) {
+        if (doc) {
+          this.updateNote({ id: note.id }, 'delete', { nowIso });
+        }
+        continue;
+      }
+
       if (!doc) {
-        this.updateNote(note, 'upsert');
-      } else if (doc.updatedAt !== noteUpdated || doc.contentLength !== noteContentLen || doc.projectId !== (note.projectId || 'personal-vault')) {
-        this.updateNote(note, 'upsert');
+        this.updateNote(note, 'upsert', { nowIso });
+      } else if (doc.updatedAt !== noteUpdated || doc.contentLength !== noteContentLen || doc.projectId !== (note.projectId || 'personal-vault') || doc.hash !== contentHash(note.content)) {
+        this.updateNote(note, 'upsert', { nowIso });
       }
     }
 
     for (const [docId, doc] of this.docMap.entries()) {
       if (!seenIds.has(docId)) {
-        this.updateNote({ id: docId }, 'delete');
+        this.updateNote({ id: docId }, 'delete', { nowIso });
       }
     }
   }
-
-  updateNote(note, action = 'upsert') {
+  updateNote(note, action = 'upsert', options = {}) {
     if (!note || !String(note.id || '').trim()) return;
-    const nowIso = this.options.nowIso || new Date().toISOString();
+    const nowIso = options.nowIso || this.options.nowIso || new Date().toISOString();
     const active = this.includeExpired
       ? (!note.supersedesId && !note.supersedes_id && !note.mergedTo && !note.merged_to)
       : (isNoteActive(note, nowIso) && !note.supersedesId && !note.supersedes_id && !note.mergedTo && !note.merged_to);
@@ -961,8 +972,8 @@ class IncrementalVaultIndex {
     }
 
     this.generatedAt = new Date().toISOString();
+    this._dirty = true;
   }
-
   rebuildFull(data) {
     const nowIso = this.options.nowIso || new Date().toISOString();
     const indexedNotes = retrievalIndexNotes(data.notes, { includeExpired: this.includeExpired, nowIso });
@@ -980,10 +991,13 @@ class IncrementalVaultIndex {
   }
 
   getIndex() {
+    if (!this._dirty && this._cachedIndex) {
+      return this._cachedIndex;
+    }
     const documents = Array.from(this.docMap.values());
     const docCount = documents.length;
     const avgDocLen = docCount ? this.totalDocLen / docCount : 0;
-    return {
+    this._cachedIndex = {
       version: 2,
       generatedAt: this.generatedAt,
       fingerprint: documents.map(d => `${d.id}:${d.updatedAt}:${d.hash}`).join('|'),
@@ -992,6 +1006,8 @@ class IncrementalVaultIndex {
       documents,
       inverted: this.inverted
     };
+    this._dirty = false;
+    return this._cachedIndex;
   }
 }
 
@@ -1005,6 +1021,14 @@ let vaultIndexReady = false;
 let isIndexBuilding = false;
 let vaultIndexReadyPromise = null;
 let resolveVaultIndexReady = null;
+
+if (typeof store.addNoteChangeListener === 'function') {
+  store.addNoteChangeListener((note, action) => {
+    if (cachedIncrementalIndex) {
+      cachedIncrementalIndex.updateNote(note, action);
+    }
+  });
+}
 
 function resetVaultIndexReadyPromise() {
   vaultIndexReady = false;
