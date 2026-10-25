@@ -1026,7 +1026,7 @@ class IncrementalVaultIndex {
 // [C22-Step1] 启动时分片预构建索引
 // 分片大小反推：本地实测全量构建 3,134 篇耗时约 4,800ms，每篇均摊约 1.53ms。
 // 为保证单次分片执行时间控制在约 40ms 以内（远低于 100ms 探活周期），反推分片大小为 25 篇。
-const INDEX_PREBUILD_CHUNK_SIZE = 25;
+const INDEX_PREBUILD_TIME_BUDGET_MS = 50;
 
 let cachedIncrementalIndex = null;
 let vaultIndexReady = false;
@@ -1062,12 +1062,13 @@ async function initializeVaultIndexAsync(data, options = {}) {
     }
     const notes = data?.notes || (typeof loadData === 'function' ? loadData().notes : []);
     const indexedNotes = retrievalIndexNotes(notes, { includeExpired, nowIso });
-    for (let i = 0; i < indexedNotes.length; i += INDEX_PREBUILD_CHUNK_SIZE) {
-      const slice = indexedNotes.slice(i, i + INDEX_PREBUILD_CHUNK_SIZE);
-      for (const note of slice) {
-        cachedIncrementalIndex.updateNote(note, 'upsert');
+    let sliceStart = performance.now();
+    for (let i = 0; i < indexedNotes.length; i++) {
+      cachedIncrementalIndex.updateNote(indexedNotes[i], 'upsert');
+      if (performance.now() - sliceStart >= INDEX_PREBUILD_TIME_BUDGET_MS) {
+        await new Promise(r => setImmediate(r));
+        sliceStart = performance.now();
       }
-      await new Promise(r => setImmediate(r));
     }
     vaultIndexReady = true;
     if (resolveVaultIndexReady) resolveVaultIndexReady();
