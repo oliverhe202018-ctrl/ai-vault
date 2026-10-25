@@ -76,9 +76,20 @@ async function ensurePipeline() {
 }
 
 // [P2-T1] 预热：服务启动后后台加载，避免首次查询等待
-function warmup() {
-  if (status === 'ready' || loadingPromise) return;
-  ensurePipeline().catch(() => {});
+let isWarmedUp = false;
+async function warmup() {
+  if (isWarmedUp) return;
+  try {
+    const pipe = await ensurePipeline();
+    if (pipe && status === 'ready' && !isWarmedUp) {
+      const sampleText1800 = '\u8fd9\u662f\u4e00\u6bb5\u7528\u4e8e\u5d4c\u5165\u5668\u521d\u59cb\u63a8\u7406\u9884\u70ed\u7684\u6807\u51c6\u6280\u672f\u6587\u672c\u3002'.repeat(78);
+      await embed([sampleText1800]);
+      isWarmedUp = true;
+      console.log('[AI Vault] embedder warmup complete (1800 chars pre-embedded)');
+    }
+  } catch (err) {
+    console.warn('[AI Vault] embedder warmup failed:', err.message);
+  }
 }
 
 // [P2-T1] embed(texts): 批量生成向量，mean pooling + L2 归一化由 transformers.js 内部完成

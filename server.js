@@ -4961,7 +4961,14 @@ const listener = () => {
   maybeRunDailySync();
   setTimeout(runScheduledArchiveQueueMaintenance, 10000);
   setTimeout(() => { initializeVectorStore().catch(e => console.warn('[AI Vault] startup vector build failed:', e.message)); }, 0);
-  setTimeout(() => { embedder.ensurePipeline().catch(() => {}); }, 1000);
+  setTimeout(async () => {
+    try {
+      await embedder.warmup();
+      const sampleText1800 = "这是一段用于嵌入器初始推理预热的标准技术文本。".repeat(78);
+      await store.findSimilarPermanent(sampleText1800, "personal-vault", "__warmup__");
+      console.log("[AI Vault] startup permanent similarity warmup complete");
+    } catch (e) {}
+  }, 1000);
   setTimeout(() => { initializeVaultIndexAsync(initialDataForStartup).catch(e => console.warn('[AI Vault] startup index build failed:', e.message)); }, 0);
 };
 // [任务C] 无 TLS 且绑定非回环地址时的显著启动警告：容器内绑 0.0.0.0 是端口映射前提，但是否暴露公网应由宿主侧端口映射/反代控制
