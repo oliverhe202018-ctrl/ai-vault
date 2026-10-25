@@ -401,7 +401,7 @@ async function runIdleVectorSelfHealing(limit = 32) {
   return { processed };
 }
 
-const IDLE_HEALING_INTERVAL_MS = 5 * 60 * 1000;
+const IDLE_HEALING_INTERVAL_MS = Number(process.env.IDLE_HEALING_INTERVAL_MS) || (5 * 60 * 1000);
 setInterval(() => {
   runIdleVectorSelfHealing().catch(err => {
     console.warn('[AI Vault] idle self-healing tick failed:', err.message);
@@ -437,6 +437,7 @@ function scheduleVectorAndLinksUpdate(data, noteIds = null) {
 async function autoGenerateHandoffIfNeeded(data) {
   const projects = data.projects || [];
   for (const project of projects) {
+    await new Promise(r => setImmediate(r));
     const projectNotes = data.notes.filter(n => n.projectId === project.id);
     // 检查最近 24 小时内是否有重大更新（决策/SOP/项目背景）
     const recentMajorUpdates = projectNotes.filter(n => {
@@ -564,6 +565,7 @@ async function rebuildVectorsAndAutoLinks(data, targetIds = null) {
     const rows = store.getDb().prepare('SELECT id, heading, text, embedding FROM chunks WHERE note_id=?').all(noteId);
     for (const row of rows) {
       if (row.embedding && row.embedding.length === 2048) continue;
+      await new Promise(r => setImmediate(r));
       try {
         const res = await embedder.embed([`${row.heading}\n${row.text}`]);
         if (res && res[0]) {
@@ -575,6 +577,7 @@ async function rebuildVectorsAndAutoLinks(data, targetIds = null) {
       } catch (e) {
         console.warn('[AI Vault] per-note embedding failed for chunk:', row.id, e.message);
       }
+      await new Promise(r => setImmediate(r));
     }
   }
   // Generate links from persisted vectors, without materializing the whole index.
@@ -3057,6 +3060,11 @@ const server = http.createServer(async (req, res) => {
     const failures = store.listVectorSyncFailures({ unresolvedOnly: true, limit: 100 });
     return sendJson(res, 200, { ...vectorHealth.health(), initialization: { ...vectorInitializationState }, failures });
   }
+
+  if (pathname === '/api/system/run-self-healing' && method === 'POST') {
+    const limit = Number(query.limit) || 32;
+    const result = await runIdleVectorSelfHealing(limit);
+    return sendJson(res, 200, { success: true, ...result });  }
 
   // Repair directly from persisted chunks, before loading the note snapshot.
   // One pass, bounded inference, backup first; failures are persisted and visible.
