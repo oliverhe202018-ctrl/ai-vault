@@ -5178,5 +5178,8 @@ module.exports = {
   normalizeTags,
   buildVaultIndex,
   SERVER_BOOT_TIME_SEC,
+  trackSaveStart,
+  trackSaveEnd,
+  setLastNoteMutationTime: (ts) => { lastNoteMutationTime = ts; },
   ensureVaultIndex
 };

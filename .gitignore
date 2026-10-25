@@ -75,3 +75,4 @@ bridge-config.json
 
 # Benchmark CSVs
 benchmark_c*_csvs/
+tmp-scratch/
