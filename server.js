@@ -337,6 +337,7 @@ async function runIdleVectorSelfHealing(limit = 32) {
   if (embedder.getStatus().status !== 'ready') return { processed: 0, reason: 'embedder_not_ready' };
   
   const nowIso = new Date().toISOString();
+  const nowSec = Math.floor(Date.now() / 1000);
   const db = store.getDb();
   let rows = [];
   try {
@@ -345,12 +346,23 @@ async function runIdleVectorSelfHealing(limit = 32) {
       FROM chunks c
       JOIN notes n ON n.id = c.note_id
       LEFT JOIN chunk_embeddings_rowids v ON v.id = c.id
+      LEFT JOIN (
+        SELECT chunk_id, COUNT(*) as fail_count, MAX(attempted_at) as last_attempted_at
+        FROM vector_sync_failures
+        WHERE resolved_at IS NULL
+        GROUP BY chunk_id
+      ) f ON f.chunk_id = c.id
       WHERE trim(COALESCE(n.id,'')) <> ''
         AND (n.valid_until IS NULL OR n.valid_until > ?)
         AND (v.id IS NULL OR c.embedding IS NULL OR length(c.embedding) <> 2048)
+        AND (
+          f.fail_count IS NULL
+          OR f.fail_count < 3
+          OR (? - strftime('%s', f.last_attempted_at)) > min(3600, 60 * (1 << min(6, f.fail_count - 3)))
+        )
       ORDER BY n.updated_at DESC, c.seq ASC
       LIMIT ?
-    `).all(nowIso, Math.max(1, Math.min(32, Number(limit) || 32)));
+    `).all(nowIso, nowSec, Math.max(1, Math.min(32, Number(limit) || 32)));
   } catch (err) {
     console.warn('[AI Vault] idle self-healing query failed:', err.message);
     return { processed: 0, error: err.message };
@@ -3036,11 +3048,13 @@ const server = http.createServer(async (req, res) => {
       chunkIds
     });
     const healthy = result.mismatches.length === 0 && result.orphanedInVec.length === 0 && result.orphanedInChunks.length === 0;
-    return sendJson(res, 200, { healthy, initialization: { ...vectorInitializationState }, ...result });
+    const failures = store.listVectorSyncFailures({ unresolvedOnly: true, limit: 100 });
+    return sendJson(res, 200, { healthy, initialization: { ...vectorInitializationState }, failures, ...result });
   }
 
   if (pathname === '/api/system/vector-health' && method === 'GET') {
-    return sendJson(res, 200, { ...vectorHealth.health(), initialization: { ...vectorInitializationState } });
+    const failures = store.listVectorSyncFailures({ unresolvedOnly: true, limit: 100 });
+    return sendJson(res, 200, { ...vectorHealth.health(), initialization: { ...vectorInitializationState }, failures });
   }
 
   // Repair directly from persisted chunks, before loading the note snapshot.
