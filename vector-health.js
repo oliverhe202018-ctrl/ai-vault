@@ -5,7 +5,7 @@ const store = require('./store');
 const embedder = require('./embedder');
 const os = require('os');
 const DIMENSION = 512;
-const active = "trim(COALESCE(n.id,''))<>'' AND (n.valid_until IS NULL OR n.valid_until>?)";
+const active = "trim(COALESCE(n.id,''))<>'' AND (n.valid_until IS NULL OR n.valid_until>?) AND (n.supersedes_id IS NULL OR n.supersedes_id='') AND (n.merged_to IS NULL OR n.merged_to='')";
 function health() {
   const db = store.getDb();
   let version = null, error = null;

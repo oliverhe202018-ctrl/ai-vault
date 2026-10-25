@@ -324,15 +324,73 @@ function scheduleVectorRetry(data, targetIds, attempt = 1, customDelay = null) {
 }
 
 // [C22-Step3] 空闲扫描器：每 5 分钟最多补 32 个缺嵌入分块，最新笔记优先，批间让出事件循环
+// [C26-A2] 保存避让与活动分块统计
+let activeSavesCount = 0;
+let lastNoteMutationTime = 0;
+
+function trackSaveStart() {
+  activeSavesCount++;
+}
+function trackSaveEnd() {
+  activeSavesCount = Math.max(0, activeSavesCount - 1);
+  lastNoteMutationTime = Date.now();
+}
+
+let cachedPendingActiveMissingChunks = null;
+let lastPendingCheckTime = 0;
+let isRefreshingPendingChunks = false;
+function refreshPendingActiveMissingChunksAsync() {
+  if (isRefreshingPendingChunks) return;
+  if (activeSavesCount > 0 || (Date.now() - lastNoteMutationTime < 30000)) return;
+  if (Date.now() - lastPendingCheckTime < 30000 && cachedPendingActiveMissingChunks !== null) return;
+  isRefreshingPendingChunks = true;
+  setImmediate(() => {
+    try {
+      if (activeSavesCount > 0 || (Date.now() - lastNoteMutationTime < 30000)) return;
+      const db = store.getDb();
+      const nowIso = new Date().toISOString();
+      const row = db.prepare(`
+        SELECT COUNT(*) as cnt
+        FROM chunks c
+        JOIN notes n ON n.id = c.note_id
+        LEFT JOIN chunk_embeddings_rowids v ON v.id = c.id
+        WHERE trim(COALESCE(n.id,'')) <> ''
+          AND (n.valid_until IS NULL OR n.valid_until > ?)
+          AND (n.supersedes_id IS NULL OR n.supersedes_id = '')
+          AND (n.merged_to IS NULL OR n.merged_to = '')
+          AND (v.id IS NULL OR c.embedding IS NULL OR length(c.embedding) <> 2048)
+      `).get(nowIso);
+      cachedPendingActiveMissingChunks = row ? row.cnt : 0;
+      lastPendingCheckTime = Date.now();
+    } catch (_) {}
+    finally {
+      isRefreshingPendingChunks = false;
+    }
+  });
+}
+function getPendingActiveMissingChunks() {
+  if (cachedPendingActiveMissingChunks === null) {
+    refreshPendingActiveMissingChunksAsync();
+    return 0;
+  }
+  refreshPendingActiveMissingChunksAsync();
+  return cachedPendingActiveMissingChunks;
+}
+
 const SERVER_BOOT_TIME_SEC = Math.floor(Date.now() / 1000);
 let lastIdleAlertAt = 0;
-async function runIdleVectorSelfHealing(limit = 32) {
+async function runIdleVectorSelfHealing(limit = 32, options = {}) {
   if (!embedder) return { processed: 0, reason: 'embedder_not_configured' };
   if (embedder.getStatus().status !== 'ready') {
     try { await embedder.ensurePipeline(); } catch(e) {}
   }
   if (embedder.getStatus().status !== 'ready') return { processed: 0, reason: 'embedder_not_ready' };
-  
+
+  // [C26-A2] 有保存在途或最近 30 秒内有保存时暂停
+  if (activeSavesCount > 0 || (Date.now() - lastNoteMutationTime < 30000)) {
+    return { processed: 0, reason: 'save_activity_backoff' };
+  }
+
   const nowIso = new Date().toISOString();
   const nowSec = Math.floor(Date.now() / 1000);
   const db = store.getDb();
@@ -351,6 +409,8 @@ async function runIdleVectorSelfHealing(limit = 32) {
       ) f ON f.chunk_id = c.id
       WHERE trim(COALESCE(n.id,'')) <> ''
         AND (n.valid_until IS NULL OR n.valid_until > ?)
+        AND (n.supersedes_id IS NULL OR n.supersedes_id = '')
+        AND (n.merged_to IS NULL OR n.merged_to = '')
         AND (v.id IS NULL OR c.embedding IS NULL OR length(c.embedding) <> 2048)
         AND (
           f.fail_count IS NULL
@@ -366,10 +426,20 @@ async function runIdleVectorSelfHealing(limit = 32) {
     return { processed: 0, error: err.message };
   }
 
-  if (rows.length === 0) return { processed: 0 };
+  if (rows.length === 0) {
+    cachedPendingActiveMissingChunks = 0;
+    return { processed: 0 };
+  }
 
+  const scanStart = Date.now();
   let processed = 0;
   for (const row of rows) {
+    if (activeSavesCount > 0 || (Date.now() - lastNoteMutationTime < 30000)) {
+      break;
+    }
+    if (Date.now() - scanStart > 300) {
+      break; // 单次连续占用主线程 <= 300ms
+    }
     try {
       let vec = null;
       if (row.embedding && row.embedding.length === 2048) {
@@ -394,6 +464,10 @@ async function runIdleVectorSelfHealing(limit = 32) {
       }
     }
     await new Promise(r => setImmediate(r));
+  }
+
+  if (cachedPendingActiveMissingChunks !== null) {
+    cachedPendingActiveMissingChunks = Math.max(0, cachedPendingActiveMissingChunks - processed);
   }
 
   return { processed };
@@ -2962,7 +3036,8 @@ const server = http.createServer(async (req, res) => {
       startedAt: SERVER_STARTED_AT,
       apiContractVersion: API_CONTRACT_VERSION,
       memory: { heapUsedMb: Math.round(mem.heapUsed / 1048576), heapTotalMb: Math.round(mem.heapTotal / 1048576), rssMb: Math.round(mem.rss / 1048576) },
-      db
+      db,
+      pendingActiveMissingChunks: getPendingActiveMissingChunks()
     });
   }
 
@@ -3051,12 +3126,12 @@ const server = http.createServer(async (req, res) => {
     });
     const healthy = result.mismatches.length === 0 && result.orphanedInVec.length === 0 && result.orphanedInChunks.length === 0;
     const failures = store.listVectorSyncFailures({ unresolvedOnly: true, limit: 100 });
-    return sendJson(res, 200, { healthy, initialization: { ...vectorInitializationState }, failures, ...result });
+    return sendJson(res, 200, { healthy, initialization: { ...vectorInitializationState }, failures, pendingActiveMissingChunks: getPendingActiveMissingChunks(), ...result });
   }
 
   if (pathname === '/api/system/vector-health' && method === 'GET') {
     const failures = store.listVectorSyncFailures({ unresolvedOnly: true, limit: 100 });
-    return sendJson(res, 200, { ...vectorHealth.health(), initialization: { ...vectorInitializationState }, failures });
+    return sendJson(res, 200, { ...vectorHealth.health(), initialization: { ...vectorInitializationState }, failures, pendingActiveMissingChunks: getPendingActiveMissingChunks() });
   }
 
   if (pathname === '/api/system/run-self-healing' && method === 'POST') {
@@ -4322,6 +4397,7 @@ const server = http.createServer(async (req, res) => {
     } catch { return sendJson(res, 400, { error: 'Invalid JSON' }); }
   }
   if (pathname === '/api/notes/import' && method === 'POST') {
+    trackSaveStart();
     try {
       const contentType = String(req.headers['content-type'] || '');
       let input;
@@ -4363,8 +4439,10 @@ const server = http.createServer(async (req, res) => {
       store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'note_import', resource_id: note.id, ip: req.socket.remoteAddress, detail: `project=${projectId}` });
       return sendJson(res, 201, { success: true, note, mode: contentType.toLowerCase().startsWith('multipart/form-data') ? 'file' : 'text' });
     } catch (error) { return sendJson(res, 400, { error: error.message || 'Import failed' }); }
+    finally { trackSaveEnd(); }
   }
   if (pathname === '/api/notes/batch' && method === 'POST') {
+    trackSaveStart();
     try {
       const body = await parseJsonBody(req);
       if (!Array.isArray(body.notes) || !body.notes.length) return sendJson(res, 400, { error: '没有可导入的笔记' });
@@ -4513,6 +4591,7 @@ const server = http.createServer(async (req, res) => {
     } catch (error) { return sendJson(res, 400, { error: error.message || 'Merge failed' }); }
   }
   if (pathname === '/api/notes' && method === 'POST') {
+    trackSaveStart();
     try {
       const body = await parseJsonBody(req);
       const now = new Date().toISOString();
@@ -4555,6 +4634,7 @@ const server = http.createServer(async (req, res) => {
       }
       return sendJson(res, 201, { success: true, note });
     } catch (error) { return sendJson(res, 400, { error: error.message || 'Invalid JSON' }); }
+    finally { trackSaveEnd(); }
   }
   if (pathname.startsWith('/api/notes/') && pathname.endsWith('/version-chain') && method === 'GET') {
     const id = decodeURIComponent(pathname.slice('/api/notes/'.length, -'/version-chain'.length));
@@ -4636,6 +4716,7 @@ const server = http.createServer(async (req, res) => {
     });
   }
   if (pathname.startsWith('/api/notes/') && method === 'PUT') {
+    trackSaveStart();
     try {
       const id = decodeURIComponent(pathname.slice('/api/notes/'.length));
       const index = data.notes.findIndex(note => note.id === id);
@@ -4662,6 +4743,7 @@ const server = http.createServer(async (req, res) => {
       store.enqueueJob('entity-extract', { noteId: note.id }, { dedupeKey: note.id }); // [P2-T5-fix] 更新后幂等重提取
       return sendJson(res, 200, { success: true, note });
     } catch { return sendJson(res, 400, { error: 'Invalid JSON' }); }
+    finally { trackSaveEnd(); }
   }
   if (pathname.startsWith('/api/notes/') && method === 'DELETE') {
     const id = decodeURIComponent(pathname.slice('/api/notes/'.length));
@@ -5087,6 +5169,7 @@ module.exports = {
   getVaultIndexReady: () => vaultIndexReady,
   resetVaultIndexReadyPromise,
   runIdleVectorSelfHealing,
+  getPendingActiveMissingChunks,
   scheduleVectorRetry,
   humanizeHitReason,
   multiSignalRerank,

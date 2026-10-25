@@ -990,26 +990,42 @@ async function findSimilarPermanent(content, projectId, excludeNoteId, options =
           await new Promise(r => setImmediate(r));
           const float32 = queryVec instanceof Float32Array ? queryVec : new Float32Array(queryVec);
           const buf = Buffer.from(float32.buffer, float32.byteOffset, float32.byteLength);
-          const row = conn.prepare(`
-            SELECT c.note_id, n.title, vec_distance_L2(c.embedding, ?) AS dist
-            FROM notes n
-            JOIN chunks c ON c.note_id = n.id
-            WHERE n.project_id = ?
-              AND COALESCE(n.kind_tier, 'literature') = 'permanent'
-              AND COALESCE(n.merged_to, '') = ''
-              AND n.id != ?
-              AND length(c.embedding) = 2048
-            ORDER BY dist ASC
-            LIMIT 1
-          `).get(buf, projectId, excludeNoteId);
+          const nowIso = new Date().toISOString();
+          const permNoteIds = conn.prepare(`
+            SELECT id FROM notes
+            WHERE project_id = ?
+              AND COALESCE(kind_tier, 'literature') = 'permanent'
+              AND COALESCE(merged_to, '') = ''
+              AND id != ?
+              AND (valid_until IS NULL OR valid_until > ?)
+              AND (supersedes_id IS NULL OR supersedes_id = '')
+          `).all(projectId, excludeNoteId, nowIso).map(r => r.id);
 
           vecSearchAvailable = true;
-
-          if (row && row.dist != null) {
-            const d = Number(row.dist);
-            const sim = Math.max(0, Math.min(1, 1 - (d * d) / 2));
-            bestSim = sim;
-            bestMatch = { id: row.note_id, title: row.title };
+          const BATCH_SIZE = 250;
+          for (let i = 0; i < permNoteIds.length; i += BATCH_SIZE) {
+            const batch = permNoteIds.slice(i, i + BATCH_SIZE);
+            const placeholders = batch.map(() => '?').join(',');
+            const row = conn.prepare(`
+              SELECT c.note_id, n.title, vec_distance_L2(c.embedding, ?) AS dist
+              FROM chunks c
+              JOIN notes n ON n.id = c.note_id
+              WHERE c.note_id IN (${placeholders})
+                AND length(c.embedding) = 2048
+              ORDER BY dist ASC
+              LIMIT 1
+            `).get(buf, ...batch);
+            if (row && row.dist != null) {
+              const d = Number(row.dist);
+              const sim = Math.max(0, Math.min(1, 1 - (d * d) / 2));
+              if (sim > bestSim) {
+                bestSim = sim;
+                bestMatch = { id: row.note_id, title: row.title };
+              }
+            }
+            if (permNoteIds.length > BATCH_SIZE) {
+              await new Promise(r => setImmediate(r));
+            }
           }
         } catch (vecErr) {
           console.warn('[AI Vault] vec search in findSimilarPermanent failed, falling back to chunks BLOB:', vecErr.message);
@@ -2205,26 +2221,44 @@ function searchVecKnn(queryVec, topK = 50, projectId, options = {}) {
     const params = [buf, projectId];
 
     if (firstChunkOnly) {
-      sql = `SELECT c.id AS chunk_id, c.note_id, vec_distance_L2(c.embedding, ?) AS distance
-         FROM notes n
-         JOIN chunks c ON c.note_id = n.id AND c.seq = 0
-         WHERE n.project_id = ? AND length(c.embedding) = 2048`;
+      const activeNoteIds = getDb().prepare(`
+        SELECT id FROM notes n
+        WHERE n.project_id = ?
+          ${includeExpired ? '' : `AND (n.valid_until IS NULL OR n.valid_until > ?) AND (n.supersedes_id IS NULL OR n.supersedes_id = '')`}
+      `).all(...(includeExpired ? [projectId] : [projectId, nowIso])).map(r => r.id);
+
+      const BATCH_SIZE = 250;
+      let allRows = [];
+      for (let i = 0; i < activeNoteIds.length; i += BATCH_SIZE) {
+        const batch = activeNoteIds.slice(i, i + BATCH_SIZE);
+        const placeholders = batch.map(() => '?').join(',');
+        const rows = getDb().prepare(`
+          SELECT c.id AS chunk_id, c.note_id, vec_distance_L2(c.embedding, ?) AS distance
+          FROM chunks c
+          WHERE c.note_id IN (${placeholders}) AND c.seq = 0 AND length(c.embedding) = 2048
+          ORDER BY distance LIMIT ?
+        `).all(buf, ...batch, topK);
+        allRows.push(...rows);
+      }
+      allRows.sort((a, b) => a.distance - b.distance);
+      const topRows = allRows.slice(0, topK);
+      return topRows.map(r => ({ chunkId: r.chunk_id, docId: r.note_id, distance: r.distance, similarity: 1 - r.distance }));
     } else {
       sql = `SELECT c.id AS chunk_id, c.note_id, vec_distance_L2(c.embedding, ?) AS distance
          FROM chunks c
          JOIN notes n ON n.id = c.note_id
          WHERE c.project_id = ? AND length(c.embedding) = 2048`;
-    }
 
-    if (!includeExpired) {
-      sql += ` AND (n.valid_until IS NULL OR n.valid_until > ?) AND (n.supersedes_id IS NULL OR n.supersedes_id = '')`;
-      params.push(nowIso);
-    }
-    sql += ` ORDER BY distance LIMIT ?`;
-    params.push(topK);
+      if (!includeExpired) {
+        sql += ` AND (n.valid_until IS NULL OR n.valid_until > ?) AND (n.supersedes_id IS NULL OR n.supersedes_id = '')`;
+        params.push(nowIso);
+      }
+      sql += ` ORDER BY distance LIMIT ?`;
+      params.push(topK);
 
-    const rows = getDb().prepare(sql).all(...params);
-    return rows.map(r => ({ chunkId: r.chunk_id, docId: r.note_id, distance: r.distance, similarity: 1 - r.distance }));
+      const rows = getDb().prepare(sql).all(...params);
+      return rows.map(r => ({ chunkId: r.chunk_id, docId: r.note_id, distance: r.distance, similarity: 1 - r.distance }));
+    }
   } catch (e) { console.warn('[AI Vault] vec search failed:', e.message); return []; }
 }
 
