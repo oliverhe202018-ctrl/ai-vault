@@ -120,7 +120,7 @@ async function runTests() {
   ]);
 
   console.log('\n--- Test 1: Pending active missing chunks accurately counts ONLY active notes ---');
-  serverMod.getPendingActiveMissingChunks();
+  serverMod.refreshPendingActiveMissingChunksAsync(true);
   await new Promise(r => setTimeout(r, 100));
   const pendingCount = serverMod.getPendingActiveMissingChunks();
   console.log(`[TEST] pendingActiveMissingChunks: ${pendingCount} (expected: 2)`);
@@ -180,6 +180,119 @@ async function runTests() {
   console.log(`[TEST] /api/system/vector-health status: ${healthRes.status}, pendingActiveMissingChunks: ${healthRes.body?.pendingActiveMissingChunks}`);
   assert.strictEqual(healthRes.status, 200);
   assert.strictEqual(healthRes.body.pendingActiveMissingChunks, 0);
+
+  console.log('\n--- Test 5: Concurrent save during scanner batch processing ---');
+  // Setup 6 pending chunks for note-bg-1
+  const bgNote = {
+    id: 'note-bg-1',
+    projectId: 'c26-proj',
+    title: 'Background Batch Note',
+    kind: '知识',
+    category: 'test',
+    tags: ['bg'],
+    content: 'Content for background healing test.',
+    kindTier: 'literature',
+    updatedAt: new Date().toISOString()
+  };
+  store.saveNote(bgNote);
+  store.replaceChunks(bgNote.id, Array.from({ length: 6 }, (_, i) => ({
+    id: `chunk-bg-${i}`,
+    note_id: bgNote.id,
+    project_id: 'c26-proj',
+    seq: i,
+    heading: `H${i}`,
+    text: `Text paragraph ${i} for embedding measurement.`,
+    tokens_json: '[]',
+    bytes: 30,
+    hash: `h-bg-${i}`,
+    embedding: null,
+    created_at: new Date().toISOString()
+  })));
+
+  serverMod.setLastNoteMutationTime(Date.now() - 35000);
+  // Start scanner processing in background
+  const scanPromise = serverMod.runIdleVectorSelfHealing(6);
+
+  // Concurrently dispatch POST /api/notes
+  const tSaveStart = performance.now();
+  const saveRes = await sendReq('POST', '/api/notes', {
+    projectId: 'c26-proj',
+    title: 'Concurrent Ingested Note',
+    content: 'This note was posted concurrently while scanner was active.',
+    kind: '知识'
+  }, token);
+  const saveLatency = performance.now() - tSaveStart;
+
+  console.log(`[TEST] Concurrent POST /api/notes latency: ${saveLatency.toFixed(1)}ms, status: ${saveRes.status}`);
+  assert.strictEqual(saveRes.status, 201, 'POST /api/notes must succeed with 201 during scan');
+  assert.ok(saveLatency < 1000, `POST latency (${saveLatency}ms) must remain small (< 1000ms)`);
+
+  const scanRes = await scanPromise;
+  console.log('[TEST] Concurrent scan promise resolved:', scanRes);
+
+  // Wait for 30s save backoff window to pass, then complete self healing
+  serverMod.setLastNoteMutationTime(Date.now() - 35000);
+  const finalHealRes = await serverMod.runIdleVectorSelfHealing(32);
+  console.log(`[TEST] Post-save healing processed: ${finalHealRes.processed}`);
+
+  // Verify newly created note has embedding generated
+  const savedNoteId = saveRes.body?.note?.id;
+  assert.ok(savedNoteId, 'Saved note must have valid id');
+  // Give background job brief moment if still queueing
+  await new Promise(r => setTimeout(r, 1500));
+  const newNoteChunks = db.prepare('SELECT count(*) as total, sum(case when embedding is not null and length(embedding) = 2048 then 1 else 0 end) as embedded FROM chunks WHERE note_id = ?').get(savedNoteId);
+  console.log(`[TEST] New note embedded chunks: ${newNoteChunks.embedded}/${newNoteChunks.total}`);
+  assert.ok(newNoteChunks.total > 0, 'New note chunks must exist');
+  assert.strictEqual(newNoteChunks.embedded, newNoteChunks.total, 'New note must eventually have all chunks embedded');
+
+  console.log('\n--- Test 6: Scanner single continuous main-thread occupancy <= 300ms ---');
+  // Setup 20 pending chunks to measure continuous main-thread occupancy
+  const perfNote = {
+    id: 'note-perf-1',
+    projectId: 'c26-proj',
+    title: 'Perf Test Note',
+    kind: '知识',
+    category: 'test',
+    tags: ['perf'],
+    content: 'Content for thread stall test.',
+    kindTier: 'literature',
+    updatedAt: new Date().toISOString()
+  };
+  store.saveNote(perfNote);
+  store.replaceChunks(perfNote.id, Array.from({ length: 20 }, (_, i) => ({
+    id: `chunk-perf-${i}`,
+    note_id: perfNote.id,
+    project_id: 'c26-proj',
+    seq: i,
+    heading: `PerfH${i}`,
+    text: `Performance benchmark chunk text ${i}.`,
+    tokens_json: '[]',
+    bytes: 35,
+    hash: `h-perf-${i}`,
+    embedding: null,
+    created_at: new Date().toISOString()
+  })));
+
+  serverMod.setLastNoteMutationTime(Date.now() - 35000);
+
+  // Heartbeat monitor running every 5ms to record max event-loop lag
+  let maxLoopLagMs = 0;
+  let lastHb = performance.now();
+  const hbInterval = setInterval(() => {
+    const now = performance.now();
+    const lag = Math.max(0, now - lastHb - 5);
+    if (lag > maxLoopLagMs) maxLoopLagMs = lag;
+    lastHb = now;
+  }, 5);
+
+  const tScanStart = performance.now();
+  const perfHealRes = await serverMod.runIdleVectorSelfHealing(20);
+  const scanDuration = performance.now() - tScanStart;
+  clearInterval(hbInterval);
+
+  console.log(`[TEST] Scanner processed ${perfHealRes.processed} chunks in ${scanDuration.toFixed(1)}ms. Max continuous event loop lag: ${maxLoopLagMs.toFixed(1)}ms`);
+  assert.ok(maxLoopLagMs <= 300, `Continuous main-thread occupancy (${maxLoopLagMs.toFixed(1)}ms) must be <= 300ms`);
+
 
   if (serverInstance) {
     await new Promise(r => serverInstance.close(r));

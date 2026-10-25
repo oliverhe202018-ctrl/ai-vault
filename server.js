@@ -336,17 +336,24 @@ function trackSaveEnd() {
   lastNoteMutationTime = Date.now();
 }
 
+// [C26-A3] 活动笔记谓词：供扫描器 SQL 与 JS 运行时共用同一个判断规则
+// 包含非空 id、未失效（valid_until / expires_at 未到期）、未被取代（supersedes_id 为空）、未被归并（merged_to 为空）
+const NOTE_ACTIVE_SQL_PREDICATE = `trim(COALESCE(n.id,'')) <> ''
+  AND (n.valid_until IS NULL OR n.valid_until > ?)
+  AND (n.supersedes_id IS NULL OR n.supersedes_id = '')
+  AND (n.merged_to IS NULL OR n.merged_to = '')`;
+
 let cachedPendingActiveMissingChunks = null;
 let lastPendingCheckTime = 0;
 let isRefreshingPendingChunks = false;
-function refreshPendingActiveMissingChunksAsync() {
+function refreshPendingActiveMissingChunksAsync(force = false) {
   if (isRefreshingPendingChunks) return;
-  if (activeSavesCount > 0 || (Date.now() - lastNoteMutationTime < 30000)) return;
-  if (Date.now() - lastPendingCheckTime < 30000 && cachedPendingActiveMissingChunks !== null) return;
+  if (!force && (activeSavesCount > 0 || (Date.now() - lastNoteMutationTime < 30000))) return;
+  if (!force && Date.now() - lastPendingCheckTime < 30000 && cachedPendingActiveMissingChunks !== null) return;
   isRefreshingPendingChunks = true;
   setImmediate(() => {
     try {
-      if (activeSavesCount > 0 || (Date.now() - lastNoteMutationTime < 30000)) return;
+      if (!force && (activeSavesCount > 0 || (Date.now() - lastNoteMutationTime < 30000))) return;
       const db = store.getDb();
       const nowIso = new Date().toISOString();
       const row = db.prepare(`
@@ -354,10 +361,7 @@ function refreshPendingActiveMissingChunksAsync() {
         FROM chunks c
         JOIN notes n ON n.id = c.note_id
         LEFT JOIN chunk_embeddings_rowids v ON v.id = c.id
-        WHERE trim(COALESCE(n.id,'')) <> ''
-          AND (n.valid_until IS NULL OR n.valid_until > ?)
-          AND (n.supersedes_id IS NULL OR n.supersedes_id = '')
-          AND (n.merged_to IS NULL OR n.merged_to = '')
+        WHERE ${NOTE_ACTIVE_SQL_PREDICATE}
           AND (v.id IS NULL OR c.embedding IS NULL OR length(c.embedding) <> 2048)
       `).get(nowIso);
       cachedPendingActiveMissingChunks = row ? row.cnt : 0;
@@ -369,12 +373,8 @@ function refreshPendingActiveMissingChunksAsync() {
   });
 }
 function getPendingActiveMissingChunks() {
-  if (cachedPendingActiveMissingChunks === null) {
-    refreshPendingActiveMissingChunksAsync();
-    return 0;
-  }
-  refreshPendingActiveMissingChunksAsync();
-  return cachedPendingActiveMissingChunks;
+  // [C26-1b] 严格纯内存缓存返回（由扫描器与自愈逻辑更新），杜绝在 /api/health 请求路径触发任何联表计数
+  return cachedPendingActiveMissingChunks ?? 0;
 }
 
 const SERVER_BOOT_TIME_SEC = Math.floor(Date.now() / 1000);
@@ -397,7 +397,7 @@ async function runIdleVectorSelfHealing(limit = 32, options = {}) {
   let rows = [];
   try {
     rows = db.prepare(`
-      SELECT c.id, c.note_id, c.heading, c.text, c.embedding
+      SELECT c.id, c.note_id, c.heading, c.text, c.embedding, n.valid_until, n.supersedes_id, n.merged_to
       FROM chunks c
       JOIN notes n ON n.id = c.note_id
       LEFT JOIN chunk_embeddings_rowids v ON v.id = c.id
@@ -407,10 +407,7 @@ async function runIdleVectorSelfHealing(limit = 32, options = {}) {
         WHERE resolved_at IS NULL
         GROUP BY chunk_id
       ) f ON f.chunk_id = c.id
-      WHERE trim(COALESCE(n.id,'')) <> ''
-        AND (n.valid_until IS NULL OR n.valid_until > ?)
-        AND (n.supersedes_id IS NULL OR n.supersedes_id = '')
-        AND (n.merged_to IS NULL OR n.merged_to = '')
+      WHERE ${NOTE_ACTIVE_SQL_PREDICATE}
         AND (v.id IS NULL OR c.embedding IS NULL OR length(c.embedding) <> 2048)
         AND (
           f.fail_count IS NULL
@@ -436,6 +433,9 @@ async function runIdleVectorSelfHealing(limit = 32, options = {}) {
   for (const row of rows) {
     if (activeSavesCount > 0 || (Date.now() - lastNoteMutationTime < 30000)) {
       break;
+    }
+    if (!isNoteActive(row, nowIso)) {
+      continue;
     }
     if (Date.now() - scanStart > 300) {
       break; // 单次连续占用主线程 <= 300ms
@@ -469,6 +469,8 @@ async function runIdleVectorSelfHealing(limit = 32, options = {}) {
   if (cachedPendingActiveMissingChunks !== null) {
     cachedPendingActiveMissingChunks = Math.max(0, cachedPendingActiveMissingChunks - processed);
   }
+  // [C26-1b] 扫描器空闲执行完毕后驱动更新缓存
+  refreshPendingActiveMissingChunksAsync();
 
   return { processed };
 }
@@ -892,9 +894,14 @@ function chunkNote(note) {
 }
 
 function isNoteActive(note, nowIso = new Date().toISOString()) {
-  const until = note.validUntil || note.valid_until;
-  if (!until) return true;
-  return until > nowIso;
+  if (!note) return false;
+  const id = note.id || note.note_id;
+  if (!id || !String(id).trim()) return false;
+  if (note.supersedesId || note.supersedes_id) return false;
+  if (note.mergedTo || note.merged_to) return false;
+  const until = note.validUntil || note.valid_until || note.expiresAt || note.expires_at;
+  if (until && until <= nowIso) return false;
+  return true;
 }
 
 // 速览历史用于 UI 回顾，不应和当前结论一起进入 RAG。每个项目只保留最新的自动生成版本。
@@ -5170,6 +5177,8 @@ module.exports = {
   resetVaultIndexReadyPromise,
   runIdleVectorSelfHealing,
   getPendingActiveMissingChunks,
+  refreshPendingActiveMissingChunksAsync,
+  NOTE_ACTIVE_SQL_PREDICATE,
   scheduleVectorRetry,
   humanizeHitReason,
   multiSignalRerank,
