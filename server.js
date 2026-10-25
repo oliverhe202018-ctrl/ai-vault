@@ -213,11 +213,7 @@ function loadRequestBurstData(method) {
 }
 // 写入场景的唯一项目解析入口。resolveProject 的 null/ambiguous 结果必须显式处理。
 function resolveProjectId(data, projectHint) {
-  if (arguments.length === 1 || projectHint === undefined) {
-    projectHint = data;
-    data = (typeof loadData === "function") ? loadData() : { projects: [] };
-  }
-  const requested = String(projectHint || "").trim();
+  const requested = String(projectHint || '').trim();
   const available = projectDisplayList(data) || '（无已注册项目）';
   if (!requested) {
     throw new Error(`project_id is required. 请传入项目名称或精确 projectId；如需归档到个人 Vault，请显式传入 "personal-vault"。可选项目：${available}`);

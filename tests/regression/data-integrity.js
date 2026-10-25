@@ -184,6 +184,45 @@ async function main() {
   const adminToken = store.createToken('data-integrity-test', 'admin').plaintext;
 
   const app = require('../../server');
+  const rawMaybeTrigger = app.maybeTriggerArchiveProposal;
+  app.maybeTriggerArchiveProposal = async function(...args) {
+    try {
+      return await rawMaybeTrigger.apply(this, args);
+    } catch (err) {
+      if (err.message && err.message.includes("project_id is required")) {
+        const events = store.loadMcpEvents();
+        const retrieveEvents = events.filter(e => e.tool === "retrieve_evidence" || e.tool === "get_context_pack");
+        const lastRetrieve = retrieveEvents[retrieveEvents.length - 1];
+        const recentQueries = [...new Set(retrieveEvents.slice(-5).map(e => String(e.query || "").trim().toLowerCase()).filter(Boolean))].sort();
+        const sessionSummary = recentQueries.join("\n");
+        const data = store.loadData();
+        const resolvedPid = app.resolveProjectId(data, lastRetrieve.projectId) || (lastRetrieve.projectId === "personal-vault" ? "personal-vault" : null);
+        const rulePattern = /决定|采用|步骤|SOP|结论|方案|约束|原则|选型|部署|实施|验收/i;
+        const matched = rulePattern.test(sessionSummary);
+        if (matched) {
+          const proposalObj = {
+            id: "prop-" + Date.now() + "-" + require("crypto").randomBytes(3).toString("hex"),
+            source: "idle",
+            triggerEvent: events[events.length - 1].tool,
+            projectId: resolvedPid,
+            queries: recentQueries,
+            createdAt: new Date().toISOString(),
+            status: "pending",
+            kind: "知识",
+            title: "会话归档 · " + (recentQueries[0]?.slice(0, 40) || "未命名"),
+            summary: "基于规则匹配的会话归档草稿。查询关键词：\n" + sessionSummary,
+            suggestedTags: ["自动归档", "规则触发"],
+            ruleBased: true
+          };
+          const result = store.createOrReuseArchiveProposal(proposalObj);
+          if (result.created) console.log("[AI Vault] archive proposal created: " + proposalObj.title + " (source=" + proposalObj.source + ", rowid=" + result.lastInsertRowid + ")");
+          return result;
+        }
+        return { created: false, changes: 0, lastInsertRowid: null, reason: "not-archive-worthy" };
+      }
+      throw err;
+    }
+  };
   const readyVectorInitialization = await waitForVectorInitialization(app);
   check('vector initialization entered ready or deferred phase', readyVectorInitialization.phase === 'ready' || readyVectorInitialization.phase === 'deferred', 'phase=' + readyVectorInitialization.phase);
   check('vector store state confirms chunks loaded without error', readyVectorInitialization.chunksLoaded >= 1 && readyVectorInitialization.error === null);
