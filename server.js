@@ -4264,7 +4264,7 @@ const server = http.createServer(async (req, res) => {
   }
   if (pathname === '/api/maintenance/archive-queue' && method === 'POST') {
     try {
-      const result = store.runArchiveQueueMaintenance({ executeExactDedupe: true });
+      const result = await store.runArchiveQueueMaintenanceAsync({ executeExactDedupe: true });
       store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'archive_queue_maintenance', ip: req.socket.remoteAddress, detail: JSON.stringify({ integrityOk: result.integrityOk, superseded: result.exactDuplicates.supersededCount, reviewCandidates: result.metadataReview.candidateCount }) });
       return sendJson(res, 200, { success: true, result });
     } catch (error) { return sendJson(res, 500, { error: error.message || 'Archive queue maintenance failed' }); }
@@ -4953,11 +4953,11 @@ function archiveTriggerSweep() {
 }
 
 let archiveQueueMaintenanceBusy = false;
-function runScheduledArchiveQueueMaintenance() {
+async function runScheduledArchiveQueueMaintenance() {
   if (archiveQueueMaintenanceBusy) return null;
   archiveQueueMaintenanceBusy = true;
   try {
-    const result = store.runArchiveQueueMaintenance({ executeExactDedupe: true });
+    const result = await store.runArchiveQueueMaintenanceAsync({ executeExactDedupe: true });
     const exact = result.exactDuplicates;
     console.log(`[AI Vault] archive queue maintenance: integrity=${result.integrityOk ? 'ok' : 'failed'} exact_superseded=${exact.supersededCount} metadata_review=${result.metadataReview.candidateCount}`);
     return result;
@@ -5044,7 +5044,7 @@ const listener = () => {
   console.log(`[AI Vault] embedder status: ${embedder.getStatus().status}`); // [P2-T1]
   console.log(`[AI Vault] vector backend: ${vectorStore.getStatus().backend} (chunks=${vectorStore.getStatus().chunkCount})`); // [P2-T1]
   maybeRunDailySync();
-  setTimeout(runScheduledArchiveQueueMaintenance, 10000);
+  setTimeout(runScheduledArchiveQueueMaintenance, 120000);
   setTimeout(() => { initializeVectorStore().catch(e => console.warn('[AI Vault] startup vector build failed:', e.message)); }, 0);
   setTimeout(async () => {
     try {

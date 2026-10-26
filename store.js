@@ -1625,50 +1625,91 @@ function dedupePendingProposals(dbInstance) {
   };
 }
 
-function refreshArchiveReviewCandidates(dbInstance) {
-  const conn = dbInstance || getDb();
-  const pending = conn.prepare("SELECT * FROM archive_queue WHERE status='pending' ORDER BY project_id, datetime(created_at) DESC").all()
-    .map(rowToArchiveProposal);
+function _prepareProposalsForReview(pending) {
   const byProject = new Map();
   for (const proposal of pending) {
     if (!proposal.projectId) continue;
     if (!byProject.has(proposal.projectId)) byProject.set(proposal.projectId, []);
-    byProject.get(proposal.projectId).push(proposal);
+    byProject.get(proposal.projectId).push({
+      raw: proposal,
+      fingerprint: calculateArchiveProposalFingerprint(proposal),
+      summaryNgrams: archiveMetadataNgrams(proposal.summary),
+      tags: new Set((proposal.suggestedTags || []).map(normalizeArchiveMetadataText).filter(Boolean)),
+      canonicalKind: canonicalizeArchiveProposalKind(proposal.kind)
+    });
   }
-  const candidates = [];
-  for (const [projectId, proposals] of byProject.entries()) {
-    for (let leftIndex = 0; leftIndex < proposals.length; leftIndex += 1) {
-      for (let rightIndex = leftIndex + 1; rightIndex < proposals.length; rightIndex += 1) {
-        const left = proposals[leftIndex];
-        const right = proposals[rightIndex];
-        if (calculateArchiveProposalFingerprint(left) === calculateArchiveProposalFingerprint(right)) continue;
-        const similarity = archiveProposalMetadataSimilarity(left, right);
-        if (similarity.summarySimilarity < 0.78 || similarity.score < 0.72) continue;
-        const [proposalAId, proposalBId] = [left.id, right.id].sort();
-        candidates.push({
-          id: `review-${crypto.createHash('sha256').update(`${projectId}|${proposalAId}|${proposalBId}`).digest('hex').slice(0, 24)}`,
-          projectId,
-          proposalAId,
-          proposalBId,
-          ...similarity,
-          reasons: ['仅比较摘要、类型和标签', `摘要相似度 ${Math.round(similarity.summarySimilarity * 100)}%`, `标签相似度 ${Math.round(similarity.tagSimilarity * 100)}%`, similarity.kindMatch ? '类型一致' : '类型不同']
-        });
+  const pairs = [];
+  for (const [projectId, prepList] of byProject.entries()) {
+    for (let leftIndex = 0; leftIndex < prepList.length; leftIndex += 1) {
+      for (let rightIndex = leftIndex + 1; rightIndex < prepList.length; rightIndex += 1) {
+        pairs.push({ projectId, left: prepList[leftIndex], right: prepList[rightIndex] });
       }
     }
   }
+  return { pairs, totalPending: pending.length };
+}
+
+function _evaluatePairSimilarity(projectId, left, right) {
+  if (left.fingerprint === right.fingerprint) return null;
+  const summarySimilarity = jaccardSimilarity(left.summaryNgrams, right.summaryNgrams);
+  const tagSimilarity = jaccardSimilarity(left.tags, right.tags);
+  const kindMatch = left.canonicalKind === right.canonicalKind ? 1 : 0;
+  const score = Number((summarySimilarity * 0.72 + tagSimilarity * 0.20 + kindMatch * 0.08).toFixed(4));
+  if (summarySimilarity < 0.78 || score < 0.72) return null;
+  const [proposalAId, proposalBId] = [left.raw.id, right.raw.id].sort();
+  return {
+    id: `review-${crypto.createHash("sha256").update(projectId + "|" + proposalAId + "|" + proposalBId).digest("hex").slice(0, 24)}`,
+    projectId,
+    proposalAId,
+    proposalBId,
+    summarySimilarity,
+    tagSimilarity,
+    kindMatch,
+    score,
+    reasons: ["仅比较摘要、类型和标签", `摘要相似度 ${Math.round(summarySimilarity * 100)}%`, `标签相似度 ${Math.round(tagSimilarity * 100)}%`, kindMatch ? "类型一致" : "类型不同"]
+  };
+}
+
+async function refreshArchiveReviewCandidatesAsync(dbInstance, options = {}) {
+  const conn = dbInstance || getDb();
+  const pending = conn.prepare("SELECT * FROM archive_queue WHERE status='pending' ORDER BY project_id, datetime(created_at) DESC").all()
+    .map(rowToArchiveProposal);
+  const { pairs, totalPending } = _prepareProposalsForReview(pending);
+
+  const sliceSize = Math.max(1, Math.min(Number(options.sliceSize) || 50, 50));
+  const candidates = [];
+  for (let i = 0; i < pairs.length; i += sliceSize) {
+    const slice = pairs.slice(i, i + sliceSize);
+    for (const { projectId, left, right } of slice) {
+      const candidate = _evaluatePairSimilarity(projectId, left, right);
+      if (candidate) candidates.push(candidate);
+    }
+    await new Promise(resolve => setImmediate(resolve));
+  }
+
   const now = new Date().toISOString();
   const upsert = conn.prepare(`INSERT INTO archive_review_candidates
     (id,project_id,proposal_a_id,proposal_b_id,summary_similarity,tag_similarity,kind_match,score,reasons_json,status,created_at,updated_at)
     VALUES (@id,@project_id,@proposal_a_id,@proposal_b_id,@summary_similarity,@tag_similarity,@kind_match,@score,@reasons_json,'pending',@created_at,@updated_at)
     ON CONFLICT(id) DO UPDATE SET summary_similarity=excluded.summary_similarity,tag_similarity=excluded.tag_similarity,kind_match=excluded.kind_match,score=excluded.score,reasons_json=excluded.reasons_json,status='pending',updated_at=excluded.updated_at,reviewed_at=NULL,review_resolution=NULL`);
-  const markStale = conn.prepare(`UPDATE archive_review_candidates SET status='stale',updated_at=?
-    WHERE status='pending' AND (
-      NOT EXISTS (SELECT 1 FROM archive_queue a WHERE a.id=archive_review_candidates.proposal_a_id AND a.status='pending') OR
-      NOT EXISTS (SELECT 1 FROM archive_queue b WHERE b.id=archive_review_candidates.proposal_b_id AND b.status='pending')
-    )`);
-  const tx = conn.transaction(() => {
-    markStale.run(now);
-    for (const candidate of candidates) {
+    const pendingSet = new Set(pending.map(p => p.id));
+  const existingPending = conn.prepare("SELECT id, proposal_a_id, proposal_b_id FROM archive_review_candidates WHERE status='pending'").all();
+  const staleIds = existingPending
+    .filter(c => !pendingSet.has(c.proposal_a_id) || !pendingSet.has(c.proposal_b_id))
+    .map(c => c.id);
+
+  if (staleIds.length > 0) {
+    for (let i = 0; i < staleIds.length; i += 50) {
+      const batch = staleIds.slice(i, i + 50);
+      const placeholders = batch.map(() => '?').join(',');
+      conn.prepare("UPDATE archive_review_candidates SET status='stale',updated_at=? WHERE id IN (" + placeholders + ")").run(now, ...batch);
+      if (i + 50 < staleIds.length) await new Promise(resolve => setImmediate(resolve));
+    }
+  }
+
+  // 缩短写事务：upsert 每批 <= 50 条独立小事务并让出
+  const batchUpsert = conn.transaction((batch) => {
+    for (const candidate of batch) {
       upsert.run({
         id: candidate.id, project_id: candidate.projectId, proposal_a_id: candidate.proposalAId, proposal_b_id: candidate.proposalBId,
         summary_similarity: candidate.summarySimilarity, tag_similarity: candidate.tagSimilarity, kind_match: candidate.kindMatch,
@@ -1676,8 +1717,65 @@ function refreshArchiveReviewCandidates(dbInstance) {
       });
     }
   });
-  tx();
-  return { scannedPending: pending.length, candidateCount: candidates.length };
+
+  const writeBatchSize = 50;
+  for (let i = 0; i < candidates.length; i += writeBatchSize) {
+    batchUpsert(candidates.slice(i, i + writeBatchSize));
+    await new Promise(resolve => setImmediate(resolve));
+  }
+
+  return { scannedPending: totalPending, candidateCount: candidates.length };
+}
+
+function refreshArchiveReviewCandidates(dbInstance, options = {}) {
+  if (options && options.async === true) {
+    return refreshArchiveReviewCandidatesAsync(dbInstance, options);
+  }
+  const conn = dbInstance || getDb();
+  const pending = conn.prepare("SELECT * FROM archive_queue WHERE status='pending' ORDER BY project_id, datetime(created_at) DESC").all()
+    .map(rowToArchiveProposal);
+  const { pairs, totalPending } = _prepareProposalsForReview(pending);
+
+  const candidates = [];
+  for (const { projectId, left, right } of pairs) {
+    const candidate = _evaluatePairSimilarity(projectId, left, right);
+    if (candidate) candidates.push(candidate);
+  }
+
+  const now = new Date().toISOString();
+  const upsert = conn.prepare(`INSERT INTO archive_review_candidates
+    (id,project_id,proposal_a_id,proposal_b_id,summary_similarity,tag_similarity,kind_match,score,reasons_json,status,created_at,updated_at)
+    VALUES (@id,@project_id,@proposal_a_id,@proposal_b_id,@summary_similarity,@tag_similarity,@kind_match,@score,@reasons_json,'pending',@created_at,@updated_at)
+    ON CONFLICT(id) DO UPDATE SET summary_similarity=excluded.summary_similarity,tag_similarity=excluded.tag_similarity,kind_match=excluded.kind_match,score=excluded.score,reasons_json=excluded.reasons_json,status='pending',updated_at=excluded.updated_at,reviewed_at=NULL,review_resolution=NULL`);
+    const pendingSet = new Set(pending.map(p => p.id));
+  const existingPending = conn.prepare("SELECT id, proposal_a_id, proposal_b_id FROM archive_review_candidates WHERE status='pending'").all();
+  const staleIds = existingPending
+    .filter(c => !pendingSet.has(c.proposal_a_id) || !pendingSet.has(c.proposal_b_id))
+    .map(c => c.id);
+
+  if (staleIds.length > 0) {
+    for (let i = 0; i < staleIds.length; i += 50) {
+      const batch = staleIds.slice(i, i + 50);
+      const placeholders = batch.map(() => '?').join(',');
+      conn.prepare("UPDATE archive_review_candidates SET status='stale',updated_at=? WHERE id IN (" + placeholders + ")").run(now, ...batch);
+    }
+  }
+
+  const batchUpsert = conn.transaction((batch) => {
+    for (const candidate of batch) {
+      upsert.run({
+        id: candidate.id, project_id: candidate.projectId, proposal_a_id: candidate.proposalAId, proposal_b_id: candidate.proposalBId,
+        summary_similarity: candidate.summarySimilarity, tag_similarity: candidate.tagSimilarity, kind_match: candidate.kindMatch,
+        score: candidate.score, reasons_json: stringifyJson(candidate.reasons), created_at: now, updated_at: now
+      });
+    }
+  });
+
+  for (let i = 0; i < candidates.length; i += 50) {
+    batchUpsert(candidates.slice(i, i + 50));
+  }
+
+  return { scannedPending: totalPending, candidateCount: candidates.length };
 }
 
 function listArchiveReviewCandidates(projectId, limit = 100) {
@@ -1804,7 +1902,7 @@ function resolveArchiveReviewCandidatesByRecommendation(projectId, candidateIds 
   return tx.immediate();
 }
 
-function runArchiveQueueMaintenance(options = {}) {
+async function runArchiveQueueMaintenanceAsync(options = {}) {
   const conn = options.dbInstance || getDb();
   const integrityRows = conn.prepare(options.fullIntegrityCheck ? 'PRAGMA integrity_check' : 'PRAGMA quick_check(archive_queue)').all();
   const integrityOk = integrityRows.length === 1 && String(Object.values(integrityRows[0])[0] || '').toLowerCase() === 'ok';
@@ -1817,7 +1915,9 @@ function runArchiveQueueMaintenance(options = {}) {
   if (integrityOk && options.executeExactDedupe !== false && (dedupe.totalSuperseded > 0 || missingFingerprints > 0 || !indexPresent)) {
     cleanup = { executed: true, ...dedupe.execute() };
   }
-  const candidates = integrityOk ? refreshArchiveReviewCandidates(conn) : { scannedPending: dedupe.totalPending, candidateCount: 0, skipped: 'integrity_check_failed' };
+  const candidates = integrityOk
+    ? await refreshArchiveReviewCandidatesAsync(conn, options)
+    : { scannedPending: dedupe.totalPending, candidateCount: 0, skipped: 'integrity_check_failed' };
   return {
     checkedAt: new Date().toISOString(), integrityOk, integrityMessages: integrityRows.map(row => String(Object.values(row)[0] || '')),
     indexPresent: indexPresent || cleanup.executed, invalidStatuses, missingFingerprints, orphanedSuperseded,
@@ -1825,7 +1925,32 @@ function runArchiveQueueMaintenance(options = {}) {
     metadataReview: candidates
   };
 }
-// [P1-T4-fix] save_memory 成功后清理对应项目的 pending 自动建议（仅清自动来源，不动人工建议）
+
+function runArchiveQueueMaintenance(options = {}) {
+  if (options && options.async === true) {
+    return runArchiveQueueMaintenanceAsync(options);
+  }
+  const conn = options.dbInstance || getDb();
+  const integrityRows = conn.prepare(options.fullIntegrityCheck ? 'PRAGMA integrity_check' : 'PRAGMA quick_check(archive_queue)').all();
+  const integrityOk = integrityRows.length === 1 && String(Object.values(integrityRows[0])[0] || '').toLowerCase() === 'ok';
+  const indexPresent = Boolean(conn.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_archive_queue_pending_fingerprint'").get());
+  const invalidStatuses = conn.prepare("SELECT COUNT(*) AS count FROM archive_queue WHERE status NOT IN ('pending','accepted','rejected','superseded') OR status IS NULL").get().count;
+  const missingFingerprints = conn.prepare("SELECT COUNT(*) AS count FROM archive_queue WHERE status='pending' AND (fingerprint IS NULL OR fingerprint='')").get().count;
+  const orphanedSuperseded = conn.prepare("SELECT COUNT(*) AS count FROM archive_queue s WHERE s.status='superseded' AND s.superseded_by IS NOT NULL AND NOT EXISTS (SELECT 1 FROM archive_queue retained WHERE retained.id=s.superseded_by)").get().count;
+  const dedupe = dedupePendingProposals(conn);
+  let cleanup = { executed: false, supersededCount: 0 };
+  if (integrityOk && options.executeExactDedupe !== false && (dedupe.totalSuperseded > 0 || missingFingerprints > 0 || !indexPresent)) {
+    cleanup = { executed: true, ...dedupe.execute() };
+  }
+  const candidates = integrityOk ? refreshArchiveReviewCandidates(conn, options) : { scannedPending: dedupe.totalPending, candidateCount: 0, skipped: 'integrity_check_failed' };
+  return {
+    checkedAt: new Date().toISOString(), integrityOk, integrityMessages: integrityRows.map(row => String(Object.values(row)[0] || '')),
+    indexPresent: indexPresent || cleanup.executed, invalidStatuses, missingFingerprints, orphanedSuperseded,
+    exactDuplicates: { groups: dedupe.duplicateGroupsCount, candidates: dedupe.totalSuperseded, ...cleanup },
+    metadataReview: candidates
+  };
+}
+
 function clearPendingAutoProposals(projectId) {
   return getDb().prepare("DELETE FROM archive_queue WHERE status='pending' AND project_id=? AND source LIKE 'auto-%'").run(projectId).changes;
 }
@@ -3144,7 +3269,7 @@ module.exports = {
   listChunks, listChunksBatch, listNoteIdsWithChunks, saveChunkEmbedding, saveChunkEmbeddingVec, listVectorSyncFailures, checkVectorConsistency, searchVecKnn, deleteChunkEmbeddings, replaceChunks, getFirstChunkHashes,
   loadArchiveProposals, getArchiveProposal, updateArchiveProposalProject, getArchiveProposalByFingerprint, createArchiveProposal, saveArchiveProposal, saveArchiveProposals, deleteArchiveProposal, acceptArchiveProposal, acceptArchiveProposalWithNote,
   createArchiveProposalIfAbsent, createOrReuseArchiveProposal, calculateArchiveProposalFingerprint, canonicalizeArchiveProposalKind, archiveProposalMetadataSimilarity, dedupePendingProposals,
-  refreshArchiveReviewCandidates, listArchiveReviewCandidates, resolveArchiveReviewCandidate, resolveArchiveReviewCandidateByKeeping, resolveArchiveReviewCandidatesByRecommendation, estimateArchiveProposalContextTokens, runArchiveQueueMaintenance, clearPendingAutoProposals,
+  refreshArchiveReviewCandidates, refreshArchiveReviewCandidatesAsync, runArchiveQueueMaintenanceAsync, listArchiveReviewCandidates, resolveArchiveReviewCandidate, resolveArchiveReviewCandidateByKeeping, resolveArchiveReviewCandidatesByRecommendation, estimateArchiveProposalContextTokens, runArchiveQueueMaintenance, clearPendingAutoProposals,
   enqueueJob, claimJob, completeJob, failJob, recoverStaleJobs, listJobs, deleteEntityLinksForNote,
   loadMcpEvents, saveMcpEvents, recordMcpEvent,
   loadSyncState, saveSyncState, getSyncConfig, saveSyncConfig,
