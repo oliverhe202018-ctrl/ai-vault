@@ -330,14 +330,14 @@ let lastNoteMutationTime = 0;
 
 function trackSaveStart() {
   activeSavesCount++;
+  console.log('[AI Vault] save started at: ' + new Date().toISOString());
 }
 function trackSaveEnd() {
   activeSavesCount = Math.max(0, activeSavesCount - 1);
   lastNoteMutationTime = Date.now();
+  console.log('[AI Vault] save ended at: ' + new Date().toISOString());
 }
 
-// [C26-A3] 活动笔记谓词：供扫描器 SQL 与 JS 运行时共用同一个判断规则
-// 包含非空 id、未失效（valid_until / expires_at 未到期）、未被取代（supersedes_id 为空）、未被归并（merged_to 为空）
 const NOTE_ACTIVE_SQL_PREDICATE = `trim(COALESCE(n.id,'')) <> ''
   AND (n.valid_until IS NULL OR n.valid_until > ?)
   AND (n.supersedes_id IS NULL OR n.supersedes_id = '')
@@ -4968,11 +4968,13 @@ let archiveQueueMaintenanceBusy = false;
 async function runScheduledArchiveQueueMaintenance() {
   if (archiveQueueMaintenanceBusy) return null;
   archiveQueueMaintenanceBusy = true;
+  const startIso = new Date().toISOString();
+  console.log('[AI Vault] archive queue maintenance started at: ' + startIso);
   try {
     const result = await store.runArchiveQueueMaintenanceAsync({ executeExactDedupe: true });
     const exact = result.exactDuplicates;
-    console.log(`[AI Vault] archive queue maintenance: integrity=${result.integrityOk ? 'ok' : 'failed'} exact_superseded=${exact.supersededCount} metadata_review=${result.metadataReview.candidateCount}`);
-    return result;
+    const endIso = new Date().toISOString();
+    console.log('[AI Vault] archive queue maintenance finished at: ' + endIso + ' (integrity=' + (result.integrityOk ? 'ok' : 'failed') + ' exact_superseded=' + exact.supersededCount + ' metadata_review=' + result.metadataReview.candidateCount + ')');    return result;
   } catch (error) {
     console.warn('[AI Vault] archive queue maintenance failed:', error.message);
     return null;
