@@ -256,6 +256,7 @@ function migrateSchema(conn = getDb()) {
       inferred_confidence TEXT,
       inferred_reason TEXT
     );
+    CREATE INDEX IF NOT EXISTS idx_archive_queue_project_status ON archive_queue(project_id, status);
     -- 归档草稿的近似重复候选。仅保存元数据相似度与引用，不保存/修改记忆正文。
     CREATE TABLE IF NOT EXISTS archive_review_candidates (
       id TEXT PRIMARY KEY,
@@ -453,6 +454,10 @@ function migrateSchema(conn = getDb()) {
   // [project-isolation Phase A] chunks 增量扩展：加冗余 project_id、事务回填、强校验、索引与一致性触发器。
   const chunkCols = conn.prepare('PRAGMA table_info(chunks)').all().map(c => c.name);
   if (!chunkCols.includes('project_id')) execWithRetry('ALTER TABLE chunks ADD COLUMN project_id TEXT', 'chunks.project_id');
+  execWithRetry('CREATE INDEX IF NOT EXISTS idx_chunks_project ON chunks(project_id)', 'idx_chunks_project');
+  execWithRetry('CREATE INDEX IF NOT EXISTS idx_archive_queue_project_status ON archive_queue(project_id, status)', 'idx_archive_queue_project_status');
+  const needsChunksProjectBackfill = conn.prepare("SELECT 1 FROM chunks WHERE project_id IS NULL OR TRIM(project_id) = '' LIMIT 1").get();
+  if (needsChunksProjectBackfill) {
   const backfillChunksProject = conn.transaction(() => {
     conn.prepare(`
       UPDATE chunks
@@ -474,7 +479,7 @@ function migrateSchema(conn = getDb()) {
   });
   // [FIX] 使用 execWithRetry 包裹 backfillChunksProject，防止 SQLITE_BUSY 导致启动崩溃
   execWithRetry(() => backfillChunksProject.immediate(), 'backfillChunksProject');
-  execWithRetry('CREATE INDEX IF NOT EXISTS idx_chunks_project ON chunks(project_id)', 'idx_chunks_project');
+  }
   execWithRetry(`
     CREATE TRIGGER IF NOT EXISTS trg_chunks_project_insert
     BEFORE INSERT ON chunks

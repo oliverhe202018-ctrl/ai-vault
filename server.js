@@ -4441,7 +4441,13 @@ const server = http.createServer(async (req, res) => {
       if (cachedIncrementalIndex) cachedIncrementalIndex.updateNote(note, 'upsert');
       scheduleVectorAndLinksUpdate(data, note.id);
       recordSaveMemoryEvent(note.id, note.title, projectId);
-      store.clearPendingAutoProposals(projectId);
+      setImmediate(() => {
+        try {
+          store.clearPendingAutoProposals(projectId);
+        } catch (err) {
+          console.warn('[AI Vault] clearPendingAutoProposals background error (' + projectId + '):', err.message);
+        }
+      });
       store.enqueueJob('entity-extract', { noteId: note.id }, { dedupeKey: note.id });
       store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'note_import', resource_id: note.id, ip: req.socket.remoteAddress, detail: `project=${projectId}` });
       return sendJson(res, 201, { success: true, note, mode: contentType.toLowerCase().startsWith('multipart/form-data') ? 'file' : 'text' });
@@ -4625,7 +4631,13 @@ const server = http.createServer(async (req, res) => {
       if (cachedIncrementalIndex) cachedIncrementalIndex.updateNote(note, 'upsert');
       scheduleVectorAndLinksUpdate(data, note.id);
       recordSaveMemoryEvent(note.id, note.title, projectId); // [P1-T4-fix] save_memory 成功后刷新触发条件（不新建 proposal）
-      store.clearPendingAutoProposals(projectId);            // [P1-T4-fix] 清理本项目 pending 自动建议
+      setImmediate(() => {
+        try {
+          store.clearPendingAutoProposals(projectId);
+        } catch (err) {
+          console.warn('[AI Vault] clearPendingAutoProposals background error (' + projectId + '):', err.message);
+        }
+      });            // [P1-T4-fix] 清理本项目 pending 自动建议
       store.enqueueJob('entity-extract', { noteId: note.id }, { dedupeKey: note.id }); // [P2-T5-fix] 低风险队列闭环证明（幂等入队）
       store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'note_create', resource_id: note.id, ip: req.socket.remoteAddress }); // [P3-T2]
       // [P2] permanent 笔记写入时检查相似度
