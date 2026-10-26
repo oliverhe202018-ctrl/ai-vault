@@ -76,3 +76,6 @@ bridge-config.json
 # Benchmark CSVs
 benchmark_c*_csvs/
 tmp-scratch/
+
+# CodeGraph local index
+.codegraph/
