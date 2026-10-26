@@ -10,6 +10,7 @@
     /^node_modules$/i,
     /^\.git$/i,
     /^\.cache$/i,
+    /^\.codegraph$/i,
     /^\.npm$/i,
     /^\.ssh$/i,
     /^dist$/i,
