@@ -3676,7 +3676,7 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
-      if (accepted.length) scheduleVectorAndLinksUpdate(loadData());
+      if (accepted.length) scheduleVectorAndLinksUpdate(loadData(), accepted.map(a => a.note.id));
       return sendJson(res, 200, {
         success: failed.length === 0,
         acceptedProposalIds: accepted.map(item => item.proposalId),
@@ -3713,7 +3713,7 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 409, { success: false, error: 'Proposal is not pending' });
       }
       recordSaveMemoryEvent(note.id, note.title, note.projectId);
-      scheduleVectorAndLinksUpdate(loadData());
+      scheduleVectorAndLinksUpdate(loadData(), [note.id]);
       store.recordUsageEvent({ eventType: 'archive', source: '/api/archive/proposals/accept', projectId: note.projectId, noteId: note.id, success: 1, durationMs: Date.now() - t0, resultCount: 1 });
       store.writeAudit({
         tokenId: authInfo?.id,
