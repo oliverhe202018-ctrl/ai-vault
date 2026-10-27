@@ -4900,7 +4900,11 @@ async function maybeTriggerArchiveProposal() {
   const sessionSummary = recentQueries.join('\n');
   const data = loadData();
   const settings = modelSettings(data);
-  const projectId = resolveProjectId(lastRetrieve.projectId) || (lastRetrieve.projectId === 'personal-vault' ? 'personal-vault' : null);
+  const rawCandidate = String(lastRetrieve.projectId || '').trim();
+  let projectId = 'personal-vault';
+  if (rawCandidate && rawCandidate !== 'personal-vault') {
+    try { projectId = resolveProjectId(data, rawCandidate); } catch { projectId = rawCandidate; }
+  }
   let proposal = { id: `prop-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`, source: idleTriggered ? 'idle' : 'no-save', triggerEvent: lastAny.tool, projectId, queries: recentQueries, createdAt: new Date().toISOString(), status: 'pending' };
   if (settings.activeConnectionId) {
     try {
@@ -4937,8 +4941,21 @@ async function maybeTriggerArchiveProposal() {
 // [P1-T4-fix] 仅由 60s 空闲巡检调用；触发条件可配置；fingerprint 稳定计算，由 SQLite 唯一索引 + 事务保证去重；只写 pending 建议。
 function archiveTriggerCheck(projectId) {
   if (!ARCHIVE_TRIGGER_ENABLED) return;
-  const pid = resolveProjectId(projectId) || (projectId === 'personal-vault' ? 'personal-vault' : null);
-  const events = loadMcpEvents().filter(e => (resolveProjectId(e.projectId) || (e.projectId === 'personal-vault' ? 'personal-vault' : null)) === pid);
+  const rawId = String(projectId || '').trim();
+  if (!rawId) return; // 空 project_id 巡检静默跳过，不再报错
+  let pid = 'personal-vault';
+  if (rawId !== 'personal-vault') {
+    try {
+      const data = loadData();
+      pid = resolveProjectId(data, rawId);
+    } catch {
+      pid = rawId;
+    }
+  }
+  const events = loadMcpEvents().filter(e => {
+    const ep = String(e.projectId || '').trim();
+    return (ep || 'personal-vault') === pid || ep === rawId;
+  });
   const retrieveEvents = events.filter(e => e.tool === 'retrieve_evidence');
   if (retrieveEvents.length === 0) return;
   if (!retrieveEvents.some(e => e.found)) return; // 条件 1：近期存在命中检索
@@ -4965,10 +4982,19 @@ function archiveTriggerCheck(projectId) {
 
 // [P1-T4-fix] 60s 空闲巡检入口：对近期有检索活动的项目逐一执行兜底检查
 function archiveTriggerSweep() {
-  const projectIds = [...new Set(loadMcpEvents()
+  const events = loadMcpEvents();
+  const projectIds = [...new Set(events
     .filter(e => e.tool === 'retrieve_evidence')
-    .map(e => e.projectId || 'personal-vault'))];
-  projectIds.forEach(id => archiveTriggerCheck(id));
+    .map(e => String(e.projectId || '').trim())
+    .filter(Boolean))];
+  if (projectIds.length === 0) return;
+  projectIds.forEach(id => {
+    try {
+      archiveTriggerCheck(id);
+    } catch (err) {
+      console.warn("[AI Vault] archiveTriggerCheck skipped for \"" + id + "\":", err.message);
+    }
+  });
 }
 
 let archiveQueueMaintenanceBusy = false;
