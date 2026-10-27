@@ -2160,7 +2160,7 @@ function revokeToken(id) {
 function writeAudit(entry) {
   getDb().prepare('INSERT INTO audit_log (timestamp,token_id,token_name,action,resource_id,ip,detail) VALUES (?,?,?,?,?,?,?)')
     .run(entry.timestamp || new Date().toISOString(), entry.tokenId || null, entry.tokenName || null,
-         entry.action, entry.resourceId || null, entry.ip || null, entry.detail || null);
+         entry.action, entry.resourceId || entry.resource_id || null, entry.ip || null, entry.detail || entry.details || null);
 }
 function listAudit(limit = 100, offset = 0) {
   return getDb().prepare('SELECT * FROM audit_log ORDER BY id DESC LIMIT ? OFFSET ?').all(limit, offset)
