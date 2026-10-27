@@ -2,11 +2,16 @@
 
 ## 核心原则
 
-1. **检索优先**：回答项目相关问题前，**必须**先调用 `retrieve_evidence` 检索 AI Vault
-2. **证据引用**：只引用 Vault 返回的证据，不要编造不存在的内容
-3. **置信度阈值**：当 `found=false` 或 `confidence < 0.35` 时，明确说"Vault 中没有相关资料"
-4. **显式项目参数**：调用 `search_vault`、`retrieve_evidence`、`get_context_pack`、`save_memory`、`propose_archive` 时，必须显式传入 `project_id="<当前项目ID>"`；统一使用 snake_case 参数名
-5. **VPS/远程主机权威来源**：需要连接、部署或扫描 VPS 时，必须先读取当前实例的 `vault-remote-hosts.json`（systemd 部署则为 `AI_VAULT_DATA_DIR/vault-remote-hosts.json`）。该文件是 SSH 目标、显示名称及允许扫描根路径的唯一真实来源；不得猜测地址、不得依赖旧会话内容、也不得重复向用户索要文件中已有的信息。
+1. **检索优先**：回答项目相关问题前，**必须**首先使用全局加固 CLI 检索 AI Vault：
+   `node C:\Users\a2515\.codex\tools\vault-save\vault-save.js retrieve --project "<当前项目ID>" --query "<查询关键字>"`
+   或获取完整上下文：
+   `node C:\Users\a2515\.codex\tools\vault-save\vault-save.js context --project "<当前项目ID>" --task "<任务描述>"`
+2. **CLI 优先于 MCP**：当前执行环境下 MCP 跨进程调用极不稳定（近 7 天 249 次失败、0 次成功），**严禁先试 MCP 工具**，统一以 CLI 作为第一入口。**MCP 恢复前不改变此规则，恢复后由我另行通知修订**。
+3. **废弃本地库检索脚本**：严禁调用或编写读取本地库的检索脚本（如 `retrieve_vault.py` 等），检索通道唯一收拢至上述 CLI `retrieve` / `context`。
+4. **证据引用**：只引用 Vault 返回的证据，不要编造不存在的内容。
+5. **置信度阈值**：当 `found=false` 或 `confidence < 0.35` 时，明确说"Vault 中没有相关资料"。
+6. **统一使用全局 CLI 归档与检索**：写入统一使用 CLI `save`，读取统一使用 CLI `retrieve` / `context`。**严禁直接打开本地 `vault.db` 写入，严禁修改其只读属性，严禁自行编写临时脚本绕过**。
+7. **VPS/远程主机权威来源**：需要连接、部署或扫描 VPS 时，必须先读取当前实例的 `vault-remote-hosts.json`（systemd 部署则为 `AI_VAULT_DATA_DIR/vault-remote-hosts.json`）。该文件是 SSH 目标、显示名称及允许扫描根路径的唯一真实来源；不得猜测地址、不得依赖旧会话内容、也不得重复向用户索要文件中已有的信息。
 
 ## 数据库写入完整性规则
 
@@ -30,19 +35,15 @@
 
 当本次会话产生了以下任何一类内容时，**必须**调用归档工具：
 
-| 内容类型 | 调用工具 | 参数说明 |
-|---------|---------|---------|
-| 重要决策 | `save_memory` | `kind="决策"`, 包含结论和选择原因 |
-| SOP/流程 | `save_memory` | `kind="SOP"`, 包含步骤和验收标准 |
-| 项目背景 | `save_memory` | `kind="项目背景"`, 包含目标、约束、状态 |
-| 研究发现 | `save_memory` | `kind="研究"`, 包含证据和结论 |
-| 通用知识 | `save_memory` | `kind="知识"`, 包含核心结论和适用条件 |
+| 内容类型 | 归档入口 | 参数说明与命令示例 |
+|---------|---------|-------------------|
+| 所有分类 (决策/SOP/项目背景/研究/知识) | 全局 CLI `save` | `node C:\Users\a2515\.codex\tools\vault-save\vault-save.js save --project <当前项目ID> --title "<标题>" --kind <决策|SOP|项目背景|研究|知识> --category "<分类>" --file "<草稿文件路径>"` |
 
 ### 归档检查流程
 
-1. **任务收尾时**：调用 `get_archive_queue` 检查是否有待整理的笔记
-2. **产生新结论时**：调用 `save_memory` 直接保存（用户已确认）
-3. **不确定是否值得保存时**：调用 `propose_archive` 提交草稿，待用户在 UI 中确认
+1. **任务收尾时**：检查是否产生新结论/决策/SOP/踩坑点，提取结构化 Markdown 草稿文件。
+2. **产生新结论时**：调用全局 CLI `save` 命令行执行归档与回读校验。
+3. **归档成功判定**：只有 CLI 回读校验通过且返回 `SAVED: <线上NoteID>` 时，方可在最终汇报中记录“已归档至线上 AI Vault（Note ID: <线上ID>）”；严禁在汇报中声明“已归档至本地 vault.db”。若 CLI 失败，严禁编写临时脚本直连本地库，严禁修改本地库只读属性。
 
 ### 归档内容要求
 
@@ -52,12 +53,12 @@
 
 ## 工具调用时机
 
-| 场景 | 工具 | 示例提示词 |
-|------|------|-----------|
-| 开始任务 | `retrieve_evidence` | `{"project_id":"<当前项目ID>","query":"之前关于 X 的决策"}` |
-| 任务结束 | `save_memory` | `{"project_id":"<当前项目ID>","title":"...","kind":"决策","content":"..."}` |
-| 不确定 | `propose_archive` | `{"project_id":"<当前项目ID>","title":"...","summary":"..."}` |
-| 检查待办 | `get_archive_queue` | `{"project_id":"<当前项目ID>"}` |
+| 场景 | 推荐操作 | 命令示例 |
+|------|---------|---------|
+| 开始任务 | CLI 检索 | `node C:\Users\a2515\.codex\tools\vault-save\vault-save.js retrieve --project "<当前项目ID>" --query "关于 X 的决策"` |
+| 获取上下文 | CLI 上下文包 | `node C:\Users\a2515\.codex\tools\vault-save\vault-save.js context --project "<当前项目ID>" --task "<任务描述>"` |
+| 任务收尾 | CLI 归档 | `node C:\Users\a2515\.codex\tools\vault-save\vault-save.js save --project "<当前项目ID>" --title "..." --kind "决策" --category "..." --file "draft.md"` |
+| 环境自检 | CLI 自检 | `node C:\Users\a2515\.codex\tools\vault-save\vault-save.js selfcheck` |
 
 ## WRAP-UP GATE（强制归档检查点）
 
