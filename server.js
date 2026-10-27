@@ -118,6 +118,46 @@ const BIND_HOST = process.env.AI_VAULT_HOST || (USE_TLS ? '0.0.0.0' : '127.0.0.1
 // [P3-T2] 限流：每 token 每 IP 60 req/min 滑动窗口
 const RATE_LIMIT_PER_MIN = 60;
 const rateLimitMap = new Map(); // key: ${tokenId}: → [timestamps]
+
+// [P1-LOG] 错误日志限流工具：折叠高频同类警告/错误，避免高频刷屏
+const LOG_RATE_LIMIT_MS = 60 * 1000;
+const logRateLimitMap = new Map(); // key -> { lastTime, suppressed }
+
+function rateLimitedWarn(key, message, intervalMs = LOG_RATE_LIMIT_MS) {
+  const now = Date.now();
+  const entry = logRateLimitMap.get(key) || { lastTime: 0, suppressed: 0 };
+  if (now - entry.lastTime >= intervalMs) {
+    const suppressedSuffix = entry.suppressed > 0 ? ` (已折叠过去 ${(intervalMs / 1000).toFixed(0)} 秒内 ${entry.suppressed} 条同类警告)` : "";
+    console.warn(`${message}${suppressedSuffix}`);
+    entry.lastTime = now;
+    entry.suppressed = 0;
+    logRateLimitMap.set(key, entry);
+    return true;
+  }
+  entry.suppressed++;
+  logRateLimitMap.set(key, entry);
+  return false;
+}
+
+function rateLimitedError(key, message, intervalMs = LOG_RATE_LIMIT_MS) {
+  const now = Date.now();
+  const entry = logRateLimitMap.get(key) || { lastTime: 0, suppressed: 0 };
+  if (now - entry.lastTime >= intervalMs) {
+    const suppressedSuffix = entry.suppressed > 0 ? ` (已折叠过去 ${(intervalMs / 1000).toFixed(0)} 秒内 ${entry.suppressed} 条同类错误)` : "";
+    console.error(`${message}${suppressedSuffix}`);
+    entry.lastTime = now;
+    entry.suppressed = 0;
+    logRateLimitMap.set(key, entry);
+    return true;
+  }
+  entry.suppressed++;
+  logRateLimitMap.set(key, entry);
+  return false;
+}
+
+function resetLogRateLimitState() {
+  logRateLimitMap.clear();
+}
 // [P0-Bridge-Security] Bridge Push 纵深防御限流：每 Token/IP 默认 60 请求/分钟，累计上限 100MB/分钟
 const BRIDGE_PUSH_RATE_LIMIT_PER_MIN = parseInt(process.env.BRIDGE_PUSH_RATE_LIMIT_PER_MIN, 10) || 60;
 const BRIDGE_PUSH_MAX_BYTES_PER_MIN = parseInt(process.env.BRIDGE_PUSH_MAX_BYTES_PER_MIN, 10) || (100 * 1024 * 1024);
@@ -5117,14 +5157,14 @@ if (USE_TLS) {
 setInterval(maybeRunDailySync, 30 * 60 * 1000).unref();
 setInterval(runScheduledArchiveQueueMaintenance, ARCHIVE_QUEUE_AUDIT_INTERVAL_MS).unref();
 // [P2-T5] 归档 Hook 每 30 秒检测一次会话收尾信号
-setInterval(() => { maybeTriggerArchiveProposal().catch(e => console.warn('[AI Vault] archive hook failed:', e.message)); }, ARCHIVE_HOOK_INTERVAL_MS).unref();
+setInterval(() => { maybeTriggerArchiveProposal().catch(e => rateLimitedWarn('archive_hook_failed', '[AI Vault] archive hook failed: ' + e.message)); }, ARCHIVE_HOOK_INTERVAL_MS).unref();
 // [P1-T4-fix] 60s 空闲巡检：archiveTriggerCheck 的唯一自动入口；ENABLED=false 时不启动
 if (ARCHIVE_TRIGGER_ENABLED) {
-  setInterval(() => { try { archiveTriggerSweep(); } catch (e) { console.warn('[AI Vault] archive trigger sweep failed:', e.message); } }, ARCHIVE_TRIGGER_SWEEP_MS).unref();
+  setInterval(() => { try { archiveTriggerSweep(); } catch (e) { rateLimitedWarn('archive_sweep_failed', '[AI Vault] archive trigger sweep failed: ' + e.message); } }, ARCHIVE_TRIGGER_SWEEP_MS).unref();
 }
 // [P2-T5-fix] jobs worker 启动：先回收一次超时 running job，再 5s 轮询（unref，不阻碍进程退出）
 store.recoverStaleJobs();
-setInterval(() => { jobWorkerTick().catch(e => console.warn('[AI Vault] job worker failed:', e.message)); }, 5000).unref();
+setInterval(() => { jobWorkerTick().catch(e => rateLimitedWarn('job_worker_failed', '[AI Vault] job worker failed: ' + e.message)); }, 5000).unref();
 
 // ── [P0-4] 每日自检：体量增速 / 同名簇重复率 / pending 积压三项告警（只读查询，结果写审计）──
 const ALERT_MAX_DAILY_NOTES = Number(process.env.AI_VAULT_ALERT_MAX_DAILY_NOTES) || 300;
@@ -5237,5 +5277,8 @@ module.exports = {
   trackSaveStart,
   trackSaveEnd,
   setLastNoteMutationTime: (ts) => { lastNoteMutationTime = ts; },
+  rateLimitedWarn,
+  rateLimitedError,
+  resetLogRateLimitState,
   ensureVaultIndex
 };
