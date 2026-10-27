@@ -107,6 +107,7 @@ const ARCHIVE_MAX_NOTES = ARCHIVE_FILTER_CONFIG.maxNotes;
 // deliberately independent from curation: only ARCHIVE_MAX_NOTES selects notes.
 // Keep the content cap below the parser cap to allow for JSON framing overhead.
 const ARCHIVE_MAX_CLIENT_REQUEST_BYTES = 32 * 1024 * 1024;
+const DEFAULT_MAX_BODY_BYTES = (Number(process.env.AI_VAULT_MAX_BODY_BYTES) > 0) ? Number(process.env.AI_VAULT_MAX_BODY_BYTES) : 32 * 1024 * 1024;
 const ARCHIVE_MAX_CLIENT_UPLOAD_BYTES = 24 * 1024 * 1024;
 // [P3-T2] TLS 配置：环境变量指向证书；未配置时保持 HTTP 绑 127.0.0.1，配置后可绑 0.0.0.0
 const TLS_CERT = process.env.AI_VAULT_TLS_CERT || '';
@@ -2791,9 +2792,9 @@ function buildSystemOverview(data, projectId) {
   };
 }
 
-function parseJsonBody(req, maxBytes = 8 * 1024 * 1024, options = {}) {
+function parseJsonBody(req, maxBytes = DEFAULT_MAX_BODY_BYTES, options = {}) {
   return new Promise((resolve, reject) => {
-    let body = '';
+    const chunks = [];
     let total = 0;
     let settled = false;
     let firstChunkAt = null;
@@ -2831,30 +2832,36 @@ function parseJsonBody(req, maxBytes = 8 * 1024 * 1024, options = {}) {
       if (firstChunkAt === null) firstChunkAt = Date.now();
       total += chunk.length;
       if (total > maxBytes) {
-        const err = new Error('请求体过大');
+        req.pause();
+        const err = new Error(`Payload Too Large: 请求体大小超过上限 (${maxBytes} bytes)`);
         err.statusCode = 413;
         fail(err);
-        req.destroy();
         return;
       }
-      body += chunk;
+      chunks.push(chunk);
     });
     stream.on('end', () => {
       if (settled) return;
-      if (!body) return complete({});
-      try { complete(JSON.parse(body)); } catch { fail(new Error('Invalid JSON')); }
+      if (chunks.length === 0) return complete({});
+      try {
+        const rawBuffer = Buffer.concat(chunks, total);
+        const decoded = rawBuffer.toString('utf8');
+        complete(JSON.parse(decoded));
+      } catch {
+        fail(new Error('Invalid JSON'));
+      }
     });
     req.on('aborted', () => fail(new Error('请求体上传提前中断')));
     req.on('error', fail);
   });
 }
-function parseRawBody(req, maxBytes = 8 * 1024 * 1024) {
+function parseRawBody(req, maxBytes = DEFAULT_MAX_BODY_BYTES) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
     req.on('data', chunk => {
       total += chunk.length;
-      if (total > maxBytes) { reject(new Error('Request body is too large')); req.destroy(); return; }
+      if (total > maxBytes) { req.pause(); const err = new Error(`Payload Too Large: 请求体超过大小上限 (${maxBytes} bytes)`); err.statusCode = 413; reject(err); return; }
       chunks.push(chunk);
     });
     req.on('end', () => resolve(Buffer.concat(chunks)));
@@ -4451,7 +4458,7 @@ const server = http.createServer(async (req, res) => {
       store.enqueueJob('entity-extract', { noteId: note.id }, { dedupeKey: note.id });
       store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'note_import', resource_id: note.id, ip: req.socket.remoteAddress, detail: `project=${projectId}` });
       return sendJson(res, 201, { success: true, note, mode: contentType.toLowerCase().startsWith('multipart/form-data') ? 'file' : 'text' });
-    } catch (error) { return sendJson(res, 400, { error: error.message || 'Import failed' }); }
+    } catch (error) { const status = error.statusCode || error.status || 400; return sendJson(res, status, { error: error.message || 'Import failed' }); }
     finally { trackSaveEnd(); }
   }
   if (pathname === '/api/notes/batch' && method === 'POST') {
@@ -4483,7 +4490,7 @@ const server = http.createServer(async (req, res) => {
       store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'note_batch', ip: req.socket.remoteAddress, detail: `imported=${imported.length} skipped=${skipped.length}` });
       if (!imported.length && skipped.length) return sendJson(res, 200, { success: true, imported: 0, skipped, notes: [] });
       return sendJson(res, 201, { success: true, imported: imported.length, skipped, notes: imported });
-    } catch (error) { return sendJson(res, 400, { error: error.message || 'Invalid JSON' }); }
+    } catch (error) { const status = error.statusCode || error.status || 400; return sendJson(res, status, { error: error.message || 'Invalid JSON' }); }
   }
     // [EvoX] 经验效果反馈接口
   if (pathname.startsWith('/api/notes/') && pathname.endsWith('/feedback') && method === 'POST') {
@@ -4652,7 +4659,7 @@ const server = http.createServer(async (req, res) => {
         } catch (e) { console.warn('[AI Vault] P2 similarity check failed:', e.message); }
       }
       return sendJson(res, 201, { success: true, note });
-    } catch (error) { return sendJson(res, 400, { error: error.message || 'Invalid JSON' }); }
+    } catch (error) { const status = error.statusCode || error.status || 400; return sendJson(res, status, { error: error.message || 'Invalid JSON' }); }
     finally { trackSaveEnd(); }
   }
   if (pathname.startsWith('/api/notes/') && pathname.endsWith('/version-chain') && method === 'GET') {
