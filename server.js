@@ -76,6 +76,121 @@ const ARCHIVE_TRIGGER_ENABLED = process.env.ARCHIVE_TRIGGER_ENABLED !== 'false';
 const ARCHIVE_TRIGGER_IDLE_MS = Math.max(60000, Number.parseInt(process.env.ARCHIVE_TRIGGER_IDLE_MS || '300000', 10) || 300000);
 const ARCHIVE_TRIGGER_WINDOW_MS = 30 * 60 * 1000;
 const ARCHIVE_TRIGGER_SWEEP_MS = 60 * 1000;          // 60s 空闲巡检（archiveTriggerCheck 唯一自动入口）
+
+// [Hotfix-2] 会话收尾 LLM 智能提炼 Hook (maybeTriggerArchiveProposal) 配置与防循环机制：
+// 【核心区别说明 / Distinct Architecture Roles】:
+// 1. ARCHIVE_TRIGGER_ENABLED (默认开启 / true):
+//    控制 60 秒轮询的轻量规则兜底触发器 (archiveTriggerCheck)。基于纯静态正则关键字匹配，零外部模型调用，零 token 消耗。
+// 2. ARCHIVE_MODEL_HOOK_ENABLED (默认关闭 / false):
+//    控制 30 秒轮询的大模型智能提炼 Hook (maybeTriggerArchiveProposal)。基于配置的 LLM 连接提取会话决策与 SOP，
+//    会消耗外部大模型 API 配额与 token。为防止配置模型后未收尾会话造成无节制死循环调用，默认严格关闭。
+function isArchiveModelHookEnabled() {
+  return process.env.ARCHIVE_MODEL_HOOK_ENABLED === 'true' || process.env.ARCHIVE_HOOK_ENABLED === 'true';
+}
+
+// 防循环与配额硬限制 (Hard limits for model hook):
+const ARCHIVE_HOOK_PROJECT_DAILY_LIMIT = Math.max(1, Number(process.env.ARCHIVE_HOOK_PROJECT_DAILY_LIMIT) || 20);      // 每项目每日上限 20 次
+const ARCHIVE_HOOK_GLOBAL_DAILY_LIMIT = Math.max(1, Number(process.env.ARCHIVE_HOOK_GLOBAL_DAILY_LIMIT) || 100);        // 全局每日上限 100 次
+const ARCHIVE_HOOK_GLOBAL_DAILY_TOKEN_LIMIT = Math.max(1000, Number(process.env.ARCHIVE_HOOK_GLOBAL_DAILY_TOKEN_LIMIT) || 50000); // 全局每日 50,000 token
+
+// 1. 事件指纹缓存 (LRU/Map): 缓存所有已评估的会话指纹（含 shouldArchive=false "不值得归档" 及失败），杜绝重复调用
+const archiveHookFingerprintCache = new Map();
+const MAX_ARCHIVE_HOOK_CACHE_SIZE = 1000;
+
+function cacheArchiveHookFingerprint(fingerprint, outcome) {
+  if (archiveHookFingerprintCache.size >= MAX_ARCHIVE_HOOK_CACHE_SIZE) {
+    const oldestKey = archiveHookFingerprintCache.keys().next().value;
+    archiveHookFingerprintCache.delete(oldestKey);
+  }
+  archiveHookFingerprintCache.set(fingerprint, {
+    evaluatedAt: Date.now(),
+    ...outcome
+  });
+}
+
+// 2. 每项目单飞 (Per-project single-flight): 防止同一项目并发重入
+const archiveHookInFlightProjects = new Set();
+
+// 3. 失败退避 (Failure backoff): 阶梯递增退避 (5m -> 15m -> 30m -> 60m)
+const archiveHookFailures = new Map(); // projectId -> { count, nextEligibleAt }
+const ARCHIVE_HOOK_BACKOFF_DELAYS = [5 * 60 * 1000, 15 * 60 * 1000, 30 * 60 * 1000, 60 * 60 * 1000];
+
+function recordArchiveHookFailure(projectId) {
+  const current = archiveHookFailures.get(projectId) || { count: 0, nextEligibleAt: 0 };
+  const count = current.count + 1;
+  const delay = ARCHIVE_HOOK_BACKOFF_DELAYS[Math.min(count - 1, ARCHIVE_HOOK_BACKOFF_DELAYS.length - 1)];
+  archiveHookFailures.set(projectId, {
+    count,
+    nextEligibleAt: Date.now() + delay
+  });
+}
+
+function clearArchiveHookFailure(projectId) {
+  archiveHookFailures.delete(projectId);
+}
+
+// 4. 每日频次与 token 配额追踪器 (日界线自动重置)
+let archiveHookDailyTracker = {
+  date: new Date().toISOString().slice(0, 10),
+  globalCalls: 0,
+  globalTokens: 0,
+  projectCalls: new Map()
+};
+
+function getArchiveHookDailyTracker() {
+  const today = new Date().toISOString().slice(0, 10);
+  if (archiveHookDailyTracker.date !== today) {
+    archiveHookDailyTracker = {
+      date: today,
+      globalCalls: 0,
+      globalTokens: 0,
+      projectCalls: new Map()
+    };
+  }
+  return archiveHookDailyTracker;
+}
+
+function resetArchiveHookState() {
+  archiveHookFingerprintCache.clear();
+  archiveHookInFlightProjects.clear();
+  archiveHookFailures.clear();
+  archiveHookDailyTracker = {
+    date: new Date().toISOString().slice(0, 10),
+    globalCalls: 0,
+    globalTokens: 0,
+    projectCalls: new Map()
+  };
+}
+
+function setArchiveHookDailyUsage(patch) {
+  const tracker = getArchiveHookDailyTracker();
+  if (patch.projectCalls) {
+    for (const [k, v] of Object.entries(patch.projectCalls)) {
+      tracker.projectCalls.set(k, v);
+    }
+  }
+  if (typeof patch.globalCalls === 'number') tracker.globalCalls = patch.globalCalls;
+  if (typeof patch.globalTokens === 'number') tracker.globalTokens = patch.globalTokens;
+}
+
+function getArchiveHookStatus() {
+  const tracker = getArchiveHookDailyTracker();
+  return {
+    enabled: isArchiveModelHookEnabled(),
+    cachedFingerprints: archiveHookFingerprintCache.size,
+    inFlightProjects: Array.from(archiveHookInFlightProjects),
+    failures: Object.fromEntries(archiveHookFailures.entries()),
+    dailyUsage: {
+      date: tracker.date,
+      globalCalls: tracker.globalCalls,
+      globalCallsLimit: ARCHIVE_HOOK_GLOBAL_DAILY_LIMIT,
+      globalTokens: tracker.globalTokens,
+      globalTokensLimit: ARCHIVE_HOOK_GLOBAL_DAILY_TOKEN_LIMIT,
+      projectCalls: Object.fromEntries(tracker.projectCalls.entries()),
+      projectLimit: ARCHIVE_HOOK_PROJECT_DAILY_LIMIT
+    }
+  };
+}
 // 队列自检默认每天一次；最低一小时，避免错误配置造成高频全表巡检。
 const ARCHIVE_QUEUE_AUDIT_INTERVAL_MS = Math.max(60 * 60 * 1000, Number.parseInt(process.env.ARCHIVE_QUEUE_AUDIT_INTERVAL_MS || String(24 * 60 * 60 * 1000), 10) || 24 * 60 * 60 * 1000);
 // [P3-auto-bridge] codex 加入同步源，配合 auto-bridge 自动抓取本地会话
@@ -4919,62 +5034,141 @@ async function maybeRunDailySync() {
   try { await runSessionSync(data); } catch (error) { console.error('[AI Vault] daily session sync failed:', error.message); }
 }
 
-// [P2-T5][P1-T4] 归档 Hook：检测会话收尾信号（10 分钟空闲 / 有 retrieve 无 save / 新笔记未归档）
+// [P2-T5][P1-T4][Hotfix-2] 归档 Hook：检测会话收尾信号（10 分钟空闲 / 有 retrieve 无 save / 新笔记未归档）
+// 增加严格防循环机制：指纹去重（不值得归档亦缓存）、每项目单飞、失败退避、项目与全局每日限流、token 上限、环境变量默认关闭
 async function maybeTriggerArchiveProposal() {
+  // 守卫 1: 环境变量控制，默认关闭
+  if (!isArchiveModelHookEnabled()) {
+    return { created: false, changes: 0, lastInsertRowid: null, reason: 'hook-disabled' };
+  }
+
   const events = loadMcpEvents();
-  if (events.length === 0) return;
+  if (events.length === 0) return { created: false, changes: 0, lastInsertRowid: null, reason: 'no-events' };
   const retrieveEvents = events.filter(e => e.tool === 'retrieve_evidence' || e.tool === 'get_context_pack');
   const saveEvents = events.filter(e => e.tool === 'save_memory');
-  if (retrieveEvents.length === 0) return;
+  if (retrieveEvents.length === 0) return { created: false, changes: 0, lastInsertRowid: null, reason: 'no-retrieve-events' };
+
   const lastRetrieve = retrieveEvents[retrieveEvents.length - 1];
   const lastAny = events[events.length - 1];
   const lastRetrieveTime = new Date(lastRetrieve.timestamp).getTime();
   const idleMs = Date.now() - lastRetrieveTime;
+
   // 条件 1：距上次 retrieve 调用超过 10 分钟无新调用
   const idleTriggered = idleMs >= ARCHIVE_IDLE_THRESHOLD_MS;
   // 条件 2：retrieve 命中过但从未 save_memory
   const noSaveTriggered = saveEvents.length === 0 && retrieveEvents.some(e => e.found);
-  if (!idleTriggered && !noSaveTriggered) return;
-  // 提取会话摘要（最近 5 条 retrieve 查询）
+  if (!idleTriggered && !noSaveTriggered) return { created: false, changes: 0, lastInsertRowid: null, reason: 'conditions-not-met' };
+
+  // 规范化 recentQueries
   const recentQueries = [...new Set(retrieveEvents.slice(-5).map(e => String(e.query || '').trim().toLowerCase()).filter(Boolean))].sort();
+  if (recentQueries.length === 0) return { created: false, changes: 0, lastInsertRowid: null, reason: 'no-valid-queries' };
   const sessionSummary = recentQueries.join('\n');
+
   const data = loadData();
-  const settings = modelSettings(data);
   const rawCandidate = String(lastRetrieve.projectId || '').trim();
   let projectId = 'personal-vault';
   if (rawCandidate && rawCandidate !== 'personal-vault') {
     try { projectId = resolveProjectId(data, rawCandidate); } catch { projectId = rawCandidate; }
   }
+
+  // 守卫 2: 每项目单飞 (Per-project single-flight)
+  if (archiveHookInFlightProjects.has(projectId)) {
+    return { created: false, changes: 0, lastInsertRowid: null, reason: 'project-in-flight' };
+  }
+
+  // 守卫 3: 失败退避 (Failure backoff: 发生错误时不缓存指纹，由退避窗口抑制高频重试)
+  const failState = archiveHookFailures.get(projectId);
+  if (failState && Date.now() < failState.nextEligibleAt) {
+    const waitSec = Math.ceil((failState.nextEligibleAt - Date.now()) / 1000);
+    return { created: false, changes: 0, lastInsertRowid: null, reason: 'failure-backoff', waitSeconds: waitSec };
+  }
+
+  // 守卫 4: 事件指纹去重（“不值得归档”的结果亦缓存，绝不重复触发）
+  const eventFingerprint = crypto.createHash('sha256')
+    .update(`${projectId}::${sessionSummary}::${lastRetrieve.timestamp}`)
+    .digest('hex');
+
+  if (archiveHookFingerprintCache.has(eventFingerprint)) {
+    const cached = archiveHookFingerprintCache.get(eventFingerprint);
+    return { created: false, changes: 0, lastInsertRowid: null, reason: 'duplicate-fingerprint-cached', cachedOutcome: cached.shouldArchive };
+  }
+
+  // 守卫 5: 每日配额与 token 上限 (任一先到即停)
+  const tracker = getArchiveHookDailyTracker();
+  const projCalls = tracker.projectCalls.get(projectId) || 0;
+
+  if (projCalls >= ARCHIVE_HOOK_PROJECT_DAILY_LIMIT) {
+    rateLimitedWarn(`archive_hook_proj_limit_${projectId}`, `[AI Vault] archive hook skipped: project ${projectId} daily limit reached (${projCalls}/${ARCHIVE_HOOK_PROJECT_DAILY_LIMIT})`);
+    return { created: false, changes: 0, lastInsertRowid: null, reason: 'project-daily-limit-reached' };
+  }
+
+  if (tracker.globalCalls >= ARCHIVE_HOOK_GLOBAL_DAILY_LIMIT) {
+    rateLimitedWarn('archive_hook_global_limit', `[AI Vault] archive hook skipped: global daily limit reached (${tracker.globalCalls}/${ARCHIVE_HOOK_GLOBAL_DAILY_LIMIT})`);
+    return { created: false, changes: 0, lastInsertRowid: null, reason: 'global-daily-limit-reached' };
+  }
+
+  if (tracker.globalTokens >= ARCHIVE_HOOK_GLOBAL_DAILY_TOKEN_LIMIT) {
+    rateLimitedWarn('archive_hook_token_limit', `[AI Vault] archive hook skipped: global daily token limit reached (${tracker.globalTokens}/${ARCHIVE_HOOK_GLOBAL_DAILY_TOKEN_LIMIT})`);
+    return { created: false, changes: 0, lastInsertRowid: null, reason: 'global-token-limit-reached' };
+  }
+
+  const settings = modelSettings(data);
   let proposal = { id: `prop-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`, source: idleTriggered ? 'idle' : 'no-save', triggerEvent: lastAny.tool, projectId, queries: recentQueries, createdAt: new Date().toISOString(), status: 'pending' };
-  if (settings.activeConnectionId) {
-    try {
-      const result = await callConfiguredModel(data, settings.activeConnectionId, [
-        { role: 'system', content: '判断以下会话摘要是否包含值得长期保存的决策/SOP/研究结论。输出严格 JSON：{"shouldArchive":true|false,"kind":"决策|SOP|项目背景|研究|知识","title":"","summary":"","suggestedTags":[""]}。无价值时 shouldArchive=false。不要编造未在摘要中出现的内容。' },
-        { role: 'user', content: `会话最近 5 条查询：\n${sessionSummary}` }
-      ], { source: 'archive_trigger_check', projectId, json: true, maxTokens: 600, temperature: 0.1 });
-      const cleaned = result.content.replace(/^```json\s*|```$/g, '').trim();
-      try { Object.assign(proposal, JSON.parse(cleaned)); } catch { proposal.shouldArchive = false; proposal.parseError = '模型未返回有效 JSON'; }
-    } catch (error) {
-      proposal.shouldArchive = false;
-      proposal.modelError = error.message;
+
+  archiveHookInFlightProjects.add(projectId);
+  try {
+    if (settings.activeConnectionId) {
+      try {
+        const result = await callConfiguredModel(data, settings.activeConnectionId, [
+          { role: 'system', content: '判断以下会话摘要是否包含值得长期保存的决策/SOP/研究结论。输出严格 JSON：{"shouldArchive":true|false,"kind":"决策|SOP|项目背景|研究|知识","title":"","summary":"","suggestedTags":[""]}。无价值时 shouldArchive=false。不要编造未在摘要中出现的内容。' },
+          { role: 'user', content: `会话最近 5 条查询：\n${sessionSummary}` }
+        ], { source: 'archive_trigger_check', projectId, json: true, maxTokens: 600, temperature: 0.1 });
+
+        // 记入调用数与 token 消耗
+        tracker.globalCalls++;
+        tracker.projectCalls.set(projectId, projCalls + 1);
+        const tokensUsed = Number(result?.usage?.totalTokens || (result?.usage?.inputTokens || 0) + (result?.usage?.outputTokens || 0)) || 0;
+        tracker.globalTokens += tokensUsed;
+
+        clearArchiveHookFailure(projectId);
+
+        const cleaned = result.content.replace(/^\`\`\`json\s*|\`\`\`$/g, '').trim();
+        try { Object.assign(proposal, JSON.parse(cleaned)); } catch { proposal.shouldArchive = false; proposal.parseError = '模型未返回有效 JSON'; }
+      } catch (error) {
+        recordArchiveHookFailure(projectId);
+        proposal.shouldArchive = false;
+        proposal.modelError = error.message;
+        rateLimitedWarn('archive_hook_model_err', `[AI Vault] archive hook model call failed: ${error.message}`);
+      }
+    } else {
+      // 未配置模型时降级为规则判断
+      const rulePattern = /决定|采用|步骤|SOP|结论|方案|约束|原则|选型|部署|实施|验收/i;
+      const matched = rulePattern.test(sessionSummary);
+      proposal.shouldArchive = matched;
+      proposal.kind = matched ? '知识' : null;
+      proposal.title = matched ? `会话归档 · ${recentQueries[0]?.slice(0, 40) || '未命名'}` : '';
+      proposal.summary = matched ? `基于规则匹配的会话归档草稿。查询关键词：\n${sessionSummary}` : '';
+      proposal.suggestedTags = matched ? ['自动归档', '规则触发'] : [];
+      proposal.ruleBased = true;
     }
-  } else {
-    // [P2-T5] 未配置模型时降级为规则判断
-    const rulePattern = /决定|采用|步骤|SOP|结论|方案|约束|原则|选型|部署|实施|验收/i;
-    const matched = rulePattern.test(sessionSummary);
-    proposal.shouldArchive = matched;
-    proposal.kind = matched ? '知识' : null;
-    proposal.title = matched ? `会话归档 · ${recentQueries[0]?.slice(0, 40) || '未命名'}` : '';
-    proposal.summary = matched ? `基于规则匹配的会话归档草稿。查询关键词：\n${sessionSummary}` : '';
-    proposal.suggestedTags = matched ? ['自动归档', '规则触发'] : [];
-    proposal.ruleBased = true;
+
+    // 无论模型判断是 true 还是 false（"不值得归档"），均缓存指纹；若为网络/调用异常则不缓存指纹，走失败退避
+    if (!proposal.modelError) {
+      cacheArchiveHookFingerprint(eventFingerprint, {
+        shouldArchive: Boolean(proposal.shouldArchive),
+        title: proposal.title || null
+      });
+    }
+
+    if (proposal.shouldArchive) {
+      const result = store.createOrReuseArchiveProposal(proposal);
+      if (result.created) console.log(`[AI Vault] archive proposal created: ${proposal.title} (source=${proposal.source}, rowid=${result.lastInsertRowid})`);
+      return result;
+    }
+    return { created: false, changes: 0, lastInsertRowid: null, reason: 'not-archive-worthy' };
+  } finally {
+    archiveHookInFlightProjects.delete(projectId);
   }
-  if (proposal.shouldArchive) {
-    const result = store.createOrReuseArchiveProposal(proposal);
-    if (result.created) console.log(`[AI Vault] archive proposal created: ${proposal.title} (source=${proposal.source}, rowid=${result.lastInsertRowid})`);
-    return result;
-  }
-  return { created: false, changes: 0, lastInsertRowid: null, reason: 'not-archive-worthy' };
 }
 
 // [P1-T4] 服务端归档兜底 Trigger：不依赖 Agent 自觉，确定性判断
@@ -5249,6 +5443,9 @@ module.exports = {
   archiveProposalToNote,
   server,
   maybeTriggerArchiveProposal,
+  getArchiveHookStatus,
+  resetArchiveHookState,
+  setArchiveHookDailyUsage,
   archiveTriggerCheck,
   runScheduledArchiveQueueMaintenance,
   runSessionSync,
