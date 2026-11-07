@@ -16,8 +16,9 @@ async function waitReady(url, maxRetries = 150) {
 
 async function run() {
   console.log("[REAL_ALGO_CALL] Starting regression test for Model Test Button...");
+  const TEST_TOKEN = "test-model-config-secret-token-32chars";
   const child = spawn(process.execPath, ["server.js"], {
-    env: { ...process.env, PORT: "3456" },
+    env: { ...process.env, PORT: "3456", AI_VAULT_TOKEN: TEST_TOKEN },
     stdio: ["ignore", "pipe", "pipe"]
   });
 
@@ -32,9 +33,8 @@ async function run() {
     await waitReady("http://127.0.0.1:3456/api/health");
     console.log("[REAL_ALGO_CALL] Server ready on port 3456");
 
-    const tokenRes = await fetch("http://127.0.0.1:3456/api/vault-token");
-    const { token } = await tokenRes.json();
-    console.log("[REAL_ALGO_CALL] Vault token acquired");
+    const token = TEST_TOKEN;
+    console.log("[REAL_ALGO_CALL] Vault token configured via test environment (length: " + token.length + ")");
 
     const headers = {
       "Content-Type": "application/json",

@@ -76,7 +76,7 @@ async function main() {
     if (!(await waitHealthy())) { console.log('SERVER FAILED TO START:\n' + serverLog.slice(-3000)); process.exit(1); }
     report('服务器启动 /api/health', true);
     await new Promise(r => setTimeout(r, 1000));
-    const token = (await api('GET', '/api/vault-token')).payload?.token;
+    const token = fs.readFileSync(path.join(DATA_DIR, '.vault-token'), 'utf8').trim();
     if (!token) { console.log('NO BOOTSTRAP TOKEN AVAILABLE'); process.exit(1); }
 
     let r = await api('GET', '/api/workspace-projects', undefined, token);
