@@ -3215,11 +3215,6 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { ok: true, service: 'ai-vault' });
   }
 
-  // [UX] 无认证 token 暴露端点：供本机浏览器自动填充 UI（仅返回明文 token，无其他数据）
-  if (pathname === '/api/vault-token' && method === 'GET') {
-    const token = store.getTokenPlaintext();
-    return sendJson(res, token ? 200 : 404, token ? { token } : { error: 'no token' });
-  }
 
   if (pathname.startsWith('/api/')) {
     const authHeader = req.headers['authorization'];
