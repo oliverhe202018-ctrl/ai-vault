@@ -429,7 +429,304 @@ window.__liveMapCollapse={expandAll(){finalKindOrder(state.notes).forEach(kind=>
 renderMap=finalRenderMap;$('layout').onchange=event=>{state.layout=event.target.value;finalFocusedNodeId=null;finalRenderMap()};if(state.data&&state.project)finalRenderMap();
 document.addEventListener('click',e=>{if(!document.querySelector('.view#brain.active'))return;const isNode=e.target.closest('.node, .final-node, .final-community-node'),isControl=e.target.closest('.mapinspector, .maphead, .mapsearch, .maptools, .maplegend');if(!isNode&&!isControl){finalFocusedNodeId=null;liveMapFocusId=null;if(finalExpandedKinds.size){finalExpandedKinds.clear();window.__liveMapRender?window.__liveMapRender():finalRenderMap();return}const graph=$('graph');if(graph){if(typeof finalFocus==='function')finalFocus(graph,null);if(typeof handleFocus==='function')handleFocus(null)}resetMapInspector()}});
 </script><script>
-const mapMotionRenderer=finalRenderMap;finalRenderMap=function(){mapMotionRenderer();const graph=$('graph');if(!graph)return;const orbit=graph.querySelector('animateTransform');if(orbit&&state.layout==='rings')orbit.setAttribute('dur','82s');graph.querySelectorAll('.final-node').forEach(node=>{node.addEventListener('mouseenter',()=>graph.pauseAnimations());node.addEventListener('mouseleave',()=>{if(!finalFocusedNodeId)graph.unpauseAnimations()});node.addEventListener('click',e=>{if(e)e.stopPropagation();requestAnimationFrame(()=>{if(finalFocusedNodeId)graph.pauseAnimations();else graph.unpauseAnimations()})})})};renderMap=finalRenderMap;if(state.data&&state.project)finalRenderMap();
+const mapMotionRenderer = finalRenderMap;
+
+if (!window.__liveMapOrbitController) {
+  const controller = {
+    pauseReasons: new Set(),
+    userEnabled: true,
+    accumulatedTime: 0,
+    lastTimestamp: null,
+    animFrameId: null,
+    items: [],
+    edges: [],
+    nodePositions: new Map(),
+    initialized: false,
+
+    isPaused() {
+      return !this.userEnabled || this.pauseReasons.size > 0;
+    },
+
+    setPauseReason(reason, flag) {
+      if (flag) this.pauseReasons.add(reason);
+      else this.pauseReasons.delete(reason);
+      this.updateStatusUI();
+    },
+
+    toggleUserEnabled(enabled) {
+      this.userEnabled = enabled;
+      if (enabled) {
+        this.setPauseReason("user-toggle", false);
+        this.setPauseReason("reduced-motion", false);
+      } else {
+        this.setPauseReason("user-toggle", true);
+      }
+      this.updateStatusUI();
+    },
+
+    updateStatusUI() {
+      const statusEl = document.getElementById("orbitStatus");
+      const toggleEl = document.getElementById("orbitToggle");
+      if (toggleEl && toggleEl.checked !== this.userEnabled) {
+        toggleEl.checked = this.userEnabled;
+      }
+      if (!statusEl) return;
+      const layout = ($("layout") && $("layout").value) || state.layout || "rings";
+      if (layout !== "rings") {
+        statusEl.textContent = "非 Rings 布局 (不旋转)";
+        statusEl.style.color = "#9a9a9a";
+      } else if (!this.userEnabled) {
+        statusEl.textContent = this.pauseReasons.has("reduced-motion") ? "已暂停 (减弱动态偏好)" : "已停止 (手动关闭)";
+        statusEl.style.color = "#9a9a9a";
+      } else if (this.pauseReasons.has("hover")) {
+        statusEl.textContent = "已暂停 (鼠标悬浮)";
+        statusEl.style.color = "#f2aa4d";
+      } else if (this.pauseReasons.has("focus")) {
+        statusEl.textContent = "已暂停 (节点详情)";
+        statusEl.style.color = "#f2aa4d";
+      } else if (this.pauseReasons.has("drag")) {
+        statusEl.textContent = "已暂停 (拖拽中)";
+        statusEl.style.color = "#f2aa4d";
+      } else if (this.pauseReasons.has("control")) {
+        statusEl.textContent = "已暂停 (面板操作)";
+        statusEl.style.color = "#f2aa4d";
+      } else if (this.pauseReasons.has("view-inactive") || this.pauseReasons.has("tab-hidden")) {
+        statusEl.textContent = "已挂起 (非活跃)";
+        statusEl.style.color = "#9a9a9a";
+      } else {
+        statusEl.textContent = "轨道旋转中 (45~90s/圈)";
+        statusEl.style.color = "#61d5a7";
+      }
+    },
+
+    bindGraph(graph) {
+      if (!graph) return;
+      this.items = [];
+      this.edges = [];
+      this.nodePositions.clear();
+
+      const layout = ($("layout") && $("layout").value) || state.layout || "rings";
+      if (layout !== "rings") {
+        this.updateStatusUI();
+        return;
+      }
+
+      // Collect community anchors
+      const kindAnchors = new Map();
+      graph.querySelectorAll(".final-community-node").forEach(node => {
+        const kind = node.dataset.kind;
+        const tr = node.getAttribute("transform");
+        const match = tr && tr.match(/translate\(([-\d.]+)[,\s]+([-\d.]+)\)/);
+        if (kind && match) {
+          kindAnchors.set(kind, { x: parseFloat(match[1]), y: parseFloat(match[2]) });
+        }
+      });
+
+      // Collect rotating detail nodes
+      const items = [];
+      const nodePositions = new Map();
+      graph.querySelectorAll(".final-node").forEach(node => {
+        const noteId = node.dataset.node || (node.dataset.overflow ? "overflow-" + node.dataset.kind : null);
+        const kind = node.dataset.kind;
+        const anchor = kindAnchors.get(kind);
+        if (!noteId || !anchor) return;
+
+        const tr = node.getAttribute("transform");
+        const match = tr && tr.match(/translate\(([-\d.]+)[,\s]+([-\d.]+)\)/);
+        if (!match) return;
+
+        const x0 = parseFloat(match[1]);
+        const y0 = parseFloat(match[2]);
+
+        const dx = x0 - anchor.x;
+        const dy = (y0 - anchor.y) / 0.72;
+        const radius = Math.sqrt(dx * dx + dy * dy);
+        const baseAngle = Math.atan2(dy, dx);
+
+        const shell = Math.max(0, Math.round((radius - 52) / 21));
+        const period = 50 + shell * 15; // 50s, 65s, 80s per revolution
+        const omega = (Math.PI * 2) / period;
+
+        items.push({
+          node,
+          noteId,
+          anchor,
+          radius,
+          baseAngle,
+          omega
+        });
+        nodePositions.set(noteId, { x: x0, y: y0 });
+      });
+
+      // Collect detail edges
+      const edges = [];
+      graph.querySelectorAll(".final-detail-edge").forEach(edge => {
+        const s = edge.dataset.source;
+        const t = edge.dataset.target;
+        edges.push({
+          edge,
+          sourceId: s,
+          targetId: t,
+          isSourceDetail: nodePositions.has(s),
+          isTargetDetail: nodePositions.has(t)
+        });
+      });
+
+      this.items = items;
+      this.edges = edges;
+      this.nodePositions = nodePositions;
+
+      this.setPauseReason("focus", Boolean(finalFocusedNodeId));
+      this.updateStatusUI();
+    },
+
+    tick(now) {
+      if (!this.lastTimestamp) this.lastTimestamp = now;
+      const deltaMs = Math.min(now - this.lastTimestamp, 100);
+      this.lastTimestamp = now;
+
+      const layout = ($("layout") && $("layout").value) || state.layout || "rings";
+      if (layout === "rings" && !this.isPaused() && this.items.length > 0) {
+        this.accumulatedTime += deltaMs / 1000;
+        const t = this.accumulatedTime;
+
+        for (let i = 0; i < this.items.length; i++) {
+          const it = this.items[i];
+          const angle = it.baseAngle + t * it.omega;
+          const x = it.anchor.x + Math.cos(angle) * it.radius;
+          const y = it.anchor.y + Math.sin(angle) * (it.radius * 0.72);
+          it.node.setAttribute("transform", `translate(${x.toFixed(2)} ${y.toFixed(2)})`);
+          this.nodePositions.set(it.noteId, { x, y });
+        }
+
+        for (let i = 0; i < this.edges.length; i++) {
+          const ed = this.edges[i];
+          if (ed.isSourceDetail) {
+            const p = this.nodePositions.get(ed.sourceId);
+            if (p) {
+              ed.edge.setAttribute("x1", p.x.toFixed(2));
+              ed.edge.setAttribute("y1", p.y.toFixed(2));
+            }
+          }
+          if (ed.isTargetDetail) {
+            const p = this.nodePositions.get(ed.targetId);
+            if (p) {
+              ed.edge.setAttribute("x2", p.x.toFixed(2));
+              ed.edge.setAttribute("y2", p.y.toFixed(2));
+            }
+          }
+        }
+      }
+
+      this.animFrameId = requestAnimationFrame(timestamp => this.tick(timestamp));
+    },
+
+    setup() {
+      if (this.initialized) return;
+      this.initialized = true;
+
+      // prefers-reduced-motion check
+      try {
+        if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+          this.userEnabled = false;
+          this.setPauseReason("reduced-motion", true);
+        }
+      } catch (_) {}
+
+      // UI injection into .maptools
+      const mapTools = document.querySelector(".maptools");
+      if (mapTools && !document.getElementById("orbitToggle")) {
+        mapTools.insertAdjacentHTML("beforeend", `
+          <div class="orbit-tools" style="margin-top:14px;padding-top:10px;border-top:1px solid #29425a">
+            <div style="display:flex;align-items:center;justify-content:space-between">
+              <label for="orbitToggle" style="margin:0;font-size:12px;color:#eee;cursor:pointer">自动旋转</label>
+              <input type="checkbox" id="orbitToggle" style="width:auto;cursor:pointer" ${this.userEnabled ? "checked" : ""}>
+            </div>
+            <div id="orbitStatus" style="font-size:11px;color:#61d5a7;margin-top:4px">旋转中</div>
+          </div>
+        `);
+        const toggleEl = document.getElementById("orbitToggle");
+        if (toggleEl) {
+          toggleEl.onchange = e => {
+            this.toggleUserEnabled(e.target.checked);
+          };
+        }
+      }
+
+      // Graph hover listeners
+      const graph = $("graph");
+      if (graph) {
+        graph.addEventListener("mouseenter", () => this.setPauseReason("hover", true));
+        graph.addEventListener("mouseleave", () => this.setPauseReason("hover", false));
+        graph.addEventListener("click", () => {
+          setTimeout(() => {
+            this.setPauseReason("focus", Boolean(finalFocusedNodeId));
+          }, 20);
+        });
+      }
+
+      // Panel & controls hover listeners
+      document.querySelectorAll(".mapinspector, .maphead, .mapsearch, .maptools, .maplegend").forEach(el => {
+        el.addEventListener("mouseenter", () => this.setPauseReason("control", true));
+        el.addEventListener("mouseleave", () => this.setPauseReason("control", false));
+      });
+
+      // Dragging pause listeners
+      window.addEventListener("mousedown", e => {
+        if (e.target.closest("#graph .final-node, #graph .final-community-node")) {
+          this.setPauseReason("drag", true);
+        }
+      });
+      window.addEventListener("mouseup", () => {
+        this.setPauseReason("drag", false);
+      });
+
+      // Background click unpauses focus
+      document.addEventListener("click", e => {
+        if (!document.querySelector(".view#brain.active")) return;
+        const isNode = e.target.closest(".node, .final-node, .final-community-node");
+        const isControl = e.target.closest(".mapinspector, .maphead, .mapsearch, .maptools, .maplegend, .orbit-tools");
+        if (!isNode && !isControl) {
+          setTimeout(() => {
+            this.setPauseReason("focus", Boolean(finalFocusedNodeId));
+          }, 20);
+        }
+      });
+
+      // Navigation / view switching pause listeners
+      document.querySelectorAll(".nav button").forEach(b => {
+        b.addEventListener("click", () => {
+          setTimeout(() => {
+            const isBrain = Boolean(document.querySelector(".view#brain.active"));
+            this.setPauseReason("view-inactive", !isBrain);
+          }, 60);
+        });
+      });
+
+      // Visibility change pause
+      document.addEventListener("visibilitychange", () => {
+        this.setPauseReason("tab-hidden", document.hidden);
+      });
+
+      // Start single animation loop
+      this.animFrameId = requestAnimationFrame(t => this.tick(t));
+      this.updateStatusUI();
+    }
+  };
+
+  window.__liveMapOrbitController = controller;
+  controller.setup();
+}
+
+finalRenderMap = function() {
+  mapMotionRenderer();
+  const graph = $("graph");
+  if (graph && window.__liveMapOrbitController) {
+    window.__liveMapOrbitController.bindGraph(graph);
+  }
+};
+renderMap = finalRenderMap;
+if (state.data && state.project) finalRenderMap();
 </script><script>
 const syncUiStyle=document.createElement('style');syncUiStyle.textContent=`.sync-status{margin:10px 0;padding:10px;border:1px solid #31506d;background:#0d1b2a;border-radius:8px;color:#bdddff;white-space:pre-wrap;line-height:1.6}.sync-path{font-family:ui-monospace,Consolas,monospace;font-size:12px;word-break:break-all}.bridge-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:10px 0}.bridge-item{padding:10px;border:1px solid #29425a;border-radius:8px;background:#0d1b2a}.bridge-item .label{font-size:12px;color:#9fc6e6}.bridge-item .count{font-size:20px;font-weight:700;color:#5aa8e0}.bridge-item .status{font-size:11px;margin-top:4px}.bridge-item .status.ok{color:#7ee2a8}.bridge-item .status.off{color:#ffb3b3}.bridge-result{margin-top:10px;padding:10px;border:1px solid #3a8055;background:#0e2b1a;border-radius:8px;color:#7ee2a8;font-size:12px;white-space:pre-wrap;line-height:1.6}@media(max-width:760px){.bridge-grid{grid-template-columns:1fr}}`;document.head.append(syncUiStyle);document.querySelector('#settings').insertAdjacentHTML('beforeend','<div class="card" style="margin-top:16px"><h3>会话同步与每日记忆优化</h3><p class="muted">将 Hermes、Antigravity、Trae、Perplexity 的导出文件放入本地会话收件箱。每日同步只处理新增或变更文件；启用 AI 提炼时，仅将新会话发送给默认模型。<a href="javascript:void(0)" id="openExportGuide" style="color:#5aa8e0;margin-left:6px">📖 查看各应用导出指南</a></p><div id="syncStatus" class="sync-status">读取同步状态…</div><div class="switch"><span><b>启用每日增量同步</b><br><small class="muted">服务运行期间每 30 分钟检查一次，距上次成功同步满 24 小时后执行。</small></span><input id="dailySyncEnabled" type="checkbox"></div><div class="switch"><span><b>使用默认模型提炼会话</b><br><small class="muted">未配置模型时仍会归档原始会话，不会发送外部请求。</small></span><input id="syncAiRefinement" type="checkbox"></div><div class="foot"><button class="btn" id="copySyncPath">复制收件箱路径</button><button class="btn primary" id="runSessionSync">立即同步</button></div></div>');
 // [P3-auto-bridge] 自动桥接卡片
