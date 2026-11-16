@@ -3627,16 +3627,72 @@ const server = http.createServer(async (req, res) => {
     } catch { return sendJson(res, 400, { error: 'Invalid JSON' }); }
   }
   // [P2-T5] 归档建议草稿管理（server 端路由；MCP 同名工具调用这些函数）
+  // [NEW] 归档提案汇总接口（纯 SQL 聚合，支持跨项目全库概览）
+  if (pathname === '/api/archive/proposals/summary' && method === 'GET') {
+    try {
+      const summary = store.getArchiveProposalsSummary();
+      return sendJson(res, 200, summary);
+    } catch (error) {
+      return sendJson(res, 500, { error: error.message || '获取归档提案汇总失败' });
+    }
+  }
+  // [P2-T5] 归档建议草稿管理（server 端路由；MCP 同名工具调用这些函数）
   if (pathname === '/api/archive/proposals' && method === 'GET') {
     const rawProject = query.project || query.projectId || query.project_id;
     let filterProject = null;
-    if (rawProject && rawProject !== 'all') {
+    let isUnassigned = false;
+
+    if (rawProject === 'unassigned' || rawProject === '__unassigned__') {
+      isUnassigned = true;
+    } else if (rawProject && rawProject !== 'all') {
       try { filterProject = resolveProjectId(data, rawProject); } catch { filterProject = rawProject; }
     }
+
+    const hasNewParams = query.status !== undefined || query.source !== undefined || query.type !== undefined ||
+      query.fields !== undefined || query.limit !== undefined || query.offset !== undefined ||
+      query.stale7d !== undefined || query.proposalId !== undefined || query.proposal_id !== undefined ||
+      query.id !== undefined || isUnassigned || rawProject === 'all';
+
+    const limit = Math.max(1, Math.min(200, Number.parseInt(query.limit, 10) || 50));
+    const offset = Math.max(0, Number.parseInt(query.offset, 10) || 0);
+    const brief = query.fields === 'brief';
+    const status = query.status !== undefined ? query.status : 'pending';
+    const source = query.source ? String(query.source) : undefined;
+    const type = query.type ? String(query.type) : undefined;
+    const stale7d = query.stale7d === '1' || query.stale7d === 'true';
+    const proposalId = query.proposalId || query.proposal_id || query.id;
+
+    const queryOptions = {
+      projectId: isUnassigned ? '__unassigned__' : filterProject,
+      unassigned: isUnassigned,
+      status,
+      source,
+      type,
+      stale7d,
+      proposalId,
+      limit,
+      offset,
+      fields: brief ? 'brief' : undefined
+    };
+
+    const proposals = store.loadArchiveProposals(queryOptions);
+
+    if (!hasNewParams) {
+      return sendJson(res, 200, {
+        projectId: filterProject,
+        proposals,
+        reviewCandidates: store.listArchiveReviewCandidates(filterProject)
+      });
+    }
+
+    const total = store.countArchiveProposals(queryOptions);
     return sendJson(res, 200, {
-      projectId: filterProject,
-      proposals: loadArchiveProposals(filterProject),
-      reviewCandidates: store.listArchiveReviewCandidates(filterProject)
+      projectId: isUnassigned ? '__unassigned__' : filterProject,
+      proposals,
+      total,
+      limit,
+      offset,
+      reviewCandidates: filterProject ? store.listArchiveReviewCandidates(filterProject) : []
     });
   }
   if (pathname === '/api/archive/proposals' && method === 'POST') {
