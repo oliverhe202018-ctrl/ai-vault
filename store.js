@@ -542,6 +542,10 @@ function parseJson(value, fallback) {
 function stringifyJson(value) { return value == null ? null : JSON.stringify(value); }
 
 // [P3-T1] loadData — 与原 server.js loadData() 返回结构完全一致
+function listProjects() {
+  return getDb().prepare('SELECT * FROM projects ORDER BY created_at').all().map(rowToProject);
+}
+
 function loadData() {
   const conn = getDb();
   const projects = conn.prepare('SELECT * FROM projects ORDER BY created_at').all()
@@ -3479,7 +3483,7 @@ function ensureAuditProtectionTriggers(conn = getDb()) {
 
 module.exports = {
   recordNoteFeedback, updateProjectCodeIndexStatus, updateProjectLocation, updateNotesSourceLocation, ensureNullIdTrigger, ensureAuditProtectionTriggers,
-  DATA_DIR, DB_FILE, SECRETS_FILE, TOKEN_FILE, getDb, migrateSchema, hasVecSupport,
+  DATA_DIR, DB_FILE, SECRETS_FILE, TOKEN_FILE, getDb, migrateSchema, hasVecSupport, listProjects,
   addNoteChangeListener, loadData, getIndexSummary, getNotesSummary, getNoteIssues, getOverviewNoteStats, saveData, saveNote, deleteNote, getNote, mergeNote, findSimilarPermanent, getSimilarityCheckStats, recordRetrievalHits,
   saveLink, clearLinks, deleteLinksForNotes, listLinks,
   listChunks, listChunksBatch, listNoteIdsWithChunks, saveChunkEmbedding, saveChunkEmbeddingVec, listVectorSyncFailures, checkVectorConsistency, searchVecKnn, deleteChunkEmbeddings, replaceChunks, getFirstChunkHashes,

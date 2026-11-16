@@ -2,6 +2,8 @@
 
 本指南覆盖在 Linux VPS 上部署 AI Vault 的完整流程，包括 systemd 裸机部署和 Docker 部署两种方式。
 
+**待批准功能：浏览器本地文件夹后台归档。** 新代码启动时会幂等新增 `client_archive_jobs`、`client_archive_files`、`client_archive_batches`、`client_archive_sources` 四张 SQLite 表；已有实例升级前必须备份，数据库目录需可写。无新增依赖、环境变量或 systemd / Docker 参数，Windows 的 `start.bat` 和 watchdog 也不需变更。任务仅由当前服务进程串行消费；重启会标记未完成执行任务为中断，浏览器重试可续传。前端和服务端接口需配套，旧同步入口返回 410，需刷新旧页面。详见 [设计与本地验收](docs/client-archive-release-20261104.md)。本次未部署，[发布预案草案](docs/client-archive-deployment-preflight.md)已准备，执行仍待明确批准。
+
 ---
 
 ## 0. 前置要求

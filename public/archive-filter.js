@@ -17,6 +17,11 @@
     /^\.next$/i,
     /^coverage$/i,
     /^vendor$/i,
+    /^lib$/i,
+    /^\.github$/i,
+    /^third_party$/i,
+    /^third-party$/i,
+    /^out$/i,
     /^target$/i,
     /^\.?venv.*$/i,
     /^env(?:[-_].*)?$/i,
@@ -85,5 +90,21 @@
     return Object.assign({}, defaults, overrides || {});
   }
 
-  return { defaults, normaliseRelativePath, isSafeRelativePath, extensionFor, isIgnoredDirectory, ignoredDirectoryPatterns, isArchivableFile, publicConfig };
+  function filePriority(file) {
+    const relativePath = normaliseRelativePath(file.relativePath).toLowerCase();
+    const name = relativePath.split('/').pop();
+    if (/^readme/.test(name)) return 0;
+    if (['package.json', 'pyproject.toml', 'requirements.txt', 'go.mod', 'cargo.toml'].includes(name)) return 1;
+    if (/^(docs?|architecture|design|decision|plan|roadmap|todo)/.test(relativePath)) return 2;
+    if (/^(src\/)?(main|index|app|server)\./.test(relativePath)) return 3;
+    return 5;
+  }
+
+  function selectArchiveFiles(files, config) {
+    const rules = Object.assign({}, defaults, config || {});
+    return files.filter(f => isArchivableFile({ relativePath: f.relativePath, bytes: f.bytes ?? f.file?.size ?? 0 }, rules))
+      .slice().sort((a, b) => filePriority(a) - filePriority(b) || a.relativePath.localeCompare(b.relativePath)).slice(0, rules.maxNotes);
+  }
+
+  return { defaults, normaliseRelativePath, isSafeRelativePath, extensionFor, isIgnoredDirectory, ignoredDirectoryPatterns, isArchivableFile, publicConfig, filePriority, selectArchiveFiles };
 });

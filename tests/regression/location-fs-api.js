@@ -58,6 +58,8 @@ else process.stdout.write(JSON.stringify({files:[
 fs.writeFileSync(sshMockCommand, `@echo off\r\n"${process.execPath}" "${sshMock}" %*\r\n`, 'utf8');
 
 process.env.AI_VAULT_DB = dbFile;
+process.env.AI_VAULT_DATA_DIR = root;
+process.env.AI_VAULT_TOKEN = crypto.randomBytes(32).toString('hex');
 process.env.AI_VAULT_PROJECTS_ROOT = localRoot;
 process.env.AI_VAULT_REMOTE_HOSTS_FILE = remoteHostsFile;
 process.env.AI_VAULT_INSTANCE_ID_FILE = instanceFile;
@@ -163,92 +165,17 @@ async function run() {
   const browserFiltered = pickedFiles.filter(file => archiveFilter.isArchivableFile(file, response.body));
   assert.deepEqual(browserFiltered.map(file => file.relativePath), ['README.md']);
   response = await request('POST', '/api/fs/scan-client', { folderName: 'browser-sample', client, files: browserFiltered });
-  assert.equal(response.status, 201, JSON.stringify(response.body));
-  assert.equal(response.body.project.location.type, 'client-local');
-  assert.equal(response.body.project.location.hostId, client.hostId);
-  assert.equal(response.body.project.continuousArchive, false);
-  assert.equal(store.loadData().notes.filter(note => note.projectId === response.body.project.id).every(note => note.sourceLocation?.type === 'client-local' && note.sourceLocation?.hostId === client.hostId), true);
-  assert.deepEqual(response.body.archivedFiles.map(file => file.relativePath), ['README.md'], 'client-local response declares only candidates that created source notes');
-  assert.ok(response.body.archivedFiles[0].noteId && response.body.archivedFiles[0].hash, 'archived file response has a note id and content hash');
+  assert.equal(response.status, 410, 'cached clients must refresh instead of starting synchronous archive work');
+  assert.equal(store.loadData().projects.some(project => project.name === 'browser-sample'), false);
+  // Async client-local coverage lives in client-archive-jobs.js.
+  console.log('PASS location/fs API migration, remote filtering, host identity and retired synchronous upload');
 
-  response = await request('POST', '/api/fs/scan-client', {
-    folderName: 'browser-sample',
-    client,
-    files: [{ relativePath: 'docs/new-guide.md', content: '# New guide\n', bytes: Buffer.byteLength('# New guide\n'), extension: '.md' }]
-  });
-  assert.equal(response.status, 201, JSON.stringify(response.body));
-  const incrementalTitles = store.loadData().notes.filter(note => note.projectId === response.body.project.id).map(note => note.title);
-  assert.ok(incrementalTitles.some(title => title.endsWith(' · README.md')), 'incremental client-local archive retains earlier source notes');
-  assert.ok(incrementalTitles.some(title => title.endsWith(' · docs/new-guide.md')), 'incremental client-local archive adds newly selected source notes');
-
-  // A stale browser can report JavaScript string.length for a UTF-8 Markdown file.
-  // Content is valid, so metadata must not turn this file (or the following README)
-  // into an all-or-nothing 400 response.
-  const chineseMarkdown = '# 语音自学报告\n\n这是包含中文内容的 Markdown 文档。\n';
-  response = await request('POST', '/api/fs/scan-client', {
-    folderName: 'chinese-size-metadata',
-    client,
-    files: [
-      { relativePath: 'docs/voice_vocu_self_learning_report.md', content: chineseMarkdown, bytes: chineseMarkdown.length, extension: '.md' },
-      { relativePath: 'web/README.md', content: '# Later file\n', bytes: Buffer.byteLength('# Later file\n'), extension: '.md' }
-    ]
-  });
-  assert.equal(response.status, 201, JSON.stringify(response.body));
-  assert.deepEqual(response.body.scan.candidates.map(file => file.relativePath).sort(), ['docs/voice_vocu_self_learning_report.md', 'web/README.md']);
-
-  response = await request('POST', '/api/fs/scan-client', { folderName: 'mixed-malicious-upload', client, files: pickedFiles });
-  assert.equal(response.status, 400, '同一 HTTP 上传中的 .env 和 node_modules 必须使请求整体失败');
-  assert.equal(store.loadData().projects.some(project => project.name === 'mixed-malicious-upload'), false);
-
-  const invalidClientFile = async relativePath => request('POST', '/api/fs/scan-client', { folderName: 'invalid', client, files: [{ relativePath, content: 'x', bytes: 1, extension: '.js' }] });
-  response = await invalidClientFile('../escape.js');
-  assert.equal(response.status, 400);
-  response = await invalidClientFile('.env');
-  assert.equal(response.status, 400);
-  response = await invalidClientFile('keys/private.key');
-  assert.equal(response.status, 400);
-  response = await request('POST', '/api/fs/scan-client', { folderName: 'too-many', client, files: Array.from({ length: 1201 }, (_, index) => ({ relativePath: `src/${index}.txt`, content: 'x', bytes: 1, extension: '.txt' })) });
-  assert.equal(response.status, 400);
-  response = await request('POST', '/api/fs/scan-client', { folderName: 'too-large', client, files: [{ relativePath: 'huge.txt', content: 'x'.repeat(180001), bytes: 180001, extension: '.txt' }] });
-  assert.equal(response.status, 400);
-  const curationCandidates = Array.from({ length: 40 }, (_, index) => {
-    const content = `// curation candidate ${index}\n`;
-    return { relativePath: `src/curation-${String(index).padStart(2, '0')}.js`, content, bytes: Buffer.byteLength(content), extension: '.js' };
-  });
-  response = await request('POST', '/api/fs/scan-client', { folderName: 'curation-selection', client, files: curationCandidates });
-  assert.equal(response.status, 201, JSON.stringify(response.body));
-  assert.equal(response.body.archivedFiles.length, response.body.scan.candidates.length, 'only the curation-selected candidates are reported as archived');
-  assert.equal(response.body.archivedFiles.length, 36, 'unselected candidates must not be misreported as archived');
-  // Regression: b5ed3a7 introduced a 3MiB application-level cumulative upload
-  // guard (alongside an 8MiB parser guard), not a Cloudflare or Node limit.
-  // Every file stays within maxFileBytes, so transport must retain this set.
-  const fullCandidateSet = Array.from({ length: 18 }, (_, index) => {
-    const content = `// candidate ${index}\n${'x'.repeat(179980)}`;
-    return { relativePath: `src/candidate-${index}.js`, content, bytes: Buffer.byteLength(content), extension: '.js' };
-  });
-  response = await request('POST', '/api/fs/scan-client', { folderName: 'over-three-megabytes', client, files: fullCandidateSet });
-  assert.equal(response.status, 201, JSON.stringify(response.body));
-  assert.ok(response.body.timing && Number.isFinite(response.body.timing.bodyReadMs) && Number.isFinite(response.body.timing.saveMs), 'client-local response exposes server-stage timing for diagnosis');
-  console.log(`[perf] client-local 3800-note baseline ${JSON.stringify(response.body.timing)}`);
-  const expectedFingerprint = crypto.createHash('sha256');
-  fullCandidateSet.slice().sort((left, right) => left.relativePath.localeCompare(right.relativePath)).forEach(file => {
-    expectedFingerprint.update(file.relativePath, 'utf8');
-    expectedFingerprint.update('\0');
-    expectedFingerprint.update(file.content.replace(/\0/g, '').slice(0, 30000), 'utf8');
-    expectedFingerprint.update('\0');
-  });
-  assert.equal(response.body.project.settings.workspaceArchiveFingerprint, expectedFingerprint.digest('hex'), 'transport must preserve the complete candidate set for the existing curation path');
-  const notesAfterFirstArchive = store.loadData().notes.filter(note => note.projectId === response.body.project.id).length;
-  const repeated = await request('POST', '/api/fs/scan-client', { folderName: 'over-three-megabytes', client, files: fullCandidateSet });
-  assert.equal(repeated.status, 200, JSON.stringify(repeated.body));
-  assert.equal(repeated.body.duplicate, true, 'a retry of an already archived candidate set is idempotent');
-  assert.equal(store.loadData().notes.filter(note => note.projectId === response.body.project.id).length, notesAfterFirstArchive, 'idempotent retry does not duplicate automatic archive notes');
-  console.log('PASS location/fs API migration, remote filtering, client-local upload validation and host identity');
 }
 
 run().catch(error => { console.error(error.stack || error); process.exitCode = 1; }).finally(() => {
   app.server.close(() => {
     for (const file of [dbFile, `${dbFile}-wal`, `${dbFile}-shm`]) { try { fs.rmSync(file, { force: true }); } catch {} }
     try { fs.rmSync(root, { recursive: true, force: true }); } catch {}
+    process.exit(process.exitCode || 0); // isolated fixture: stop unrelated background timers
   });
 });

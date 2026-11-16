@@ -277,7 +277,6 @@ function resetLogRateLimitState() {
 const BRIDGE_PUSH_RATE_LIMIT_PER_MIN = parseInt(process.env.BRIDGE_PUSH_RATE_LIMIT_PER_MIN, 10) || 60;
 const BRIDGE_PUSH_MAX_BYTES_PER_MIN = parseInt(process.env.BRIDGE_PUSH_MAX_BYTES_PER_MIN, 10) || (100 * 1024 * 1024);
 const bridgePushRateMap = new Map(); // key: tokenId/ip -> [{ time, bytes }] // key: `${tokenId}:${ip}` → [timestamps]
-const clientLocalArchiveInFlight = new Set();
 const vectorInitializationState = {
   phase: 'not_started',
   running: false,
@@ -2368,12 +2367,7 @@ function workspaceProjectRoot(project) {
 }
 
 function workspaceFilePriority(file) {
-  const name = path.basename(file.relativePath).toLowerCase();
-  if (/^readme/.test(name)) return 0;
-  if (['package.json', 'pyproject.toml', 'requirements.txt', 'go.mod', 'cargo.toml'].includes(name)) return 1;
-  if (/^(docs?|architecture|design|decision|plan|roadmap|todo)/.test(file.relativePath.toLowerCase())) return 2;
-  if (/^(src\/)?(main|index|app|server)\./.test(file.relativePath.toLowerCase())) return 3;
-  return 5;
+  return archiveFilter.filePriority(file);
 }
 
 function projectScanFromFiles(rootPath, folderName, files) {
@@ -2599,15 +2593,45 @@ function archiveScannedProject(data, scan, options = {}) {
   return { project, scan, imported: archiveNotes.length, archivedFiles };
 }
 
-function archivedFilesFromExistingNotes(data, projectId, scan) {
-  return scan.candidates.flatMap(candidate => {
-    const title = `${scan.folderName} · ${candidate.relativePath}`;
-    const note = data.notes.find(item => item.projectId === projectId && item.title === title && normalizeTags(item.tags).includes('自动归档'));
-    if (!note) return [];
-    const text = readWorkspaceText({ ...candidate, text: scan.fileContents?.get(candidate.relativePath) || '' });
-    return text.trim() ? [{ relativePath: candidate.relativePath, noteId: note.id, hash: contentHash(text), archivedAt: note.updatedAt || note.createdAt || '' }] : [];
-  });
-}
+const { createClientArchiveJobs, sha256: clientArchiveHash } = require('./client-archive-jobs');
+const clientArchiveJobs = createClientArchiveJobs({
+  store, normaliseFiles: normaliseClientLocalFiles, validateLocation: clientLocalLocation, filter: archiveFilter,
+  startSave: trackSaveStart, endSave: trackSaveEnd,
+  prepare(job, files) {
+    const location = JSON.parse(job.location_json);
+    const scan = projectScanFromFiles(job.folder_name, job.folder_name, files);
+    const subset = { projects: store.listProjects(), notes: [], categories: [] };
+    const result = archiveScannedProject(subset, scan, {
+      location, sourceRoot: `browser:${location.hostId}:${job.folder_name}`, projectRoot: `browser:${job.folder_name}`,
+      fileLabelBase: `browser-local:${job.folder_name}`, continuousArchive: false, preserveClientArchiveSources: true
+    });
+    const summary = subset.notes.find(note => normalizeTags(note.tags).includes('项目扫描'));
+    const oldSummary = store.getDb().prepare("SELECT id,created_at FROM notes WHERE project_id=? AND title=? AND tags_json LIKE '%项目扫描%' ORDER BY created_at LIMIT 1")
+      .get(result.project.id, summary.title);
+    summary.id = oldSummary?.id || `client-summary-${clientArchiveHash(result.project.id)}`;
+    summary.createdAt = oldSummary?.created_at || summary.createdAt;
+    return { project: result.project, summary, summaryCreated: !oldSummary, selectedPaths: scan.candidates.filter(f => scan.fileContents.get(f.relativePath)?.trim()).map(f => f.relativePath) };
+  },
+  buildNote(job, plan, file) {
+    const location = JSON.parse(job.location_json);
+    const scan = projectScanFromFiles(job.folder_name, job.folder_name, [{ relativePath: file.relative_path, text: file.text, bytes: file.bytes, extension: archiveFilter.extensionFor(file.relative_path) }]);
+    const subset = { projects: [plan.project], notes: [], categories: [] };
+    archiveScannedProject(subset, scan, { location, sourceRoot: `browser:${location.hostId}:${job.folder_name}`, fileLabelBase: `browser-local:${job.folder_name}`, continuousArchive: false, preserveClientArchiveSources: true });
+    const note = subset.notes.find(n => !normalizeTags(n.tags).includes('项目扫描'));
+    note.id = `client-source-${clientArchiveHash(`${plan.project.id}\0${file.hash}`)}`;
+    // Reuse older synchronous imports too; their note hash includes the source wrapper.
+    const legacy = store.getDb().prepare("SELECT id,content FROM notes WHERE project_id=? AND title=? AND tags_json LIKE '%自动归档%' ORDER BY created_at")
+      .all(plan.project.id, note.title).find(n => n.content.split('## 来源摘录\n').slice(1).join('## 来源摘录\n') === file.text);
+    if (legacy) note.id = legacy.id;
+    return note;
+  },
+  afterWrite(note, project) {
+    if (cachedIncrementalIndex) cachedIncrementalIndex.updateNote(note, 'upsert');
+    requestBurstDataCache = null;
+    pendingUpdatedNoteIds.add(note.id);
+  },
+  afterFinish() { scheduleVectorAndLinksUpdate(loadData(), [...pendingUpdatedNoteIds]); }
+});
 
 const GITHUB_REPO_URL_PATTERN = /^https:\/\/github\.com\/([A-Za-z0-9][A-Za-z0-9._-]{0,100})\/([A-Za-z0-9][A-Za-z0-9._-]{0,100})(?:\.git)?\/?$/;
 const GITHUB_CLONE_TIMEOUT_MS = 60000;
@@ -3246,6 +3270,28 @@ const server = http.createServer(async (req, res) => {
       store.writeAudit({ tokenId: authInfo.id, tokenName: authInfo.name, action: 'forbidden_admin', ip: req.socket.remoteAddress, detail: pathname });
       return sendJson(res, 403, { error: 'Forbidden: admin scope required' });
     }
+  }
+
+  // Admit/poll before the legacy full-data loader. No archive work in HTTP handlers.
+  if (pathname === '/api/fs/client-jobs' || pathname.startsWith('/api/fs/client-jobs/')) {
+    let deadline;
+    try {
+      if (!['write', 'admin'].includes(authInfo.scope)) return sendJson(res, 403, { error: 'write scope required' });
+      deadline = setTimeout(() => {
+        if (!res.writableEnded) sendJson(res, 408, { error: '任务请求超过 25 秒，请先查询任务状态' });
+        req.destroy();
+      }, 25000);
+      const parts = pathname.split('/').slice(4);
+      if (!parts.length && method === 'POST') return sendJson(res, 202, clientArchiveJobs.create(await parseJsonBody(req, 512 * 1024), authInfo.id));
+      const [id, operation, batchId] = parts;
+      if (parts.length === 1 && method === 'GET') return sendJson(res, 200, clientArchiveJobs.status(id, authInfo.id));
+      if (parts.length === 2 && operation === 'seal' && method === 'POST') return sendJson(res, 202, clientArchiveJobs.seal(id, authInfo.id));
+      if (parts.length === 3 && operation === 'batches' && method === 'POST') return sendJson(res, 202, clientArchiveJobs.upload(id, batchId, await parseJsonBody(req, 8 * 1024 * 1024), authInfo.id));
+      return sendJson(res, 404, { error: '任务接口不存在' });
+    } catch (error) {
+      if (!res.writableEnded) return sendJson(res, error.statusCode || error.status || 400, { error: error.message });
+    } finally { clearTimeout(deadline); }
+    return;
   }
 
   // ── [Phase 2] 使用统计 REST APIs ──
@@ -4170,51 +4216,7 @@ const server = http.createServer(async (req, res) => {
     }
   }
   if (pathname === '/api/fs/scan-client' && method === 'POST') {
-    const t0 = Date.now();
-    const timing = {};
-    try {
-      const body = await parseJsonBody(req, ARCHIVE_MAX_CLIENT_REQUEST_BYTES, { onMetrics: metrics => Object.assign(timing, metrics) });
-      const folderName = String(body?.folderName || '').trim().replace(/[\\/]+/g, ' ').slice(0, 120);
-      if (!folderName || folderName.includes('\0')) throw new Error('请填写有效的文件夹名称');
-      const normalizeStartedAt = Date.now();
-      const files = normaliseClientLocalFiles(body?.files);
-      const uploadedBytes = files.reduce((total, file) => total + file.bytes, 0);
-      if (uploadedBytes > ARCHIVE_MAX_CLIENT_UPLOAD_BYTES) throw new Error(`上传内容超过 ${Math.floor(ARCHIVE_MAX_CLIENT_UPLOAD_BYTES / 1024 / 1024)} MB 限制`);
-      const location = clientLocalLocation(body?.client, folderName);
-      timing.normalizeMs = Date.now() - normalizeStartedAt;
-      const archiveStartedAt = Date.now();
-      const scan = projectScanFromFiles(folderName, folderName, files);
-      const existing = activeProjects(data).find(project => project.location?.hostId === location.hostId && workspaceProjectRoot(project) === folderName);
-      if (existing?.settings?.workspaceArchiveFingerprint === scan.fingerprint) {
-        timing.archiveMs = Date.now() - archiveStartedAt;
-        timing.saveMs = 0;
-        timing.totalMs = Date.now() - t0;
-        store.recordUsageEvent({ eventType: 'workspace_archive', source: '/api/fs/scan-client', success: 1, durationMs: timing.totalMs, resultCount: 0, projectId: existing.id, metadata: { ...timing, duplicate: true, status: 'duplicate' } });
-        store.writeAudit({ tokenId: authInfo.id, tokenName: authInfo.name, action: 'client_local_workspace_archive_duplicate', ip: req.socket.remoteAddress, resourceId: existing.id, detail: JSON.stringify({ fileCount: files.length, uploadedBytes, hostId: location.hostId, fingerprint: scan.fingerprint }) });
-        return sendJson(res, 200, { success: true, duplicate: true, project: existing, scan, imported: 0, archivedFiles: archivedFilesFromExistingNotes(data, existing.id, scan), timing });
-      }
-      const requestKey = contentHash(`${location.hostId}\0${folderName}\0${scan.fingerprint}`);
-      if (clientLocalArchiveInFlight.has(requestKey)) throw new Error('相同内容正在归档中，请勿重复提交');
-      clientLocalArchiveInFlight.add(requestKey);
-      let archived;
-      try {
-        archived = archiveScannedProject(data, scan, { location, sourceRoot: `browser:${location.hostId}:${folderName}`, projectRoot: `browser:${folderName}`, fileLabelBase: `browser-local:${folderName}`, continuousArchive: false, preserveClientArchiveSources: true });
-        timing.archiveMs = Date.now() - archiveStartedAt;
-        const saveStartedAt = Date.now();
-        saveData(data);
-        timing.saveMs = Date.now() - saveStartedAt;
-      } finally {
-        clientLocalArchiveInFlight.delete(requestKey);
-      }
-      timing.totalMs = Date.now() - t0;
-      store.recordUsageEvent({ eventType: 'workspace_archive', source: '/api/fs/scan-client', success: 1, durationMs: timing.totalMs, resultCount: archived.imported, projectId: archived.project.id, metadata: { ...timing, status: 'completed' } });
-      store.writeAudit({ tokenId: authInfo.id, tokenName: authInfo.name, action: 'client_local_workspace_archive', ip: req.socket.remoteAddress, resourceId: archived.project.id, detail: JSON.stringify({ fileCount: files.length, uploadedBytes, hostId: location.hostId, fingerprint: scan.fingerprint, timing }) });
-      return sendJson(res, 201, { success: true, ...archived, timing });
-    } catch (error) {
-      timing.totalMs = Date.now() - t0;
-      store.recordUsageEvent({ eventType: 'workspace_archive', source: '/api/fs/scan-client', success: 0, durationMs: timing.totalMs, resultCount: 0, errorCode: classifyGeneralError(error), metadata: { ...timing, status: 'failed' } });
-      return sendJson(res, 400, { error: error.message || '浏览器本地文件夹归档失败' });
-    }
+    return sendJson(res, 410, { error: '旧版同步上传接口已停用，请刷新页面后使用后台归档任务', jobsUrl: '/api/fs/client-jobs' });
   }
   if (pathname === '/api/workspace-projects' && method === 'GET') {
     const listing = listWorkspaceProjects();
