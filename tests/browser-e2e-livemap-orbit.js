@@ -442,15 +442,17 @@ async function main() {
   await new Promise(r => setTimeout(r, 600));
   // Save full-size screenshot of live map with 260 nodes
   const screenshotBuf = await cdpSend("Page.captureScreenshot", { format: "png" });
-  fs.writeFileSync("livemap-orbit-260-nodes.png", Buffer.from(screenshotBuf.result.data, "base64"));
-  console.log("[E2E Orbit] Saved full-size screenshot: livemap-orbit-260-nodes.png");
+  const artifactsDir = path.resolve("artifacts"); if (!fs.existsSync(artifactsDir)) fs.mkdirSync(artifactsDir, { recursive: true });
+  const shotOut = path.join(artifactsDir, "livemap-orbit-260-nodes.png");
+  fs.writeFileSync(shotOut, Buffer.from(screenshotBuf.result.data, "base64"));
+  console.log("[E2E Orbit] Saved full-size screenshot: " + shotOut);
 
   // Compile video using ffmpeg
   console.log("[E2E Orbit] Compiling " + (frameIdx - 1) + " captured frames into livemap-rotation.mp4 using ffmpeg...");
   try {
     const artifactsDir = path.resolve("artifacts"); if (!fs.existsSync(artifactsDir)) fs.mkdirSync(artifactsDir, { recursive: true }); const videoOut = path.join(artifactsDir, "livemap-rotation.mp4"); const ffmpegCmd = "ffmpeg -y -framerate 12 -i \"" + path.join(framesDir, "frame_%04d.png") + "\" -c:v libx264 -pix_fmt yuv420p \"" + videoOut + "\"";
     cp.execSync(ffmpegCmd, { stdio: "inherit" });
-    const stat = fs.statSync("livemap-rotation.mp4");
+    const stat = fs.statSync(videoOut);
     console.log("[E2E Orbit] Video successfully compiled: livemap-rotation.mp4 (" + stat.size + " bytes)");
   } catch (err) {
     console.error("[E2E Orbit ffmpeg error]:", err.message);
