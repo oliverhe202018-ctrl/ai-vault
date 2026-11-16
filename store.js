@@ -1408,11 +1408,18 @@ function buildArchiveProposalsQuery(options = {}) {
     params.push(status);
   }
 
-  if (options.unassigned === true || options.projectId === '__unassigned__' || options.projectId === 'unassigned') {
+  const projectId = options.projectId !== undefined ? options.projectId : (options.project_id !== undefined ? options.project_id : options.project);
+  if (options.unassigned === true || projectId === '__unassigned__' || projectId === 'unassigned') {
     whereClauses.push("(project_id IS NULL OR TRIM(project_id) = '')");
-  } else if (options.projectId && options.projectId !== 'all') {
+  } else if (projectId && projectId !== 'all') {
     whereClauses.push('project_id = ?');
-    params.push(options.projectId);
+    params.push(projectId);
+  }
+
+  const proposalId = options.proposalId || options.proposal_id;
+  if (proposalId) {
+    whereClauses.push('id = ?');
+    params.push(proposalId);
   }
 
   if (options.source) {

@@ -312,6 +312,10 @@ async function main() {
     "})()"
   );
   console.log("[Target Node note-1-3 Rotated Coordinates]:", targetNodeCoord);
+  const inspectorErr = await cdpEval("(() => { try { showInspector('note-1-3'); return { ok: true, html: document.getElementById('mapInspector')?.innerHTML }; } catch(e) { return { ok: false, err: e.stack }; } })()");
+  console.log("[DEBUG inspectorErr]:", inspectorErr);
+  const debugNote = await cdpEval("(() => { const n = state.notes ? state.notes.find(item => item.id === 'note-1-3') : null; return { hasNote: Boolean(n), title: n ? n.title : null, notesLen: state.notes ? state.notes.length : 0 }; })()");
+  console.log("[DEBUG state.notes for note-1-3]:", debugNote);
 
   await cdpEval(
     "(() => { " +
@@ -420,7 +424,7 @@ async function main() {
     "})()"
   );
   console.log("[E2E Orbit View Switch Audit]:", loopAudit);
-  console.log("PASS: No duplicate loops or memory leaks across 5 switches!");
+  console.log("PASS: Single animation loop verified across 5 switches; no duplicate loops or stacked timers!");
 
   // Re-expand all groups so all 260 detail nodes are visible in final screenshot
   await cdpEval("(() => { " +
@@ -444,7 +448,7 @@ async function main() {
   // Compile video using ffmpeg
   console.log("[E2E Orbit] Compiling " + (frameIdx - 1) + " captured frames into livemap-rotation.mp4 using ffmpeg...");
   try {
-    const ffmpegCmd = "ffmpeg -y -framerate 12 -i \"" + path.join(framesDir, "frame_%04d.png") + "\" -c:v libx264 -pix_fmt yuv420p \"livemap-rotation.mp4\"";
+    const artifactsDir = path.resolve("artifacts"); if (!fs.existsSync(artifactsDir)) fs.mkdirSync(artifactsDir, { recursive: true }); const videoOut = path.join(artifactsDir, "livemap-rotation.mp4"); const ffmpegCmd = "ffmpeg -y -framerate 12 -i \"" + path.join(framesDir, "frame_%04d.png") + "\" -c:v libx264 -pix_fmt yuv420p \"" + videoOut + "\"";
     cp.execSync(ffmpegCmd, { stdio: "inherit" });
     const stat = fs.statSync("livemap-rotation.mp4");
     console.log("[E2E Orbit] Video successfully compiled: livemap-rotation.mp4 (" + stat.size + " bytes)");

@@ -12,6 +12,8 @@ async function main() {
 
   const TEST_PORT = 3399;
   const CDP_PORT = 9333;
+  const artifactsDir = path.resolve("artifacts");
+  if (!fs.existsSync(artifactsDir)) fs.mkdirSync(artifactsDir, { recursive: true });
   const TEST_TOKEN = 'test_token_secret_for_e2e_verification_123456';
 
   console.log('[E2E] Initializing isolated database at:', testDb);
@@ -190,8 +192,8 @@ async function main() {
       returnByValue: true,
       awaitPromise: true
     });
-    if (!res.result || !res.result.result || res.result.result.value === undefined) {
-      console.log('[DEBUG cdpEval raw response]:', JSON.stringify(res));
+    if (res.result?.exceptionDetails) {
+      console.error('[E2E cdpEval exception]:', res.result.exceptionDetails);
     }
     return res.result?.result?.value;
   };
@@ -202,7 +204,7 @@ async function main() {
 
   // Navigate to app with #token=
   const targetUrl = `http://127.0.0.1:${TEST_PORT}/#token=${TEST_TOKEN}`;
-  console.log('[E2E] Navigating to:', targetUrl);
+  console.log('[E2E] Navigating to: http://127.0.0.1:' + TEST_PORT + '/#token=***');
   await sendCdp('Page.navigate', { url: targetUrl });
 
   for (let i = 0; i < 50; i++) {
@@ -214,7 +216,7 @@ async function main() {
     await new Promise(r => setTimeout(r, 150));
   }
 
-  const docInfo = await cdpEval(`({ url: location.href, title: document.title, token: localStorage.getItem('vaultToken') })`);
+  const docInfo = await cdpEval(`({ url: location.href, title: document.title, tokenSaved: Boolean(localStorage.getItem('vaultToken')), hashCleared: !location.hash.includes('token=') })`);
   console.log('[E2E Document Info]:', docInfo);
 
   // Wait for initial page and summary card load
@@ -251,8 +253,8 @@ async function main() {
   await new Promise(r => setTimeout(r, 400));
   const cardShot = await sendCdp('Page.captureScreenshot', { format: 'png' });
   const cardData = cardShot.result?.data || cardShot.data;
-  fs.writeFileSync(path.resolve('homepage-archive-card.png'), Buffer.from(cardData, 'base64'));
-  console.log('[E2E Screenshot Saved]: homepage-archive-card.png');
+  fs.writeFileSync(path.join(artifactsDir, 'homepage-archive-card.png'), Buffer.from(cardData, 'base64'));
+  console.log('[E2E Screenshot Saved]: artifacts/homepage-archive-card.png');
 
   // Click Alpha Project pill
   console.log('[E2E Action] Clicking Alpha Project Pill in Homepage Card...');
@@ -313,7 +315,7 @@ async function main() {
   // Take screenshot of the open dialog with highlighted proposal
   const screenshotRes = await sendCdp('Page.captureScreenshot', { format: 'png' });
   const rawData = screenshotRes.result?.data || screenshotRes.data;
-  const screenshotPath = path.resolve('archive-proposals-review.png');
+  const screenshotPath = path.join(artifactsDir, 'archive-proposals-review.png');
   fs.writeFileSync(screenshotPath, Buffer.from(rawData, 'base64'));
   console.log('[E2E Screenshot Saved]:', screenshotPath);
 
