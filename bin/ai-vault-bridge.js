@@ -595,8 +595,13 @@ async function main() {
   }
 
   let stopping = false;
+  let activeSleepTimer = null;
   const cleanup = () => {
     stopping = true;
+    if (activeSleepTimer) {
+      clearTimeout(activeSleepTimer);
+      activeSleepTimer = null;
+    }
     if (!config.dryRun) releaseLock(config.lockFile);
   };
   process.on('exit', () => { if (!config.dryRun) releaseLock(config.lockFile); });
@@ -658,8 +663,10 @@ async function main() {
 
     if (stopping) break;
     await new Promise(resolve => {
-      const timer = setTimeout(resolve, waitMs);
-      timer.unref && timer.unref();
+      activeSleepTimer = setTimeout(() => {
+        activeSleepTimer = null;
+        resolve();
+      }, waitMs);
     });
   }
 }
