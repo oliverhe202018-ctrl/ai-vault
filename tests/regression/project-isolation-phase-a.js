@@ -160,18 +160,10 @@ async function main() {
     assert(readB.structuredContent.projectId === PROJECT_B, 'read_evidence structured output exposes project_id');
     assert(readB.content[0].text.includes(`project_id: ${PROJECT_B}`), 'read_evidence text visibly labels project_id');
 
-    const proposalResult = await rpc('propose_archive', {
-      project_id: PROJECT_B,
-      title: 'Project B proposal',
-      kind: '研究',
-      summary: 'proposal isolation'
-    });
-    assert(proposalResult.structuredContent.proposal.projectId === PROJECT_B,
-      'propose_archive preserves explicit project_id');
     const queueB = await rpc('get_archive_queue', { project_id: PROJECT_B });
-    assert(queueB.structuredContent.proposals.some(item => item.title === 'Project B proposal'),
-      'get_archive_queue returns current project proposal');
-    assert(queueB.structuredContent.proposals.every(item => item.projectId === PROJECT_B),
+    assert(Array.isArray(queueB.structuredContent.suggestions),
+      'get_archive_queue returns note-issues suggestions array');
+    assert(queueB.structuredContent.suggestions.every(item => !item.projectId || item.projectId === PROJECT_B),
       'get_archive_queue excludes other projects');
     assert(!serverStderr.value.includes('[COMPAT-WARNING]'),
       'explicit project_id calls from the known MCP caller emit no compatibility warnings');
@@ -181,12 +173,7 @@ async function main() {
     legacyResults.push(await rpc('search_vault', { query: 'compat-personal' }));
     legacyResults.push(await rpc('retrieve_evidence', { query: 'compat-personal', mode: 'keyword' }));
     legacyResults.push(await rpc('get_context_pack', { task: 'compat-personal' }));
-    legacyResults.push(await rpc('propose_archive', {
-      title: 'Legacy compat proposal',
-      kind: '研究',
-      summary: 'missing project compatibility path'
-    }));
-    assert(legacyResults.every(result => !result.isError), 'legacy read/proposal calls remain functional with compatibility warnings');
+    assert(legacyResults.every(result => !result.isError), 'legacy read calls remain functional with compatibility warnings');
 
     const missingSave = await rpc('save_memory', {
       title: 'Legacy compat save',
@@ -198,8 +185,8 @@ async function main() {
 
     await new Promise(resolve => setTimeout(resolve, 200));
     const warnings = serverStderr.value.split(/\r?\n/).filter(line => line.includes('[COMPAT-WARNING]'));
-    assert(warnings.length >= 4, 'legacy missing-project read/proposal calls emit COMPAT-WARNING');
-    assert(warnings.every(line => /endpoint=\/api\/(notes|retrieve|archive\/proposals)/.test(line)),
+    assert(warnings.length >= 3, 'legacy missing-project read calls emit COMPAT-WARNING');
+    assert(warnings.every(line => /endpoint=\/api\/(notes|retrieve)/.test(line)),
       'COMPAT-WARNING includes endpoint');
     assert(warnings.every(line => /caller_hint=ai-vault-mcp\/1\.4\.0/.test(line)),
       'COMPAT-WARNING includes caller hint');
@@ -211,8 +198,6 @@ async function main() {
     const personalNotes = store.loadData().notes.filter(item => item.projectId === 'personal-vault');
     assert(!personalNotes.some(item => item.title === 'Legacy compat save'),
       'missing-project save does not create a personal-vault note');
-    assert(store.loadArchiveProposals('personal-vault').some(item => item.title === 'Legacy compat proposal'),
-      'legacy missing-project proposal falls back to personal-vault');
   } finally {
     mcp.kill();
     server.kill();

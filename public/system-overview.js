@@ -270,12 +270,15 @@
       }
     }
 
-    // Proposals health
+    // Bridge ingest health
     if (proposalHealth) {
       try {
-        const data = await fetchJsonWithTimeout('/api/archive/proposals');
-        const count = (data.proposals || []).length;
-        proposalHealth.innerHTML = `<span>${count} 条草稿待处理</span>`;
+        const data = await fetchJsonWithTimeout('/api/sync/bridge/status');
+        const bySource = data.bySource || {};
+        const total = ['codex', 'trae', 'hermes', 'antigravity'].reduce(
+          (sum, key) => sum + Number((bySource[key] && bySource[key].count) || 0), 0
+        );
+        proposalHealth.innerHTML = `<span style="color:#7ee2a8">✓ 已启用 · ${total} 条直连笔记</span>`;
       } catch (err) {
         proposalHealth.innerHTML = `<span style="color:#ff9999">错误: ${err.message}</span>`;
       }

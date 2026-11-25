@@ -113,6 +113,9 @@ function createFreshnessProposals(scan, now = new Date(), options = {}) {
 
 function runFreshnessScan(options = {}) {
   const scan = scanFreshnessCandidates(options);
+  if (options.createProposals !== true) {
+    return { ...scan, proposals: [], retired: true, proposalsRetired: true };
+  }
   const proposals = createFreshnessProposals(scan, options.now ? new Date(options.now) : new Date(), options);
   return { ...scan, proposals };
 }

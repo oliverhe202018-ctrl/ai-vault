@@ -10,7 +10,7 @@
 #
 # Token Scope 说明：
 #   - read  scope：仅检索（search_vault / retrieve_evidence / get_context_pack）
-#   - write scope：可写笔记（save_memory / propose_archive）
+#   - write scope：可写笔记（save_memory / bridge ingest）
 #   - admin scope：可管理 token / 审计日志 / 索引重建
 #   Codex 作为 Agent 需要检索 + 归档，建议使用 write scope。
 
@@ -44,8 +44,7 @@ AI_VAULT_TOKEN = "<YOUR_TOKEN_HERE>"
 #   - retrieve_evidence   混合检索（关键词 + 向量 RRF），返回置信度
 #   - get_context_pack    组装任务上下文包（Markdown 格式）
 #   - list_projects       列出可用项目
-#   - get_archive_queue    查看待归档笔记
-#   - propose_archive     提交归档草稿（进入收件箱待确认）
+#   - get_archive_queue    查看缺少标签/分类/双链的待整理笔记（/api/notes/issues）
 #   - save_memory         保存正式笔记（永久记忆）
 #
 # 在 Codex 中使用：

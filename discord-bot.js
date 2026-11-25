@@ -192,60 +192,37 @@ async function handleVaultQueue(interaction) {
   const projectId = interaction.options.getString('project', true);
   await interaction.deferReply();
   try {
-    const payload = await apiRequest('GET', '/api/archive/proposals', { query: { project: projectId } });
-    const proposals = (payload && payload.proposals) || [];
-    if (!proposals.length) {
-      await interaction.editReply({ content: '📭 归档建议队列为空。', ephemeral: false });
+    const payload = await apiRequest('GET', '/api/notes/issues', { query: { project: projectId } });
+    const issues = (payload && payload.notes) || [];
+    if (!issues.length) {
+      await interaction.editReply({ content: '📭 当前项目没有待补全元数据/链接的笔记。', ephemeral: false });
       return;
     }
     const embed = new EmbedBuilder()
-      .setTitle('📋 归档建议队列')
+      .setTitle('📋 待补全元数据笔记清单')
       .setColor(0xffc857)
-      .setDescription(`共 ${proposals.length} 条待确认草稿（按按钮确认或丢弃）`)
+      .setDescription(`共 ${issues.length} 条笔记缺少类型、标签或双链`)
       .setTimestamp();
-    proposals.slice(0, 5).forEach((p, i) => {
+    issues.slice(0, 5).forEach((n, i) => {
       embed.addFields({
-        name: `${i + 1}. ${p.title || '(无标题)'}`,
-        value: `类型：${p.kind || '知识'} | 摘要：${String(p.summary || '').slice(0, 200) || '(无)'}\nID: \`${p.id}\``.slice(0, 1024),
+        name: `${i + 1}. ${n.title || '(无标题)'}`,
+        value: `问题：${(n.issues || []).join('、') || '待补全'}\nID: \`${n.id}\``.slice(0, 1024),
         inline: false
       });
     });
-    const row = new ActionRowBuilder().addComponents(
-      new ButtonBuilder().setCustomId('vault_queue_accept').setLabel('确认归档').setStyle(ButtonStyle.Success),
-      new ButtonBuilder().setCustomId('vault_queue_discard').setLabel('丢弃').setStyle(ButtonStyle.Danger),
-      new ButtonBuilder().setCustomId('vault_queue_next').setLabel('查看更多').setStyle(ButtonStyle.Secondary).setDisabled(proposals.length <= 5)
-    );
-    await interaction.editReply({ embeds: [embed], components: [row] });
+    await interaction.editReply({ embeds: [embed] });
   } catch (e) {
     await interaction.editReply({ content: `❌ 队列读取失败：${e.message}`, ephemeral: true });
   }
 }
 
-// [P3-T3] 按钮交互：确认/丢弃归档草稿
+// [P3-T3] 按钮交互：归档建议草稿功能已下线
 async function handleButton(interaction) {
   if (interaction.customId !== 'vault_queue_accept' && interaction.customId !== 'vault_queue_discard') {
     return;
   }
   await interaction.deferUpdate();
-  const embed = interaction.message.embeds[0];
-  const firstField = embed && embed.fields && embed.fields[0];
-  const idMatch = firstField && firstField.value && String(firstField.value).match(/ID: `([^`]+)`/);
-  const proposalId = idMatch ? idMatch[1] : null;
-  if (!proposalId) {
-    await interaction.followUp({ content: '❌ 无法识别草稿 ID。', ephemeral: true });
-    return;
-  }
-  try {
-    if (interaction.customId === 'vault_queue_accept') {
-      await apiRequest('POST', '/api/archive/proposals/accept', { body: { proposalId } });
-      await interaction.followUp({ content: `✅ 草稿 \`${proposalId}\` 已确认并转为正式笔记。`, ephemeral: true });
-    } else {
-      await apiRequest('DELETE', `/api/archive/proposals/${encodeURIComponent(proposalId)}`);
-      await interaction.followUp({ content: `🗑️ 草稿 \`${proposalId}\` 已丢弃。`, ephemeral: true });
-    }
-  } catch (e) {
-    await interaction.followUp({ content: `❌ 操作失败：${e.message}`, ephemeral: true });
-  }
+  await interaction.followUp({ content: 'ℹ️ 归档建议草稿功能已下线，会话将直接通过 Bridge 或 `/vault-save` 入库。', ephemeral: true });
 }
 
 // [P3-T3] Discord 客户端

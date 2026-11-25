@@ -5,7 +5,7 @@
 1. **检索优先**：回答项目相关问题前，**必须**先调用 `retrieve_evidence` 检索 AI Vault
 2. **证据引用**：只引用 Vault 返回的证据，不要编造不存在的内容
 3. **置信度阈值**：当 `found=false` 或 `confidence < 0.35` 时，明确说"Vault 中没有相关资料"
-4. **显式项目参数**：调用 `search_vault`、`retrieve_evidence`、`get_context_pack`、`save_memory`、`propose_archive` 时，必须显式传入 `project_id="<当前项目ID>"`；统一使用 snake_case 参数名
+4. **显式项目参数**：调用 `search_vault`、`retrieve_evidence`、`get_context_pack`、`save_memory`、`get_archive_queue` 时，必须显式传入 `project_id="<当前项目ID>"`；统一使用 snake_case 参数名
 5. **VPS/远程主机权威来源**：需要连接、部署或扫描 VPS 时，必须先读取当前实例的 `vault-remote-hosts.json`（systemd 部署则为 `AI_VAULT_DATA_DIR/vault-remote-hosts.json`）。该文件是 SSH 目标、显示名称及允许扫描根路径的唯一真实来源；不得猜测地址、不得依赖旧会话内容、也不得重复向用户索要文件中已有的信息。
 
 ## 数据库写入完整性规则
@@ -40,9 +40,8 @@
 
 ### 归档检查流程
 
-1. **任务收尾时**：调用 `get_archive_queue` 检查是否有待整理的笔记
-2. **产生新结论时**：调用 `save_memory` 直接保存（用户已确认）
-3. **不确定是否值得保存时**：调用 `propose_archive` 提交草稿，待用户在 UI 中确认
+1. **任务收尾时**：调用 `get_archive_queue` 检查是否有缺少标签/分类/双链的待整理笔记（`/api/notes/issues`）
+2. **产生新结论时**：调用 `save_memory`（或 `vault-save` CLI）直接保存正式笔记（本地对话另由 Bridge 守护进程自动增量同步兜底）
 
 ### 归档内容要求
 
@@ -56,8 +55,7 @@
 |------|------|-----------|
 | 开始任务 | `retrieve_evidence` | `{"project_id":"<当前项目ID>","query":"之前关于 X 的决策"}` |
 | 任务结束 | `save_memory` | `{"project_id":"<当前项目ID>","title":"...","kind":"决策","content":"..."}` |
-| 不确定 | `propose_archive` | `{"project_id":"<当前项目ID>","title":"...","summary":"..."}` |
-| 检查待办 | `get_archive_queue` | `{"project_id":"<当前项目ID>"}` |
+| 检查待办 | `get_archive_queue` | `{"project_id":"<当前项目ID>"}`（返回 `/api/notes/issues`） |
 
 ## WRAP-UP GATE（强制归档检查点）
 
@@ -66,14 +64,14 @@
 1. **代码开发任务完成**：新增/修改代码后，提取关键决策或 SOP
 2. **架构审查/深度分析完成**：保存研究发现和结论
 3. **问题排查/调试完成**：记录根因分析和解决方案
-4. **用户明确说"记住/保存/归档"**：立即调用 `save_memory` 或 `propose_archive`
+4. **用户明确说"记住/保存/归档"**：立即调用 `save_memory`
 
 ### 检查流程
 
 ```
 任务结束 → 检查是否产生新结论/决策/SOP
-  ├─ 是 → 调用 save_memory（用户已确认）或 propose_archive（待确认）
-  └─ 否 → 调用 get_archive_queue 检查是否有遗漏
+  ├─ 是 → 调用 save_memory 直接入库（归档建议草稿队列已下线）
+  └─ 否 → 调用 get_archive_queue 检查是否有待补全标签/链接的笔记
 ```
 
 ### 触发条件

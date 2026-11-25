@@ -213,11 +213,11 @@ async function runTests() {
   });
   assert.strictEqual(distillRes.status, 201, 'POST /api/notes/distill-sop 应返回 201');
   assert.strictEqual(distillRes.body.success, true);
-  assert(distillRes.body.proposal.id, '应返回生成的 proposal 对象');
-  assert.strictEqual(distillRes.body.proposal.kind, 'SOP');
-  assert.strictEqual(distillRes.body.proposal.source, 'distilled-sop');
-  const distillPropId = distillRes.body.proposal.id;
-  console.log('✓ POST /api/notes/distill-sop 成功提炼 SOP 规则写入 archive_queue');
+  assert(distillRes.body.note && distillRes.body.note.id, '应返回生成的 note 对象');
+  assert.strictEqual(distillRes.body.note.kind, 'SOP');
+  assert.strictEqual(distillRes.body.note.source, 'distilled-sop');
+  const distillNoteId = distillRes.body.note.id;
+  console.log('✓ POST /api/notes/distill-sop 成功直接提炼 SOP 规则入库 notes');
 
   // 5.3 GET /api/retrieve (验证 citationTrace)
   const retrieveRes = await apiGet('/api/retrieve?q=' + encodeURIComponent('限流') + '&project=personal-vault&limit=3');
@@ -231,8 +231,8 @@ async function runTests() {
   }
   console.log('✓ GET /api/retrieve 响应成功携带 citationTrace 可解释性依据');
 
-  // 清理 distill 生成的测试提案
-  db.prepare('DELETE FROM archive_queue WHERE id=?').run(distillPropId);
+  // 清理 distill 生成的测试笔记
+  db.prepare('DELETE FROM notes WHERE id=?').run(distillNoteId);
 
   // 清理测试数据（保留 audit_log 只追加原则，不 DELETE audit_log）
   db.prepare('DELETE FROM notes WHERE id=?').run(testNoteId);

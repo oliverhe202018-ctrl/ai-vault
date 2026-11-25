@@ -380,11 +380,11 @@ cat /var/lib/ai-vault/.vault-token # 首次启动生成的 admin token（数据�
 
 ### 10.1 会话自动桥接（auto-bridge）在 Linux 上的行为
 
-`scripts/auto-bridge.js` 扫描本机 Codex CLI / Trae CN / Hermes Desktop 的会话目录并同步到 `session-inbox/`。在 Linux VPS 上：
+`bin/ai-vault-bridge.js`（及 `lib/bridge-parsers.js`）增量扫描本机 **Codex**、**Trae CN / TRAE SOLO CN**、**Hermes Desktop**、**Antigravity** 四类会话源，并经 `POST /api/sync/bridge/ingest` 直连入库。在 Linux 上：
 
-- **Codex**（`~/.codex/sessions`）和 **Trae memory**（`~/.trae-cn/memory`）使用 dotfile 路径，跨平台可用。
-- **Hermes** 和 **Trae SOLO DB** 使用 Windows `AppData` 路径，Linux 上不存在 → `existsSync` 守卫使其静默返回空结果，不崩溃。
-- VPS 上通常不运行这些桌面工具，零结果是正确行为，无需额外配置。
+- **Codex**（`~/.codex`）、**Trae memory**（`~/.trae-cn/memory`）与 **Antigravity**（`~/.gemini/antigravity`）使用 dotfile 路径，跨平台可用。
+- **Hermes Desktop**（`%LOCALAPPDATA%/hermes` / `~/.hermes`）与 Windows `AppData` 路径在无对应目录时由 `existsSync` 守卫静默跳过，不崩溃。
+- 服务端（Linux VPS）通常不运行这些桌面工具，由开发机（Windows 通过 `scripts/setup-bridge-autostart.ps1` 注册计划任务 `AI Vault Bridge Daemon`，或 Linux 通过 `node bin/ai-vault-bridge.js --daemon`）向远程 `https://<domain>/api/sync/bridge/ingest` 推送。
 
 ---
 

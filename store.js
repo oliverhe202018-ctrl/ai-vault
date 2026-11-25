@@ -2701,6 +2701,80 @@ function findNoteIdByHash(projectId, hash) {
   return row ? row.id : null;
 }
 
+function findActiveNoteBySessionKey(sourceSessionKey) {
+  const key = String(sourceSessionKey || '').trim();
+  if (!key) return null;
+  const escaped = key.replace(/[\\%_]/g, ch => `\\${ch}`);
+  const rows = getDb().prepare(`
+    SELECT * FROM notes
+    WHERE COALESCE(merged_to, '') = ''
+      AND COALESCE(supersedes_id, '') = ''
+      AND derived_from LIKE ? ESCAPE '\\'
+    ORDER BY updated_at DESC
+    LIMIT 25
+  `).all(`%${escaped}%`);
+  for (const row of rows) {
+    const note = rowToNote(row);
+    if (note.derivedFrom && note.derivedFrom.sourceSessionKey === key) {
+      return note;
+    }
+  }
+  return null;
+}
+
+function loadProjects() {
+  return getDb().prepare('SELECT * FROM projects').all().map(p => ({
+    id: p.id,
+    name: p.name,
+    description: p.description || '',
+    color: p.color || '#55b8ff',
+    settings: parseJson(p.settings_json, {}),
+    location: parseJson(p.location_json, null),
+    mergedInto: p.merged_into || null,
+    createdAt: p.created_at,
+    updatedAt: p.updated_at
+  }));
+}
+
+function loadProfileNoteMetadata() {
+  return getDb().prepare(`
+    SELECT id, project_id, title, kind, substr(content, 1, 600) AS core_excerpt,
+           tags_json, pin, hit_count, updated_at, merged_to, supersedes_id
+    FROM notes
+    WHERE COALESCE(merged_to, '') = '' AND COALESCE(supersedes_id, '') = ''
+  `).all();
+}
+
+function getBridgeIngestStats(limit = 10) {
+  const db = getDb();
+  const recentBatches = db.prepare(`
+    SELECT timestamp, token_name, resource_id, detail
+    FROM audit_log
+    WHERE action = 'bridge_ingest_batch'
+    ORDER BY timestamp DESC
+    LIMIT ?
+  `).all(Math.max(1, Math.min(50, Number(limit) || 10))).map(row => ({
+    timestamp: row.timestamp,
+    tokenName: row.token_name,
+    batchId: row.resource_id,
+    detail: parseJson(row.detail, {})
+  }));
+  const bySourceRows = db.prepare(`
+    SELECT source, COUNT(*) AS count, MAX(updated_at) AS last_updated_at
+    FROM notes
+    WHERE source LIKE 'bridge-ingest:%'
+      AND COALESCE(merged_to, '') = ''
+      AND COALESCE(supersedes_id, '') = ''
+    GROUP BY source
+  `).all();
+  const bySource = {};
+  for (const row of bySourceRows) {
+    const tool = String(row.source || '').replace(/^bridge-ingest:/, '');
+    bySource[tool] = { count: row.count, lastUpdatedAt: row.last_updated_at };
+  }
+  return { bySource, recentBatches };
+}
+
 // ── [P1] MOC 数据层：基线笔记选取 / 同 scope 活跃 MOC 查找 / MOC 专用写入 ──
 function getMocBaseNotes(projectId, filter = {}) {
   const clauses = ["COALESCE(merged_to,'')=''", "COALESCE(supersedes_id,'')=''", 'COALESCE(auto_generated,0)=0'];
@@ -3495,7 +3569,7 @@ module.exports = {
   mergeProjects,
   saveEntity, listEntities, saveEntityLink, getEntityLinks, getNoteEntities, getCrossProjectEntities,
   saveHandoff, getLatestHandoff, listHandoffs,
-  rowToNote, markNoteSuperseded, supersedeNote, getVersionChain, getCurrentNotes, computeContentHash, findNoteIdByHash,
+  rowToNote, markNoteSuperseded, supersedeNote, getVersionChain, getCurrentNotes, computeContentHash, findNoteIdByHash, findActiveNoteBySessionKey, loadProjects, loadProfileNoteMetadata, getBridgeIngestStats,
   getMocBaseNotes, findActiveMoc, saveMocNote,
   getProjectDigestBaseNotes, listProjectDigests, findLatestProjectDigest, saveProjectDigestNote,
   recordUsageEvent, getUsageSummary, getUsageTimeseries, getUsageBreakdown, getRecentUsageEvents

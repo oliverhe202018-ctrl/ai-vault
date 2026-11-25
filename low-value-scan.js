@@ -76,6 +76,9 @@ function createLowValueProposals(scan, now = new Date(), options = {}) {
 
 function runLowValueScan(options = {}) {
   const scan = scanLowValueCandidates(options);
+  if (options.createProposals !== true) {
+    return { ...scan, proposals: [], retired: true, proposalsRetired: true };
+  }
   const proposals = createLowValueProposals(scan, options.now ? new Date(options.now) : new Date(), options);
   return { ...scan, proposals };
 }

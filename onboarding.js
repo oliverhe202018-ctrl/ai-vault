@@ -186,6 +186,9 @@ function runProjectOnboardingCheck(options) {
   if (status.complete) return { status, proposal: null, created: false };
   const proposal = buildOnboardingProposal(options.project, options.notes, status, options.now);
   const result = options.createProposalIfAbsent(proposal);
+  if (result && result.retired) {
+    return { status, proposal: null, created: false, duplicate: false, retired: true };
+  }
   return { status, proposal: result.proposal || proposal, created: Boolean(result.created), duplicate: result.reason === 'duplicate' };
 }
 

@@ -79,7 +79,7 @@ function runTitleClusterCollapse(options = {}) {
   // 非高置信簇（以及关闭自动折叠时的高置信簇）→ 每项目一条人工复核提案，按日指纹幂等
   const proposals = [];
   const reviewSources = scan.clusters.filter(c => !c.confident || !autoConfident);
-  if (reviewSources.length) {
+  if (reviewSources.length && options.createProposals !== false) {
     const grouped = new Map();
     reviewSources.forEach(c => {
       if (!grouped.has(c.projectId)) grouped.set(c.projectId, []);

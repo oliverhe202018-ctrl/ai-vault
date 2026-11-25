@@ -2,6 +2,11 @@
 
 本指南覆盖在 Linux VPS 上部署 AI Vault 的完整流程，包括 systemd 裸机部署和 Docker 部署两种方式。
 
+**Stage 3 升级说明（多工具直连同步与草稿下线）**：
+- 新增 `POST /api/sync/bridge/ingest`（需 `write`/`admin` scope）与 `GET /api/sync/bridge/status`，接入 `routing-engine.js` 三层路由引擎与 `config/project-aliases.json` 别名表；
+- 归档建议草稿写接口（`/api/archive/proposals*` POST/PUT/PATCH/DELETE 及 `/api/onboarding/proposals/confirm`）返回 `410 Gone`，自动触发与巡检不再写入 `archive_queue`，**保留 `archive_queue` 表结构不 `DROP TABLE`**；
+- 本地端使用 `bin/ai-vault-bridge.js --daemon`（Windows 可运行 `scripts/setup-bridge-autostart.ps1` 注册 `AI Vault Bridge Daemon`；Linux 可用 systemd/cron）。无新增 npm 依赖或必填环境变量。
+
 ---
 
 ## 0. 前置要求
@@ -545,6 +550,10 @@ curl -H "x-vault-token: $TOKEN" https://avv.6543666.xyz/api/projects
 
 # 搜索笔记
 curl -H "x-vault-token: $TOKEN" "https://avv.6543666.xyz/api/retrieve?q=test&project_id=personal-vault"
+
+# 检查桥接直连状态与已下线草稿接口
+curl -H "x-vault-token: $TOKEN" https://avv.6543666.xyz/api/sync/bridge/status
+curl -s -o /dev/null -w "%{http_code}\n" -X POST -H "x-vault-token: $TOKEN" https://avv.6543666.xyz/api/archive/proposals  # 预期 410
 ```
 
 ---

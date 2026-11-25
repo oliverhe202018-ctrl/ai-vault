@@ -21,6 +21,7 @@ const lowValueScan = require('./low-value-scan');
 const freshnessScan = require('./freshness-scan');
 const titleClusterCollapse = require('./title-cluster-collapse');
 const graphCache = require('./graph-cache');
+const routingEngine = require('./routing-engine');
 const { activeProjects, potentialDuplicateProjectPairs, resolveProject, inferProposalProject } = require('./project-resolver');
 
 const PORT = process.env.PORT || 3000;
@@ -277,6 +278,15 @@ function resetLogRateLimitState() {
 const BRIDGE_PUSH_RATE_LIMIT_PER_MIN = parseInt(process.env.BRIDGE_PUSH_RATE_LIMIT_PER_MIN, 10) || 60;
 const BRIDGE_PUSH_MAX_BYTES_PER_MIN = parseInt(process.env.BRIDGE_PUSH_MAX_BYTES_PER_MIN, 10) || (100 * 1024 * 1024);
 const bridgePushRateMap = new Map(); // key: tokenId/ip -> [{ time, bytes }] // key: `${tokenId}:${ip}` → [timestamps]
+const bridgeProfileCache = new routingEngine.ProjectProfileCache({
+  embedder,
+  minColdStartNotes: routingEngine.MIN_COLD_START_NOTES
+});
+const bridgeQuotaTracker = new routingEngine.DailyQuotaTracker({
+  tier2JudgeCap: routingEngine.TIER2_DAILY_LLM_CAP,
+  refineCap: Number(process.env.AI_VAULT_BRIDGE_DAILY_LLM_CAP) || routingEngine.REFINE_DAILY_CAP
+});
+const bridgeRoutingConfig = routingEngine.loadRoutingConfig();
 const clientLocalArchiveInFlight = new Set();
 const vectorInitializationState = {
   phase: 'not_started',
@@ -651,15 +661,21 @@ function scheduleVectorAndLinksUpdate(data, noteIds = null) {
     try {
       await rebuildVectorsAndAutoLinks(data, targetIds);
     } catch (error) {
-      vectorHealth.failure('', 'background_repair', error);
-      console.warn('[AI Vault] background vector/links update failed:', error.message);
-      if (targetIds && targetIds.length > 0) {
-        scheduleVectorRetry(data, targetIds, 1);
-      }
+      try {
+        if (store.getDb().open) {
+          vectorHealth.failure('', 'background_repair', error);
+          console.warn('[AI Vault] background vector/links update failed:', error.message);
+          if (targetIds && targetIds.length > 0) {
+            scheduleVectorRetry(data, targetIds, 1);
+          }
+        }
+      } catch (_) {}
     }
     // [P3-T2] 检查是否需要自动生成 handoff
-    try { await autoGenerateHandoffIfNeeded(data); }
-    catch (error) { console.warn('[AI Vault] auto handoff generation failed:', error.message); }
+    if (!data?.skipAutoHandoff) {
+      try { await autoGenerateHandoffIfNeeded(data); }
+      catch (error) { console.warn('[AI Vault] auto handoff generation failed:', error.message); }
+    }
   }, 800);
 }
 
@@ -724,7 +740,7 @@ ${activeSOPs}
 ${recentResearch}
 
 ## 待办事项
-- 检查归档队列中是否有待确认的草稿
+- 检查 get_archive_queue 中是否有待补充元数据/链接的笔记
 - 审阅最新的决策和 SOP
 - 更新项目状态
 
@@ -755,6 +771,17 @@ async function rebuildVectorsAndAutoLinks(data, targetIds = null) {
     } else {
       const index = ensureVaultIndex(data);
       docsToCheck = index.documents.filter(d => targetIds.includes(d.id));
+      if (docsToCheck.length < targetIds.length) {
+        const seen = new Set(docsToCheck.map(d => d.id));
+        for (const id of targetIds) {
+          if (seen.has(id)) continue;
+          const n = data?.notes?.find(item => item.id === id) || store.getNote(id);
+          if (n && isNoteActive(n)) {
+            const chunks = chunkNote(n);
+            docsToCheck.push({ id: n.id, projectId: n.projectId || 'personal-vault', title: n.title, hash: contentHash(n.content), chunks });
+          }
+        }
+      }
     }
   } else {
     const index = ensureVaultIndex(data);
@@ -2235,6 +2262,7 @@ async function runSessionSyncInner(data, options = {}) {
   const created = [];
   const updated = [];
   const skipped = [];
+  const affectedIds = [];
   for (const filePath of files) {
     const relativePath = path.relative(SESSION_INBOX_DIR, filePath).replace(/\\/g, '/');
     let content = '';
@@ -2263,20 +2291,34 @@ async function runSessionSyncInner(data, options = {}) {
       priorNote.title = `会话 · ${source} · ${title}`;
       priorNote.content = `# 会话：${title}\n\n> 来源：session-inbox/${relativePath}\n\n> 最近同步：${now}\n\n${summary ? `## AI 提炼\n${summary}\n\n` : ''}## 原始会话\n${content}`;
       priorNote.updatedAt = now;
+      priorNote.hash = store.computeContentHash(priorNote.content);
+      store.saveNote(priorNote);
+      store.replaceChunks(priorNote.id, chunkNote(priorNote).map(c => ({ id: c.id, heading: c.heading, text: c.text, hash: contentHash(`${priorNote.hash}:${c.heading}:${c.text.slice(0, 200)}`) })));
+      if (cachedIncrementalIndex) cachedIncrementalIndex.updateNote(priorNote, 'upsert');
+      affectedIds.push(priorNote.id);
       updated.push({ id: priorNote.id, title: priorNote.title, source, projectId });
       state.files[relativePath] = { hash, importedAt: now, noteId: priorNote.id };
       continue;
     }
     const note = { id: `session-${Date.now()}-${created.length}`, title: `会话 · ${source} · ${title}`, kind: '研究', category: '会话归档', projectId, tags: ['会话同步', '自动归档', `来源:${source}`], content: `# 会话：${title}\n\n> 来源：session-inbox/${relativePath}\n\n> 同步时间：${now}\n\n${summary ? `## AI 提炼\n${summary}\n\n` : ''}## 原始会话\n${content}`, source: `session-sync:${source}`, kindTier: 'literature', createdAt: now, updatedAt: now };
+    note.hash = store.computeContentHash(note.content);
     data.notes.unshift(note);
-    if (!data.categories.includes(note.category)) data.categories.push(note.category);
+    if (!data.categories.includes(note.category)) {
+      data.categories.push(note.category);
+    }
+    store.getDb().prepare('INSERT OR IGNORE INTO categories (project_id, name) VALUES (?, ?)').run(note.projectId, note.category);
+    store.saveNote(note);
+    store.replaceChunks(note.id, chunkNote(note).map(c => ({ id: c.id, heading: c.heading, text: c.text, hash: contentHash(`${note.hash}:${c.heading}:${c.text.slice(0, 200)}`) })));
+    if (cachedIncrementalIndex) cachedIncrementalIndex.updateNote(note, 'upsert');
+    store.enqueueJob('entity-extract', { noteId: note.id }, { dedupeKey: note.id });
+    affectedIds.push(note.id);
     created.push({ id: note.id, title: note.title, source, projectId });
     state.files[relativePath] = { hash, importedAt: now, noteId: note.id };
   }
   state.lastRunAt = new Date().toISOString();
   state.lastResult = { created: created.length, updated: updated.length, skipped: skipped.length, files: files.length };
   if (created.length || updated.length) {
-    saveData(data);
+    scheduleVectorAndLinksUpdate({ notes: [], projects: data.projects || [], rejectedLinks: [], skipAutoHandoff: true }, affectedIds);
     // [规则6] 旁路批量写入必须留审计：daily maintenance 每日触发；updated=原地更新的既有会话笔记数
     store.writeAudit({ tokenId: null, tokenName: 'system', action: 'session_sync_notes', ip: '127.0.0.1', detail: JSON.stringify({ created: created.length, updated: updated.length, skipped: skipped.length, bySource: created.concat(updated).reduce((m, c) => (m[c.source] = (m[c.source] || 0) + 1, m), {}), projects: [...new Set(created.concat(updated).map(c => c.projectId))] }) });
   }
@@ -2930,7 +2972,8 @@ function buildSystemOverview(data, projectId) {
     },
     proposals: {
       projectId: selectedProjectId || null,
-      proposals: loadArchiveProposals(selectedProjectId)
+      proposals: [],
+      retired: true
     },
     model: {
       activeConnectionId: settings.activeConnectionId,
@@ -3458,6 +3501,349 @@ const server = http.createServer(async (req, res) => {
   }
     } catch (error) { return sendJson(res, 500, { error: error.message || '模型池初始化失败' }); }
   }
+
+  if (pathname === '/api/sync/bridge/status' && method === 'GET') {
+    try {
+      const stats = store.getBridgeIngestStats(10);
+      return sendJson(res, 200, {
+        ok: true,
+        supportedTools: ['codex', 'trae', 'hermes', 'antigravity'],
+        quota: bridgeQuotaTracker.snapshot(),
+        ...stats
+      });
+    } catch (error) {
+      return sendJson(res, 500, { error: error.message || 'Bridge status failed' });
+    }
+  }
+
+  if (pathname === '/api/sync/bridge/ingest' && method === 'POST') {
+    const nowMs = Date.now();
+    const tokenKey = authInfo ? authInfo.id : req.socket.remoteAddress;
+    const bridgeHits = (bridgePushRateMap.get(tokenKey) || []).filter(h => nowMs - h.time < 60000);
+    if (bridgeHits.length >= BRIDGE_PUSH_RATE_LIMIT_PER_MIN) {
+      store.writeAudit({
+        tokenId: authInfo ? authInfo.id : null,
+        tokenName: authInfo ? authInfo.name : 'anonymous',
+        action: 'bridge_ingest_rate_limited',
+        ip: req.socket.remoteAddress,
+        resourceId: 'bridge-ingest',
+        detail: `rate limit exceeded: ${bridgeHits.length} reqs/min`
+      });
+      res.setHeader('Retry-After', '60');
+      return sendJson(res, 429, { error: 'Too Many Requests: bridge ingest rate limit exceeded', retryAfter: 60 });
+    }
+    const contentLength = parseInt(req.headers['content-length'] || '0', 10);
+    const recentBytes = bridgeHits.reduce((acc, h) => acc + (h.bytes || 0), 0);
+    if (recentBytes + contentLength > BRIDGE_PUSH_MAX_BYTES_PER_MIN) {
+      store.writeAudit({
+        tokenId: authInfo ? authInfo.id : null,
+        tokenName: authInfo ? authInfo.name : 'anonymous',
+        action: 'bridge_ingest_bandwidth_limited',
+        ip: req.socket.remoteAddress,
+        resourceId: 'bridge-ingest',
+        detail: `bandwidth limit exceeded: ${((recentBytes + contentLength) / 1024 / 1024).toFixed(1)} MB/min`
+      });
+      res.setHeader('Retry-After', '60');
+      return sendJson(res, 429, { error: 'Too Many Requests: bridge ingest bandwidth limit exceeded', retryAfter: 60 });
+    }
+    bridgeHits.push({ time: nowMs, bytes: contentLength });
+    bridgePushRateMap.set(tokenKey, bridgeHits);
+
+    trackSaveStart();
+    try {
+      const body = await parseJsonBody(req, 50 * 1024 * 1024);
+      const items = Array.isArray(body?.items) ? body.items : [];
+      if (!items.length) {
+        return sendJson(res, 400, { error: 'items array is required' });
+      }
+      if (items.length > 200) {
+        return sendJson(res, 400, { error: 'Maximum 200 items per bridge ingest request' });
+      }
+
+      const db = store.getDb();
+      let projects = store.loadProjects();
+      if (Array.isArray(bridgeRoutingConfig.newProjectsToEnsure) && bridgeRoutingConfig.newProjectsToEnsure.length) {
+        const existingIds = new Set(projects.map(p => p.id));
+        let insertedProject = false;
+        for (const p of bridgeRoutingConfig.newProjectsToEnsure) {
+          if (!p?.id || existingIds.has(p.id)) continue;
+          db.prepare(`
+            INSERT OR IGNORE INTO projects (id, name, description, color, brain_enabled, continuous_archive, model_preference, settings_json, location_json, merged_into, created_at)
+            VALUES (?, ?, ?, ?, 1, 0, '默认', '{}', ?, NULL, ?)
+          `).run(p.id, p.name || p.id, p.description || '', p.color || '#38bdf8', JSON.stringify(p.location || null), new Date().toISOString());
+          insertedProject = true;
+        }
+        if (insertedProject) projects = store.loadProjects();
+      }
+
+      const metaNotes = store.loadProfileNoteMetadata();
+      const useVector = embedder.getStatus().status === 'ready';
+      if (bridgeProfileCache.isStale(metaNotes.length)) {
+        await bridgeProfileCache.build({ projects, notes: metaNotes, computeCentroids: useVector, config: bridgeRoutingConfig });
+      }
+
+      const settings = await modelPool.settings();
+      const syncRow = db.prepare('SELECT ai_refinement FROM sync_settings WHERE id = 1').get();
+      const aiRefinementEnabled = syncRow ? Boolean(syncRow.ai_refinement) : true;
+
+      const llmJudge = settings.activeConnectionId ? async (payload) => {
+        const candidateText = (payload.candidates || []).map(c =>
+          `- id=${c.id}, name=${c.name}, score=${c.score}, summary=${String(c.coreSummary || '').replace(/\s+/g, ' ').slice(0, 220)}`
+        ).join('\n');
+        const resModel = await callConfiguredModel(
+          { modelSettings: settings },
+          settings.activeConnectionId,
+          [
+            { role: 'system', content: '你是项目路由裁决器。仅从候选项目列表中选择最匹配的一项；若均不匹配或不确定，返回 confidence < 0.5。严格输出 JSON：{"projectId":"<id>","confidence":0.0,"reason":"..."}' },
+            { role: 'user', content: `标题：${payload.title}\n摘要：\n${payload.excerpt}\n\n候选项目：\n${candidateText}` }
+          ],
+          { source: 'bridge_tier2_judge', json: true, maxTokens: 250, temperature: 0.1 }
+        );
+        const cleaned = String(resModel.content || '').replace(/^```json\s*|\s*```$/g, '').trim();
+        return JSON.parse(cleaned);
+      } : null;
+
+      const batchId = routingEngine.generateBatchId('bridge');
+      let created = 0;
+      let updated = 0;
+      let skippedDedup = 0;
+      let skippedUnchanged = 0;
+      let skippedLowValue = 0;
+      let refinedCount = 0;
+      const byTier = { tier1: 0, tier2: 0, tier3: 0 };
+      const byProject = {};
+      const affectedIds = [];
+      const results = [];
+
+      for (const rawItem of items) {
+        if (!rawItem || typeof rawItem !== 'object') continue;
+        const sourceTool = String(rawItem.sourceTool || rawItem.source || 'bridge').trim().toLowerCase().slice(0, 40) || 'bridge';
+        const rawContent = String(rawItem.rawContent ?? rawItem.content ?? '').replace(/\0/g, '').slice(0, 100000);
+        const sourceSessionId = String(rawItem.sourceSessionId || rawItem.sessionId || rawItem.id || '').trim() || store.computeContentHash(rawContent).slice(0, 16);
+        const itemTitle = String(rawItem.title || sourceSessionId).trim().slice(0, 140);
+
+        const lv = routingEngine.isLowValueInput({
+          ...rawItem,
+          title: itemTitle,
+          content: rawContent,
+          summary: rawContent,
+          source: sourceTool
+        }, { mode: 'session' });
+        if (lv.lowValue) {
+          skippedLowValue++;
+          results.push({ sourceTool, sourceSessionId, status: 'skipped_low_value', reason: lv.reason });
+          continue;
+        }
+
+        const route = await routingEngine.routeItem({
+          ...rawItem,
+          title: itemTitle,
+          sourceTool,
+          content: rawContent,
+          summary: rawContent
+        }, {
+          projects,
+          notes: metaNotes,
+          config: bridgeRoutingConfig,
+          profileCache: bridgeProfileCache,
+          embedder,
+          llmJudge,
+          quotaTracker: bridgeQuotaTracker,
+          useVector
+        });
+
+        const sourceSessionKey = `${sourceTool}:${sourceSessionId}`;
+        const existing = store.findActiveNoteBySessionKey(sourceSessionKey);
+        const rawContentHash = store.computeContentHash(rawContent);
+
+        if (existing && existing.derivedFrom && existing.derivedFrom.rawContentHash === rawContentHash) {
+          skippedUnchanged++;
+          results.push({ sourceTool, sourceSessionId, noteId: existing.id, projectId: existing.projectId, tier: route.tier, status: 'skipped_unchanged' });
+          continue;
+        }
+
+        const targetProjectId = (existing && route.tier === 'tier3') ? existing.projectId : route.projectId;
+
+        const refineDecision = routingEngine.shouldRefineSession({
+          prevContentHash: existing?.derivedFrom?.rawContentHash || '',
+          prevRawLength: existing?.derivedFrom?.rawLength || 0,
+          prevRefinedAt: existing?.derivedFrom?.lastRefinedAt || null,
+          newContentHash: rawContentHash,
+          newRawLength: rawContent.length,
+          quotaTracker: bridgeQuotaTracker
+        });
+
+        let aiSummary = '';
+        let refinedThisTurn = false;
+        if (aiRefinementEnabled && settings.activeConnectionId && refineDecision.refine) {
+          aiSummary = await refineSessionSummary(
+            { modelSettings: settings, syncSettings: { aiRefinement: true } },
+            sourceTool,
+            itemTitle,
+            rawContent
+          );
+          if (aiSummary) {
+            bridgeQuotaTracker.consumeRefineSession();
+            refinedThisTurn = true;
+            refinedCount++;
+          }
+        } else if (existing?.content) {
+          const prevMatch = String(existing.content).match(/## AI 提炼\n([\s\S]*?)(?=\n## 原始会话)/);
+          if (prevMatch && prevMatch[1]) aiSummary = prevMatch[1].trim();
+        }
+
+        const nowIso = new Date().toISOString();
+        const noteTitle = itemTitle.startsWith('会话 ·') ? itemTitle : `会话 · ${sourceTool} · ${itemTitle}`;
+        const wsDisplay = rawItem.workspacePath || rawItem.cwd || rawItem.gitRepoRoot || '';
+        const finalContent = [
+          `# 会话：${itemTitle}`,
+          '',
+          `> 来源：bridge:${sourceTool}/${sourceSessionId}`,
+          wsDisplay ? `> 工作区：\`${String(wsDisplay).slice(0, 300)}\`` : null,
+          `> 路由：${route.tier} (${route.confidence}) · ${route.reason}`,
+          `> 批次：\`${batchId}\` · 同步时间：${nowIso}`,
+          '',
+          aiSummary ? `## AI 提炼\n${aiSummary}\n` : null,
+          `## 原始会话\n${rawContent}`
+        ].filter(line => line !== null).join('\n').slice(0, 120000);
+
+        const finalHash = store.computeContentHash(finalContent);
+        if (!existing) {
+          const dupId = store.findNoteIdByHash(targetProjectId, finalHash);
+          if (dupId) {
+            skippedDedup++;
+            results.push({ sourceTool, sourceSessionId, noteId: dupId, projectId: targetProjectId, tier: route.tier, status: 'skipped_dedup' });
+            continue;
+          }
+        }
+
+        const existingCleanTags = Array.isArray(existing?.tags)
+          ? existing.tags.filter(t => !String(t).startsWith('batch:') && !String(t).startsWith('auto-routed:'))
+          : [];
+        const mergedTags = [...new Set([
+          ...existingCleanTags,
+          '会话同步',
+          '自动桥接',
+          `来源:${sourceTool}`,
+          ...route.routeTags,
+          `batch:${batchId}`,
+          ...(Array.isArray(rawItem.tags) ? rawItem.tags.map(t => String(t).trim()).filter(Boolean) : [])
+        ])].slice(0, 20);
+
+        const noteId = existing ? existing.id : `bridge-${sourceTool}-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+        const note = {
+          id: noteId,
+          title: noteTitle,
+          kind: ['决策', 'SOP', '项目背景', '研究', '知识'].includes(rawItem.kind) ? rawItem.kind : (existing?.kind || '研究'),
+          category: existing?.category || '会话归档',
+          projectId: targetProjectId,
+          tags: mergedTags,
+          pin: Boolean(existing?.pin),
+          content: finalContent,
+          source: `bridge-ingest:${sourceTool}`,
+          kindTier: existing?.kindTier || 'literature',
+          createdAt: existing?.createdAt || rawItem.createdAt || nowIso,
+          updatedAt: nowIso,
+          hash: finalHash,
+          derivedFrom: {
+            sourceSessionKey,
+            sourceTool,
+            sourceSessionId,
+            rawContentHash,
+            rawLength: rawContent.length,
+            lastRefinedAt: refinedThisTurn ? nowIso : (existing?.derivedFrom?.lastRefinedAt || null),
+            batchId,
+            routeTier: route.tier,
+            routeConfidence: route.confidence,
+            routeSignal: route.matchedSignal || null,
+            workspacePath: wsDisplay || null
+          }
+        };
+
+        store.saveNote(note);
+        db.prepare('INSERT OR IGNORE INTO categories (project_id, name) VALUES (?, ?)').run(note.projectId, note.category);
+        store.replaceChunks(note.id, chunkNote(note).map(c => ({
+          id: c.id,
+          heading: c.heading,
+          text: c.text,
+          hash: contentHash(`${finalHash}:${c.heading}:${c.text.slice(0, 200)}`)
+        })));
+        if (cachedIncrementalIndex) cachedIncrementalIndex.updateNote(note, 'upsert');
+        store.enqueueJob('entity-extract', { noteId: note.id }, { dedupeKey: note.id });
+        affectedIds.push(note.id);
+
+        if (existing) updated++;
+        else created++;
+        byTier[route.tier] = (byTier[route.tier] || 0) + 1;
+        byProject[note.projectId] = (byProject[note.projectId] || 0) + 1;
+        results.push({
+          sourceTool,
+          sourceSessionId,
+          noteId: note.id,
+          projectId: note.projectId,
+          tier: route.tier,
+          confidence: route.confidence,
+          refined: refinedThisTurn,
+          status: existing ? 'updated' : 'created'
+        });
+      }
+
+      if (affectedIds.length) {
+        scheduleVectorAndLinksUpdate({ notes: [], projects, rejectedLinks: [], skipAutoHandoff: true }, affectedIds);
+      }
+
+      store.writeAudit({
+        tokenId: authInfo ? authInfo.id : null,
+        tokenName: authInfo ? authInfo.name : 'bridge',
+        action: 'bridge_ingest_batch',
+        resourceId: batchId,
+        ip: req.socket.remoteAddress,
+        detail: JSON.stringify({
+          batchId,
+          processed: items.length,
+          created,
+          updated,
+          skippedDedup,
+          skippedUnchanged,
+          skippedLowValue,
+          refinedCount,
+          byTier,
+          byProject
+        })
+      });
+
+      try {
+        store.recordUsageEvent({
+          eventType: 'archive',
+          source: '/api/sync/bridge/ingest',
+          success: 1,
+          resultCount: created + updated,
+          metadata: { batchId, created, updated, skippedDedup, skippedUnchanged, skippedLowValue, refinedCount }
+        });
+      } catch (_) {}
+
+      return sendJson(res, 200, {
+        success: true,
+        batchId,
+        processed: items.length,
+        created,
+        updated,
+        skippedDedup,
+        skippedUnchanged,
+        skippedLowValue,
+        refinedCount,
+        byTier,
+        byProject,
+        quota: bridgeQuotaTracker.snapshot(),
+        results
+      });
+    } catch (error) {
+      const status = error.statusCode || 400;
+      return sendJson(res, status, { error: error.message || 'Bridge ingest failed' });
+    } finally {
+      trackSaveEnd();
+    }
+  }
   const tLoad0 = Date.now();
   const data = loadRequestBurstData(method);
   const loadDataMs = Date.now() - tLoad0;
@@ -3626,273 +4012,34 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { success: true, autoLinks: note.autoLinks });
     } catch { return sendJson(res, 400, { error: 'Invalid JSON' }); }
   }
-  // [P2-T5] 归档建议草稿管理（server 端路由；MCP 同名工具调用这些函数）
-  // [NEW] 归档提案汇总接口（纯 SQL 聚合，支持跨项目全库概览）
   if (pathname === '/api/archive/proposals/summary' && method === 'GET') {
-    try {
-      const summary = store.getArchiveProposalsSummary();
-      return sendJson(res, 200, summary);
-    } catch (error) {
-      return sendJson(res, 500, { error: error.message || '获取归档提案汇总失败' });
-    }
-  }
-  // [P2-T5] 归档建议草稿管理（server 端路由；MCP 同名工具调用这些函数）
-  if (pathname === '/api/archive/proposals' && method === 'GET') {
-    const rawProject = query.project || query.projectId || query.project_id;
-    let filterProject = null;
-    let isUnassigned = false;
-
-    if (rawProject === 'unassigned' || rawProject === '__unassigned__') {
-      isUnassigned = true;
-    } else if (rawProject && rawProject !== 'all') {
-      try { filterProject = resolveProjectId(data, rawProject); } catch { filterProject = rawProject; }
-    }
-
-    const hasNewParams = query.status !== undefined || query.source !== undefined || query.type !== undefined ||
-      query.fields !== undefined || query.limit !== undefined || query.offset !== undefined ||
-      query.stale7d !== undefined || query.proposalId !== undefined || query.proposal_id !== undefined ||
-      query.id !== undefined || isUnassigned || rawProject === 'all';
-
-    const limit = Math.max(1, Math.min(200, Number.parseInt(query.limit, 10) || 50));
-    const offset = Math.max(0, Number.parseInt(query.offset, 10) || 0);
-    const brief = query.fields === 'brief';
-    const status = query.status !== undefined ? query.status : 'pending';
-    const source = query.source ? String(query.source) : undefined;
-    const type = query.type ? String(query.type) : undefined;
-    const stale7d = query.stale7d === '1' || query.stale7d === 'true';
-    const proposalId = query.proposalId || query.proposal_id || query.id;
-
-    const queryOptions = {
-      projectId: isUnassigned ? '__unassigned__' : filterProject,
-      unassigned: isUnassigned,
-      status,
-      source,
-      type,
-      stale7d,
-      proposalId,
-      limit,
-      offset,
-      fields: brief ? 'brief' : undefined
-    };
-
-    const proposals = store.loadArchiveProposals(queryOptions);
-
-    if (!hasNewParams) {
-      return sendJson(res, 200, {
-        projectId: filterProject,
-        proposals,
-        reviewCandidates: store.listArchiveReviewCandidates(filterProject)
-      });
-    }
-
-    const total = store.countArchiveProposals(queryOptions);
     return sendJson(res, 200, {
-      projectId: isUnassigned ? '__unassigned__' : filterProject,
-      proposals,
-      total,
-      limit,
-      offset,
-      reviewCandidates: filterProject ? store.listArchiveReviewCandidates(filterProject) : []
+      retired: true,
+      total: 0,
+      archiveTotal: 0,
+      maintenanceTotal: 0,
+      otherTotal: 0,
+      stale7dTotal: 0,
+      projects: [],
+      unassigned: { count: 0 },
+      maintenanceBreakdown: { lowValueScan: 0, freshnessScan: 0, other: 0 }
     });
   }
-  if (pathname === '/api/archive/proposals' && method === 'POST') {
-    try {
-      const body = await parseJsonBody(req);
-      const rawProject = body.projectId || body.project_id;
-      let projectId = null;
-      if (rawProject) {
-        projectId = resolveProjectId(data, rawProject);
-      }
-      let inferred = null;
-      if (!projectId) {
-        try {
-          inferred = inferProposalProject(data, body);
-        } catch (inferErr) {
-          console.warn('[AI Vault] proposal project inference error:', inferErr.message);
-        }
-      }
-      const result = store.createOrReuseArchiveProposal({
-        ...body,
-        projectId,
-        inferredProjectId: inferred ? inferred.projectId : null,
-        inferredConfidence: inferred ? inferred.confidence : null,
-        inferredReason: inferred ? inferred.reason : null
-      });
-      return sendJson(res, result.created ? 201 : 200, {
-        success: true,
-        created: result.created,
-        reused: result.reused,
-        inserted: result.created,
-        changes: result.created ? 1 : 0,
-        lastInsertRowid: result.lastInsertRowid || null,
-        proposal: result.proposal
-      });
-    } catch (e) { return sendJson(res, 400, { error: e.message || 'Invalid JSON' }); }
+  if (pathname === '/api/archive/proposals' && method === 'GET') {
+    const requestedProject = query.project ? String(query.project).trim() : null;
+    return sendJson(res, 200, {
+      retired: true,
+      projectId: requestedProject,
+      proposals: [],
+      total: 0,
+      reviewCandidates: []
+    });
   }
-  // [新增] 动态修改归档草稿的目标入库项目
-  const proposalProjectMatch = pathname.match(/^\/api\/archive\/proposals\/([^/]+)(?:\/project)?$/);
-  if (proposalProjectMatch && (method === 'PATCH' || (method === 'POST' && pathname.endsWith('/project')))) {
-    try {
-      const proposalId = decodeURIComponent(proposalProjectMatch[1]);
-      const body = await parseJsonBody(req);
-      const rawProject = body.projectId || body.project_id;
-      const resolvedProjectId = resolveProjectId(data, rawProject);
-      if (!resolvedProjectId) {
-        return sendJson(res, 400, { error: `无法识别目标项目标识: ${rawProject || '(未提供)'}` });
-      }
-      const updated = store.updateArchiveProposalProject(proposalId, resolvedProjectId);
-      if (!updated) {
-        return sendJson(res, 404, { error: 'Proposal not found' });
-      }
-      return sendJson(res, 200, { success: true, proposal: updated });
-    } catch (e) { return sendJson(res, 400, { error: e.message || 'Invalid JSON' }); }
-  }
-  if (pathname.startsWith('/api/archive/proposals/review-candidates/') && pathname.endsWith('/resolve') && method === 'POST') {
-    try {
-      const candidateId = decodeURIComponent(pathname.slice('/api/archive/proposals/review-candidates/'.length, -'/resolve'.length));
-      const body = await parseJsonBody(req);
-      let result;
-      if (body.action === 'keep-both') {
-        result = { resolved: store.resolveArchiveReviewCandidate(candidateId, 'keep-both') === 1, resolution: 'keep-both' };
-      } else if (body.action === 'keep-one') {
-        result = store.resolveArchiveReviewCandidateByKeeping(candidateId, String(body.retainedProposalId || ''));
-      } else {
-        return sendJson(res, 400, { error: 'action must be keep-one or keep-both' });
-      }
-      if (!result.resolved) return sendJson(res, 409, { success: false, error: result.reason || 'Candidate is no longer pending' });
-      if (body.action === 'keep-one') {
-        store.recordUsageEvent({ eventType: 'archive_dedupe', source: '/api/archive/proposals/review-candidates/resolve', projectId: (store.getArchiveProposal(result.retainedProposalId) || {}).projectId || null, success: 1, resultCount: 1, metadata: { estimatedTokensSaved: result.estimatedTokensSaved || 0, dedupedProposalCount: 1 } });
-      }
-      store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'archive_review_resolve', resourceId: candidateId, ip: req.socket.remoteAddress, detail: result.resolution || `keep:${result.retainedProposalId}` });
-      return sendJson(res, 200, { success: true, result });
-    } catch (error) { return sendJson(res, 400, { error: error.message || 'Invalid JSON' }); }
-  }
-  if (pathname === '/api/archive/proposals/review-candidates/resolve-batch' && method === 'POST') {
-    try {
-      const body = await parseJsonBody(req);
-      const projectId = resolveCompatProjectId(data, body.projectId, '/api/archive/proposals/review-candidates/resolve-batch', req);
-      const result = store.resolveArchiveReviewCandidatesByRecommendation(projectId, body.candidateIds);
-      if (!result.resolved) return sendJson(res, 409, { success: false, error: result.reason || 'Candidates are no longer pending' });
-      store.recordUsageEvent({ eventType: 'archive_dedupe', source: '/api/archive/proposals/review-candidates/resolve-batch', projectId, success: 1, resultCount: result.supersededProposalIds.length, metadata: { estimatedTokensSaved: result.estimatedTokensSaved, dedupedProposalCount: result.supersededProposalIds.length } });
-      store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'archive_review_resolve_batch', ip: req.socket.remoteAddress, detail: JSON.stringify({ candidateCount: result.resolvedCandidateIds.length, supersededCount: result.supersededProposalIds.length }) });
-      return sendJson(res, 200, { success: true, result });
-    } catch (error) { return sendJson(res, 400, { error: error.message || 'Invalid JSON' }); }
-  }
-  if (pathname.startsWith('/api/archive/proposals/') && method === 'DELETE') {
-    const id = decodeURIComponent(pathname.slice('/api/archive/proposals/'.length));
-    const changes = deleteArchiveProposal(id);
-    if (changes === 0) return sendJson(res, 404, { success: false, error: 'Proposal not found' });
-    store.writeAudit({ tokenId: authInfo.id, tokenName: authInfo.name, action: 'archive_proposal_delete', ip: req.socket.remoteAddress, detail: id });
-    return sendJson(res, 200, { success: true, deleted: true });
-  }
-  // 批量接受：支持每条草稿独立指定入库项目；已不再 pending 的项作为 skipped 返回，不中断剩余入库。
-  if (pathname === '/api/archive/proposals/accept-batch' && method === 'POST') {
-    const t0 = Date.now();
-    try {
-      const body = await parseJsonBody(req);
-      let rawItems = [];
-      if (Array.isArray(body.items)) {
-        rawItems = body.items.map(item => typeof item === 'string' ? { id: item } : item);
-      } else if (Array.isArray(body.proposalIds)) {
-        rawItems = body.proposalIds.map(id => ({
-          id,
-          projectId: (body.projectOverrides && body.projectOverrides[id]) || body.projectId || body.project_id
-        }));
-      } else if (Array.isArray(body.proposals)) {
-        rawItems = body.proposals.map(p => typeof p === 'string' ? { id: p } : p);
-      }
-
-      if (!rawItems.length) return sendJson(res, 400, { error: 'items or proposalIds is required' });
-
-      const accepted = [];
-      const skipped = [];
-      const failed = [];
-
-      for (const item of rawItems) {
-        const proposalId = String(item.id || item.proposalId || '').trim();
-        if (!proposalId) continue;
-        const proposal = getArchiveProposal(proposalId);
-        if (!proposal) { skipped.push({ proposalId, reason: 'not-found' }); continue; }
-        if (proposal.status !== 'pending') { skipped.push({ proposalId, reason: `already-${proposal.status}` }); continue; }
-
-        const candidateProject = item.projectId || item.project_id || (body.projectOverrides && body.projectOverrides[proposalId]) || body.projectId || body.project_id || proposal.projectId || proposal.project_id;
-        const targetProjectId = resolveProjectId(data, candidateProject);
-        if (!targetProjectId) {
-          failed.push({ proposalId, title: proposal.title, reason: '草稿归属项目未确定，请先指定入库项目' });
-          continue;
-        }
-
-        try {
-          const note = archiveProposalToNote(proposal, data, targetProjectId);
-          const result = store.acceptArchiveProposalWithNote(proposal.id, note);
-          if (!result.accepted) { skipped.push({ proposalId, reason: 'not-pending' }); continue; }
-          recordSaveMemoryEvent(note.id, note.title, note.projectId);
-          store.recordUsageEvent({ eventType: 'archive', source: '/api/archive/proposals/accept-batch', projectId: note.projectId, noteId: note.id, success: 1, durationMs: Date.now() - t0, resultCount: 1 });
-          store.writeAudit({
-            tokenId: authInfo?.id,
-            tokenName: authInfo?.name,
-            action: 'archive_proposal_accept_batch',
-            ip: req.socket.remoteAddress,
-            detail: `Batch accepted proposal "${proposal.title}" as note "${note.id}" into project "${targetProjectId}"`
-          });
-          accepted.push({ proposalId, note });
-        } catch (error) {
-          failed.push({ proposalId, error: error.message || 'archive failed' });
-          store.recordUsageEvent({ eventType: 'archive', source: '/api/archive/proposals/accept-batch', projectId: targetProjectId, success: 0, durationMs: Date.now() - t0, resultCount: 0, errorCode: classifyGeneralError(error) });
-        }
-      }
-
-      if (accepted.length) scheduleVectorAndLinksUpdate(loadData(), accepted.map(a => a.note.id));
-      return sendJson(res, 200, {
-        success: failed.length === 0,
-        acceptedProposalIds: accepted.map(item => item.proposalId),
-        skippedProposalIds: skipped.map(item => item.proposalId),
-        failed,
-        notes: accepted.map(item => item.note)
-      });
-    } catch (error) { return sendJson(res, 400, { error: error.message || 'Invalid JSON' }); }
-  }
-  // [P2-T5] 接受归档草稿：转为正式笔记
-  if (pathname === '/api/archive/proposals/accept' && method === 'POST') {
-    const t0 = Date.now();
-    let proposalObj = null;
-    try {
-      const body = await parseJsonBody(req);
-      proposalObj = getArchiveProposal(body.proposalId);
-      if (!proposalObj) {
-        store.recordUsageEvent({ eventType: 'archive', source: '/api/archive/proposals/accept', success: 0, durationMs: Date.now() - t0, resultCount: 0, errorCode: 'validation' });
-        return sendJson(res, 404, { error: 'Proposal not found' });
-      }
-      if (proposalObj.status !== 'pending') {
-        store.recordUsageEvent({ eventType: 'archive', source: '/api/archive/proposals/accept', projectId: proposalObj.projectId, success: 0, durationMs: Date.now() - t0, resultCount: 0, errorCode: 'validation' });
-        return sendJson(res, 409, { success: false, error: 'Proposal is not pending' });
-      }
-      const targetCandidate = body.projectId || body.project_id || proposalObj.projectId || proposalObj.project_id;
-      const targetProjectId = resolveProjectId(data, targetCandidate);
-      if (!targetProjectId) {
-        return sendJson(res, 400, { success: false, error: '草稿归属项目未确定，请在接受前先指定目标入库项目。' });
-      }
-      const note = archiveProposalToNote(proposalObj, data, targetProjectId);
-      const accepted = store.acceptArchiveProposalWithNote(proposalObj.id, note);
-      if (!accepted.accepted) {
-        store.recordUsageEvent({ eventType: 'archive', source: '/api/archive/proposals/accept', projectId: proposalObj.projectId, success: 0, durationMs: Date.now() - t0, resultCount: 0, errorCode: 'validation' });
-        return sendJson(res, 409, { success: false, error: 'Proposal is not pending' });
-      }
-      recordSaveMemoryEvent(note.id, note.title, note.projectId);
-      scheduleVectorAndLinksUpdate(loadData(), [note.id]);
-      store.recordUsageEvent({ eventType: 'archive', source: '/api/archive/proposals/accept', projectId: note.projectId, noteId: note.id, success: 1, durationMs: Date.now() - t0, resultCount: 1 });
-      store.writeAudit({
-        tokenId: authInfo?.id,
-        tokenName: authInfo?.name,
-        action: 'archive_proposal_accept',
-        ip: req.socket.remoteAddress,
-        detail: `Accepted proposal "${proposalObj.title}" as note "${note.id}" into project "${targetProjectId}"`
-      });
-      return sendJson(res, 201, { success: true, updated: true, changes: 1, note });
-    } catch (error) {
-      store.recordUsageEvent({ eventType: 'archive', source: '/api/archive/proposals/accept', projectId: proposalObj?.projectId, success: 0, durationMs: Date.now() - t0, resultCount: 0, errorCode: classifyGeneralError(error) });
-      return sendJson(res, 400, { error: error.message || 'Invalid JSON' });
-    }
+  if (pathname.startsWith('/api/archive/proposals') && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
+    return sendJson(res, 410, {
+      error: 'Archive proposal queue is retired; use POST /api/notes or POST /api/sync/bridge/ingest',
+      retired: true
+    });
   }
   // [P3-T1-fix] handoffs HTTP 端点：供 MCP create_handoff/get_handoff 工具调用
   if (pathname === '/api/handoffs' && method === 'GET') {
@@ -4331,7 +4478,8 @@ const server = http.createServer(async (req, res) => {
         days: body.days,
         maxHitCount: body.maxHitCount,
         reviewFile: body.reviewFile,
-        now: body.now
+        now: body.now,
+        createProposals: false
       });
       store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'low_value_scan', ip: req.socket.remoteAddress, detail: `candidates=${result.candidates.length}` });
       return sendJson(res, 200, result);
@@ -4344,7 +4492,8 @@ const server = http.createServer(async (req, res) => {
       const result = freshnessScan.runFreshnessScan({
         permanentDays: body.permanentDays,
         coreDays: body.coreDays,
-        now: body.now
+        now: body.now,
+        createProposals: false
       });
       store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'freshness_scan', ip: req.socket.remoteAddress, detail: `candidates=${result.candidateCount}` });
       return sendJson(res, 200, result);
@@ -4361,7 +4510,7 @@ const server = http.createServer(async (req, res) => {
     try {
       const body = await parseJsonBody(req);
       const dryRun = body.dryRun !== false;
-      const result = titleClusterCollapse.runTitleClusterCollapse({ dryRun, autoConfident: body.autoConfident !== false, minClusterSize: body.minClusterSize, proposalCap: body.proposalCap });
+      const result = titleClusterCollapse.runTitleClusterCollapse({ dryRun, autoConfident: body.autoConfident !== false, minClusterSize: body.minClusterSize, proposalCap: body.proposalCap, createProposals: false });
       if (!dryRun && result.executed) {
         const collapsed = new Map((result.executed.collapsedNotes || []).map(item => [item.noteId, item.retainedId]));
         // 直写 DB 后同步内存快照，防止后续 saveData 全量回写把 supersedes_id 冲回 NULL
@@ -4493,23 +4642,17 @@ const server = http.createServer(async (req, res) => {
         notes: data.notes,
         projectsRoot: PROJECTS_ROOT,
         vaultRoot: __dirname,
-        createProposalIfAbsent: proposal => store.createArchiveProposalIfAbsent(proposal)
+        createProposalIfAbsent: () => ({ created: false, retired: true, proposal: null })
       });
-      if (result.duplicate) result.proposal = store.getArchiveProposalByFingerprint(result.proposal.fingerprint);
       store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'onboarding_check', resourceId: projectId, ip: req.socket.remoteAddress, detail: result.status.complete ? 'complete' : result.status.missingItems.join('; ') });
       return sendJson(res, 200, result);
     } catch (error) { return sendJson(res, 400, { error: error.message || 'Onboarding check failed' }); }
   }
   if (pathname === '/api/onboarding/proposals/confirm' && method === 'POST') {
-    try {
-      const body = await parseJsonBody(req);
-      const proposal = store.getArchiveProposal(body.proposalId);
-      if (!proposal || proposal.source !== 'onboarding-check') return sendJson(res, 404, { error: 'Onboarding proposal not found' });
-      const changes = store.acceptArchiveProposal(proposal.id);
-      if (changes === 0) return sendJson(res, 409, { error: 'Onboarding proposal is not pending' });
-      store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'onboarding_confirm', resourceId: proposal.id, ip: req.socket.remoteAddress, detail: proposal.projectId });
-      return sendJson(res, 200, { success: true, confirmed: true, proposal: store.getArchiveProposal(proposal.id) });
-    } catch (error) { return sendJson(res, 400, { error: error.message || 'Onboarding confirmation failed' }); }
+    return sendJson(res, 410, {
+      error: 'Archive proposal queue is retired; use POST /api/notes or POST /api/sync/bridge/ingest',
+      retired: true
+    });
   }
   if (pathname === '/api/system/stats' && method === 'GET') {
     const totalNotes = data.notes.length;
@@ -4718,7 +4861,7 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // [EvoX] 主动提炼 SOP 规则进入 archive_queue 草稿确认队列
+  // [EvoX] 主动提炼 SOP 规则直接保存为正式 permanent SOP 笔记（草稿队列已下线）
   if (pathname === '/api/notes/distill-sop' && method === 'POST') {
     try {
       const body = await parseJsonBody(req);
@@ -4752,27 +4895,48 @@ const server = http.createServer(async (req, res) => {
 
       const sopTitle = title.startsWith('SOP') || title.startsWith('【SOP】') ? title : `SOP：${title || '通用规则'}`;
       const suggestedTags = Array.isArray(body.tags) && body.tags.length ? body.tags : ['SOP', '自进化', '经验沉淀'];
-
-      const proposal = {
-        id: `prop-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
+      const nowIso = new Date().toISOString();
+      const noteContent = `# ${sopTitle}\n\n${content}`;
+      const hash = store.computeContentHash(noteContent);
+      const existingId = store.findNoteIdByHash(projectId, hash);
+      if (existingId) {
+        const existing = store.getNote(existingId);
+        if (existing) {
+          return sendJson(res, 200, {
+            success: true,
+            reused: true,
+            message: '已存在相同内容的 SOP 笔记，已复用',
+            note: existing
+          });
+        }
+      }
+      const note = {
+        id: `sop-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
         title: sopTitle,
         kind: 'SOP',
         category: body.category || '工程SOP',
-        summary: content,
-        suggestedTags,
         projectId,
+        tags: normalizeTags(suggestedTags),
+        pin: false,
+        content: noteContent,
         source: 'distilled-sop',
-        triggerEvent: 'manual_distill',
-        shouldArchive: true,
-        status: 'pending',
-        createdAt: new Date().toISOString()
+        kindTier: 'permanent',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        hash
       };
-
-      const result = store.createArchiveProposal(proposal);
+      store.saveNote(note);
+      store.getDb().prepare('INSERT OR IGNORE INTO categories (project_id, name) VALUES (?, ?)').run(projectId, note.category);
+      store.replaceChunks(note.id, chunkNote(note).map(c => ({ id: c.id, heading: c.heading, text: c.text, hash: contentHash(`${hash}:${c.heading}:${c.text.slice(0, 200)}`) })));
+      if (cachedIncrementalIndex) cachedIncrementalIndex.updateNote(note, 'upsert');
+      scheduleVectorAndLinksUpdate({ notes: [], projects: data.projects || [], rejectedLinks: [], skipAutoHandoff: true }, [note.id]);
+      store.enqueueJob('entity-extract', { noteId: note.id }, { dedupeKey: note.id });
+      store.writeAudit({ tokenId: authInfo?.id, tokenName: authInfo?.name, action: 'distill_sop_save', resourceId: note.id, ip: req.socket.remoteAddress, detail: `project=${projectId}` });
       return sendJson(res, 201, {
         success: true,
-        message: 'SOP 已提炼并写入归档草稿队列，请在草稿箱中审核确认',
-        proposal: result.proposal || proposal
+        reused: false,
+        message: 'SOP 已直接保存为正式笔记',
+        note
       });
     } catch (err) {
       return sendJson(res, 500, { error: err.message });
@@ -5088,7 +5252,10 @@ async function maybeRunDailySync() {
 // [P2-T5][P1-T4][Hotfix-2] 归档 Hook：检测会话收尾信号（10 分钟空闲 / 有 retrieve 无 save / 新笔记未归档）
 // 增加严格防循环机制：指纹去重（不值得归档亦缓存）、每项目单飞、失败退避、项目与全局每日限流、token 上限、环境变量默认关闭
 async function maybeTriggerArchiveProposal() {
-  // 守卫 1: 环境变量控制，默认关闭
+  return { created: false, changes: 0, lastInsertRowid: null, reason: 'retired' };
+}
+
+async function legacyMaybeTriggerArchiveProposalUnused() {
   if (!isArchiveModelHookEnabled()) {
     return { created: false, changes: 0, lastInsertRowid: null, reason: 'hook-disabled' };
   }
@@ -5225,6 +5392,10 @@ async function maybeTriggerArchiveProposal() {
 // [P1-T4] 服务端归档兜底 Trigger：不依赖 Agent 自觉，确定性判断
 // [P1-T4-fix] 仅由 60s 空闲巡检调用；触发条件可配置；fingerprint 稳定计算，由 SQLite 唯一索引 + 事务保证去重；只写 pending 建议。
 function archiveTriggerCheck(projectId) {
+  return { created: false, retired: true };
+}
+
+function legacyArchiveTriggerCheckUnused(projectId) {
   if (!ARCHIVE_TRIGGER_ENABLED) return;
   const rawId = String(projectId || '').trim();
   if (!rawId) return; // 空 project_id 巡检静默跳过，不再报错
@@ -5267,6 +5438,10 @@ function archiveTriggerCheck(projectId) {
 
 // [P1-T4-fix] 60s 空闲巡检入口：对近期有检索活动的项目逐一执行兜底检查
 function archiveTriggerSweep() {
+  return [];
+}
+
+function legacyArchiveTriggerSweepUnused() {
   const events = loadMcpEvents();
   const projectIds = [...new Set(events
     .filter(e => e.tool === 'retrieve_evidence')
@@ -5284,6 +5459,10 @@ function archiveTriggerSweep() {
 
 let archiveQueueMaintenanceBusy = false;
 async function runScheduledArchiveQueueMaintenance() {
+  return { retired: true };
+}
+
+async function legacyRunScheduledArchiveQueueMaintenanceUnused() {
   if (archiveQueueMaintenanceBusy) return null;
   archiveQueueMaintenanceBusy = true;
   const startIso = new Date().toISOString();
@@ -5376,7 +5555,6 @@ const listener = () => {
   console.log(`[AI Vault] embedder status: ${embedder.getStatus().status}`); // [P2-T1]
   console.log(`[AI Vault] vector backend: ${vectorStore.getStatus().backend} (chunks=${vectorStore.getStatus().chunkCount})`); // [P2-T1]
   maybeRunDailySync();
-  setTimeout(runScheduledArchiveQueueMaintenance, 120000);
   setTimeout(() => { initializeVectorStore().catch(e => console.warn('[AI Vault] startup vector build failed:', e.message)); }, 0);
   setTimeout(async () => {
     try {
@@ -5400,13 +5578,6 @@ if (USE_TLS) {
   server.listen(PORT, BIND_HOST, listener);
 }
 setInterval(maybeRunDailySync, 30 * 60 * 1000).unref();
-setInterval(runScheduledArchiveQueueMaintenance, ARCHIVE_QUEUE_AUDIT_INTERVAL_MS).unref();
-// [P2-T5] 归档 Hook 每 30 秒检测一次会话收尾信号
-setInterval(() => { maybeTriggerArchiveProposal().catch(e => rateLimitedWarn('archive_hook_failed', '[AI Vault] archive hook failed: ' + e.message)); }, ARCHIVE_HOOK_INTERVAL_MS).unref();
-// [P1-T4-fix] 60s 空闲巡检：archiveTriggerCheck 的唯一自动入口；ENABLED=false 时不启动
-if (ARCHIVE_TRIGGER_ENABLED) {
-  setInterval(() => { try { archiveTriggerSweep(); } catch (e) { rateLimitedWarn('archive_sweep_failed', '[AI Vault] archive trigger sweep failed: ' + e.message); } }, ARCHIVE_TRIGGER_SWEEP_MS).unref();
-}
 // [P2-T5-fix] jobs worker 启动：先回收一次超时 running job，再 5s 轮询（unref，不阻碍进程退出）
 store.recoverStaleJobs();
 setInterval(() => { jobWorkerTick().catch(e => rateLimitedWarn('job_worker_failed', '[AI Vault] job worker failed: ' + e.message)); }, 5000).unref();
@@ -5430,7 +5601,6 @@ function runDailySelfCheck() {
   const alerts = [];
   if (last24h > ALERT_MAX_DAILY_NOTES) alerts.push({ type: 'note-influx', message: `近24h新增笔记 ${last24h} 条，超过阈值 ${ALERT_MAX_DAILY_NOTES}，疑似批量噪音写入`, value: last24h, threshold: ALERT_MAX_DAILY_NOTES });
   if (dupRatio > ALERT_DUP_TITLE_RATIO) alerts.push({ type: 'duplicate-title-ratio', message: `同名标题簇笔记占比 ${(dupRatio * 100).toFixed(1)}%（${clusterAgg.clusters} 组 / ${clusterAgg.clustered} 条），超过阈值 ${(ALERT_DUP_TITLE_RATIO * 100).toFixed(0)}%`, value: Number(dupRatio.toFixed(3)), threshold: ALERT_DUP_TITLE_RATIO });
-  if (pending > ALERT_PENDING_BACKLOG) alerts.push({ type: 'pending-backlog', message: `pending 归档提案积压 ${pending} 条，超过阈值 ${ALERT_PENDING_BACKLOG}`, value: pending, threshold: ALERT_PENDING_BACKLOG });
   alerts.forEach(alert => console.warn(`[AI Vault][self-check][${alert.type}] ${alert.message}`));
   return { ranAt: new Date().toISOString(), totalNotes: total, notesLast24h: last24h, duplicateTitleClusters: clusterAgg.clusters, duplicateTitleRatio: Number(dupRatio.toFixed(3)), pendingProposals: pending, alerts };
 }
@@ -5452,7 +5622,6 @@ async function runDailySelfCheckAsync() {
   const alerts = [];
   if (last24h > ALERT_MAX_DAILY_NOTES) alerts.push({ type: 'note-influx', message: `近24h新增笔记 ${last24h} 条，超过阈值 ${ALERT_MAX_DAILY_NOTES}，疑似批量噪音写入`, value: last24h, threshold: ALERT_MAX_DAILY_NOTES });
   if (dupRatio > ALERT_DUP_TITLE_RATIO) alerts.push({ type: 'duplicate-title-ratio', message: `同名标题簇笔记占比 ${(dupRatio * 100).toFixed(1)}%（${clusterAgg.clusters} 组 / ${clusterAgg.clustered} 条），超过阈值 ${(ALERT_DUP_TITLE_RATIO * 100).toFixed(0)}%`, value: Number(dupRatio.toFixed(3)), threshold: ALERT_DUP_TITLE_RATIO });
-  if (pending > ALERT_PENDING_BACKLOG) alerts.push({ type: 'pending-backlog', message: `pending 归档提案积压 ${pending} 条，超过阈值 ${ALERT_PENDING_BACKLOG}`, value: pending, threshold: ALERT_PENDING_BACKLOG });
   alerts.forEach(alert => console.warn(`[AI Vault][self-check][${alert.type}] ${alert.message}`));
   return { ranAt: new Date().toISOString(), totalNotes: total, notesLast24h: last24h, duplicateTitleClusters: clusterAgg.clusters, duplicateTitleRatio: Number(dupRatio.toFixed(3)), pendingProposals: pending, alerts };
 }
@@ -5468,9 +5637,9 @@ async function maybeRunDailyMaintenanceScans() {
   try {
     const triggerEvent = 'daily-timer';
     await new Promise(resolve => setImmediate(resolve));
-    const low = lowValueScan.runLowValueScan({ triggerEvent, summaryCap: 80 });
+    const low = lowValueScan.runLowValueScan({ triggerEvent, summaryCap: 80, createProposals: false });
     await new Promise(resolve => setImmediate(resolve));
-    const fresh = freshnessScan.runFreshnessScan({ triggerEvent });
+    const fresh = freshnessScan.runFreshnessScan({ triggerEvent, createProposals: false });
     await new Promise(resolve => setImmediate(resolve));
     lastSelfCheckResult = await runDailySelfCheckAsync();
     const detail = { lowValueCandidates: low.candidates.length, lowValueProposals: low.proposals.filter(p => p.inserted).length, freshnessCandidates: fresh.candidateCount, freshnessProposals: fresh.proposals.filter(p => p.inserted).length, alerts: lastSelfCheckResult.alerts.map(a => a.type) };

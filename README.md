@@ -9,7 +9,7 @@
 - **结构化记忆**：将项目背景、决策、SOP、研究和知识笔记放入独立项目，并通过标签与 `[[双向链接]]` 建立关系。
 - **三阶段索引检索**：先查本地索引，再锁定少量候选，最后只返回相关段落，提供已避免读取字节数的 A/B 证明。
 - **Live Map**：以中心 Vault、彩色分类节点、按类型/环形/放射/力导向布局展示知识网络；默认 Rings 环形轨道支持平滑可辨的自动旋转（45~90s/圈），支持鼠标悬停、节点详情、面板操作等多原因暂停与无缝续播，提供独立自动旋转开关与减弱动态模式（prefers-reduced-motion）自适应。
-- **待处理治理队列**：全库待处理归档提案与维护建议按项目直观汇总，支持未指定项目与失效项目安全回退；首页卡片支持按项目标签一键筛选，并通过 hash 路由（#/archive?project=<id>&proposal=<id>）实现深层链接精准定位与高亮审阅；提供纯 SQL 聚合的轻量 GET /api/archive/proposals/summary 接口。
+- **自动桥接与三层项目路由**：本机常驻桥接守护进程（`bin/ai-vault-bridge.js`）增量采集 Codex CLI/Desktop、Trae CN / TRAE SOLO CN、Hermes Desktop、Antigravity 会话，经 `POST /api/sync/bridge/ingest` 与三层项目路由引擎（`routing-engine.js` + `config/project-aliases.json`）自动归属项目并幂等直入库；首页总览卡片实时展示直连入库统计与最近批次（`GET /api/sync/bridge/status`）。归档建议草稿队列已下线（写接口返回 `410 Gone`，保留历史 `archive_queue` 表只读留痕不删表）。
 - **模型接口**：兼容 OpenAI Chat Completions 风格的上游或反向代理，可拉取 `/models`、选择模型、测试连接，并将 API Key 仅保存在本机。
 - **会话同步**：从本地 `session-inbox/` 导入允许的 AI 会话导出文本，按来源和日期去重，生成待审核的记忆建议。
 - **MCP 工具**：提供检索、上下文包、项目列表、归档队列与保存记忆工具，供支持 MCP 的 Agent 在任务前调用。
@@ -101,7 +101,7 @@ systemctl enable --now ai-vault
 1. 先调用 `retrieve_evidence`，检查索引并取得最相关的段落与节省量。
 2. 仅依据返回证据完成任务；资料不足时明确说明 Vault 没有该信息。
 3. 用户确认新的决策、SOP、背景或研究结论有长期价值后，先用 `list_projects` 确认目标，再调用 `save_memory`；必须传 `project_id`（精确 ID 或项目名称）。只有明确要写入个人 Vault 时才传 `personal-vault`，省略或无法匹配会报错，绝不会自动错投。
-4. 在重要任务结束前调用 `get_archive_queue`，补齐缺失的类型、标签和链接。
+4. 在重要任务结束前调用 `get_archive_queue`（已收口为返回 `/api/notes/issues` 笔记质量与缺失字段问题清单），补齐缺失的类型、标签和链接；`propose_archive` 已随草稿队列一并下线。
 
 ## 远程访问（Phase 3）
 
@@ -208,17 +208,23 @@ node scripts/backfill-content-hash.js            # 执行回填
 
 ## 自动桥接本地开发会话到云端 (Bridge Agent)
 
-当 AI Vault 主服务部署在远程 VPS 时，通过本地运行桥接代理将本机 Codex CLI、Trae CN / SOLO、Hermes Desktop 的会话安全同步至远程主库：
+当 AI Vault 主服务部署在远程 VPS 时，通过本地常驻桥接代理增量采集 **Codex CLI/Desktop**、**Trae CN / TRAE SOLO CN**、**Hermes Desktop**、**Antigravity** 四类会话源，经三层项目自动路由推送至 `POST /api/sync/bridge/ingest` 直入库：
 
 ```bash
-# 本机运行桥接同步
-npm run bridge
+# 预览待推送会话（不写入）
+node bin/ai-vault-bridge.js --dry-run --target https://avv.6543666.xyz
 
-# 或指定云端地址与令牌
-node bin/ai-vault-bridge.js --target https://avv.6543666.xyz --token YOUR_TOKEN
+# 单次增量同步
+node bin/ai-vault-bridge.js --once --target https://avv.6543666.xyz
+
+# 后台常驻轮询（默认每 5 分钟一次，带单实例锁、指数退避与 5MB 日志轮转）
+node bin/ai-vault-bridge.js --daemon
 ```
 
-配置文件 `bridge-config.json` 自动存储目标地址与凭证，已在 `.gitignore` 中默认排除。
+- **私有配置与游标目录**：Windows 默认位于 `%LOCALAPPDATA%\AIVault-bridge`（Linux/macOS 为 `~/.ai-vault-bridge`），包含 `config.json`、`bridge.token`（仅需 `write` scope）、`state.json`、`bridge.lock` 与 `logs/bridge-daemon.log`。旧版仓库根目录 `bridge-config.json` 已在 `.gitignore` 中排除。
+- **Windows 开机/登录自启**：运行 `powershell -ExecutionPolicy Bypass -File scripts/setup-bridge-autostart.ps1` 注册计划任务 `AI Vault Bridge Daemon`（隐藏窗口后台常驻、自动解析绝对 `node.exe` 路径、异常自动重启）。
+- **Linux 定时/守护选项**：可通过 `systemd --user` 常驻运行 `node bin/ai-vault-bridge.js --daemon` 或 crontab 定时执行 `--once`。
+- **模型额度门禁与去重**：按 `project_id + contentHash` 幂等去重；内容增幅 >= 600 字符且冷却 >= 6h 才触发提炼（每日上限 80 次，Layer 2 灰区裁决每日上限 30 次），超额自动降级为仅存清洗正文，不丢会话。
 
 ## 向量诊断与修复（Windows / Linux）
 

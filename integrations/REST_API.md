@@ -24,7 +24,7 @@ X-Vault-Token: <token>
 | Scope | 权限 | 典型用途 |
 |---|---|---|
 | `read` | GET 类检索、列笔记、查看图 | 只读 Agent、Discord 检索 |
-| `write` | read 全部 + POST/PUT 写操作 | 写记忆、归档建议 |
+| `write` | read 全部 + POST/PUT 写操作 | 写记忆、多工具桥接直连入库 |
 | `admin` | write 全部 + DELETE + token 管理 + 审计查询 | 运维、控制台 |
 
 首次启动时控制台会打印一次性 admin token 明文（`[AI Vault] admin token: xxx`），
@@ -107,23 +107,19 @@ X-Vault-Token: <token>
 
 重建向量索引（admin scope）。Body：`{ "force": true }` 强制重新 embed。
 
-### 3.4 归档队列
+### 3.4 多工具直连同步与待整理清单
 
-#### `GET /api/archive/proposals`
+#### `POST /api/sync/bridge/ingest`
 
-列出 pending 归档草稿。
+接收本地桥接代理推送的结构化会话（`write` / `admin` scope），经低价值过滤、三层项目自动路由与幂等去重后直接写入正式笔记。
 
-#### `POST /api/archive/proposals`
+#### `GET /api/sync/bridge/status`
 
-创建归档草稿（write/admin scope）。
+查询各工具（Codex / Trae / Hermes / Antigravity）直连入库统计、模型门禁配额与最近同步批次。
 
-#### `POST /api/archive/proposals/accept`
+#### `GET /api/notes/issues`
 
-接受草稿，转为正式笔记。
-
-#### `DELETE /api/archive/proposals/:id`
-
-丢弃草稿。
+列出缺少标签、分类或双链的待整理笔记。（原 `/api/archive/proposals*` 写接口已下线并返回 `410 Gone`。）
 
 ### 3.5 Token 管理（admin scope）
 

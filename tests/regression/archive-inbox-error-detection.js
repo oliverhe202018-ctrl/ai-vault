@@ -1,7 +1,3 @@
-/**
- * A valid proposal may document an API error such as "Proposal not found".
- * Rendering that text must never be mistaken for a failed queue response.
- */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -10,13 +6,13 @@ const html = fs.readFileSync(path.join(__dirname, '..', '..', 'public', 'index.h
 
 assert.doesNotMatch(
   html,
-  /\/<!doctype\|<html\|not found\/i\.test\(list\.textContent\|\|''\)/,
-  'queue availability must not be inferred from rendered proposal text'
+  /id="archiveInboxDialog"/,
+  'retired archiveInboxDialog must be removed from public/index.html'
 );
 assert.match(
   html,
-  /function archiveInboxErrorMessage\(error\)/,
-  'queue transport errors must be classified from the request error itself'
+  /\/api\/sync\/bridge\/status/,
+  'frontend must read /api/sync/bridge/status for 4-tool auto-bridge status'
 );
 
-console.log('✅ archive inbox error detection regression passed');
+console.log('✅ archive inbox retirement regression passed');

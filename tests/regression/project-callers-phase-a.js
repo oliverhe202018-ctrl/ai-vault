@@ -19,14 +19,15 @@ const html = read('public/index.html');
 // 项目切换用 vaultJson('/api/notes?summary=1&project=')；旧的全量 fetch 死代码已删除，断言改为匹配活路径。
 assert(/apiJson\('\/api\/projects'\)/.test(html), 'frontend loads projects before notes');
 assert(/(apiJson|vaultJson)\('\/api\/notes\?summary=1&project='/.test(html), 'frontend notes requests include project');
-assert(/\/api\/archive\/proposals\?project=/.test(html), 'frontend archive queue includes project');
+assert(/\/api\/sync\/bridge\/status/.test(html), 'frontend loads bridge ingest status');
 assert(!/fetch\('\/api\/notes'\)/.test(html), 'frontend has no unscoped fetch GET /api/notes');
 assert(!/vaultJson\('\/api\/notes'\)/.test(html), 'frontend has no unscoped vaultJson GET /api/notes');
 
 const agents = read('AGENTS.md');
-for (const tool of ['search_vault', 'retrieve_evidence', 'get_context_pack', 'save_memory', 'propose_archive']) {
+for (const tool of ['search_vault', 'retrieve_evidence', 'get_context_pack', 'save_memory']) {
   assert(agents.includes(tool), `AGENTS documents ${tool}`);
 }
+assert(!agents.includes('propose_archive'), 'AGENTS removes retired propose_archive reference');
 assert(/必须显式传入 `project_id/.test(agents), 'AGENTS mandates explicit snake_case project_id');
 assert(/单用户、多项目之间的正确性隔离/.test(agents), 'AGENTS records single-user isolation scope');
 assert(/不提供企业级多用户安全隔离/.test(agents), 'AGENTS records future multi-user security boundary');
@@ -38,7 +39,7 @@ const tools = hermes.buildTools({
     requests.push({ method, requestPath, options });
     if (requestPath === '/api/retrieve') return { found: false, confidence: 0, excerpts: [] };
     if (requestPath === '/api/notes') return { note: { id: 'h-note', projectId: 'hermes-project' } };
-    if (requestPath === '/api/archive/proposals') return { proposals: [] };
+    if (requestPath === '/api/notes/issues') return { notes: [] };
     return {};
   }
 });
@@ -53,7 +54,7 @@ const tools = hermes.buildTools({
   'Hermes retrieval calls explicitly pass project');
   assert(requests.find(item => item.requestPath === '/api/notes').options.body.projectId === 'hermes-project',
     'Hermes write explicitly passes projectId');
-  assert(requests.find(item => item.requestPath === '/api/archive/proposals').options.query.project === 'hermes-project',
+  assert(requests.find(item => item.requestPath === '/api/notes/issues').options.query.project === 'hermes-project',
     'Hermes archive queue explicitly passes project');
   let rejectedMissingProject = false;
   try {

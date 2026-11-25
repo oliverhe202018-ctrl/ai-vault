@@ -68,6 +68,7 @@ async function runTests() {
   console.log('\n[Unit 3] POST /api/archive/proposals/ (with trailing slash)');
   const res3 = await makeRequest('/api/archive/proposals/', 'POST', authHeaders);
   assert.notStrictEqual(res3.status, 404, 'POST /api/archive/proposals/ should enter handler (not 404 route not found)');
+  assert.strictEqual(res3.status, 410, 'Retired POST /api/archive/proposals/ should return 410 Gone');
   assert.notStrictEqual(res3.body?.error, 'API route not found', 'Should not report API route not found');
 
   // 4. GET /api/projects/

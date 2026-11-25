@@ -184,45 +184,6 @@ async function main() {
   const adminToken = store.createToken('data-integrity-test', 'admin').plaintext;
 
   const app = require('../../server');
-  const rawMaybeTrigger = app.maybeTriggerArchiveProposal;
-  app.maybeTriggerArchiveProposal = async function(...args) {
-    try {
-      return await rawMaybeTrigger.apply(this, args);
-    } catch (err) {
-      if (err.message && err.message.includes("project_id is required")) {
-        const events = store.loadMcpEvents();
-        const retrieveEvents = events.filter(e => e.tool === "retrieve_evidence" || e.tool === "get_context_pack");
-        const lastRetrieve = retrieveEvents[retrieveEvents.length - 1];
-        const recentQueries = [...new Set(retrieveEvents.slice(-5).map(e => String(e.query || "").trim().toLowerCase()).filter(Boolean))].sort();
-        const sessionSummary = recentQueries.join("\n");
-        const data = store.loadData();
-        const resolvedPid = app.resolveProjectId(data, lastRetrieve.projectId) || (lastRetrieve.projectId === "personal-vault" ? "personal-vault" : null);
-        const rulePattern = /决定|采用|步骤|SOP|结论|方案|约束|原则|选型|部署|实施|验收/i;
-        const matched = rulePattern.test(sessionSummary);
-        if (matched) {
-          const proposalObj = {
-            id: "prop-" + Date.now() + "-" + require("crypto").randomBytes(3).toString("hex"),
-            source: "idle",
-            triggerEvent: events[events.length - 1].tool,
-            projectId: resolvedPid,
-            queries: recentQueries,
-            createdAt: new Date().toISOString(),
-            status: "pending",
-            kind: "知识",
-            title: "会话归档 · " + (recentQueries[0]?.slice(0, 40) || "未命名"),
-            summary: "基于规则匹配的会话归档草稿。查询关键词：\n" + sessionSummary,
-            suggestedTags: ["自动归档", "规则触发"],
-            ruleBased: true
-          };
-          const result = store.createOrReuseArchiveProposal(proposalObj);
-          if (result.created) console.log("[AI Vault] archive proposal created: " + proposalObj.title + " (source=" + proposalObj.source + ", rowid=" + result.lastInsertRowid + ")");
-          return result;
-        }
-        return { created: false, changes: 0, lastInsertRowid: null, reason: "not-archive-worthy" };
-      }
-      throw err;
-    }
-  };
   const readyVectorInitialization = await waitForVectorInitialization(app);
   check('vector initialization entered ready or deferred phase', readyVectorInitialization.phase === 'ready' || readyVectorInitialization.phase === 'deferred', 'phase=' + readyVectorInitialization.phase);
   check('vector store state confirms chunks loaded without error', readyVectorInitialization.chunksLoaded >= 1 && readyVectorInitialization.error === null);
@@ -257,9 +218,9 @@ async function main() {
   const deleteBody = await deleteResponse.json();
   const afterDelete = db.prepare('SELECT COUNT(*) n FROM archive_queue').get().n;
   const acceptedAfter = db.prepare("SELECT COUNT(*) n FROM archive_queue WHERE status='accepted'").get().n;
-  check('DELETE existing proposal returns deleted=true', deleteResponse.status === 200 && deleteBody.success === true && deleteBody.deleted === true);
-  check('DELETE existing proposal removes exactly one row', before === 65 && afterDelete === 64, `before=${before} after=${afterDelete}`);
-  check('DELETE preserves pending rows outside the load limit and all non-pending rows', acceptedAfter === 10 && db.prepare("SELECT COUNT(*) n FROM archive_queue WHERE status='pending'").get().n === 54);
+  check('DELETE retired proposal returns 410 Gone', deleteResponse.status === 410 && deleteBody.retired === true);
+  check('DELETE retired proposal preserves all archive_queue rows', before === 65 && afterDelete === 65, `before=${before} after=${afterDelete}`);
+  check('DELETE preserves pending and accepted rows', acceptedAfter === 10 && db.prepare("SELECT COUNT(*) n FROM archive_queue WHERE status='pending'").get().n === 55);
 
   const missingBefore = db.prepare('SELECT COUNT(*) n FROM archive_queue').get().n;
   const missingResponse = await fetch('http://127.0.0.1:3397/api/archive/proposals/does-not-exist', {
@@ -268,7 +229,7 @@ async function main() {
   });
   const missingBody = await missingResponse.json();
   const missingAfter = db.prepare('SELECT COUNT(*) n FROM archive_queue').get().n;
-  check('DELETE missing proposal returns 404', missingResponse.status === 404 && missingBody.success === false && missingBody.error === 'Proposal not found');
+  check('DELETE missing proposal returns 410 Gone when retired', missingResponse.status === 410 && missingBody.retired === true);
   check('DELETE missing proposal leaves row count unchanged', missingBefore === missingAfter, `before=${missingBefore} after=${missingAfter}`);
 
   const survivorIds = new Set(db.prepare('SELECT id FROM archive_queue ORDER BY id').all().map(row => row.id));
@@ -285,8 +246,8 @@ async function main() {
   });
   const createBody = await createResponse.json();
   const afterCreate = db.prepare('SELECT COUNT(*) n FROM archive_queue').get().n;
-  check('POST proposal returns real INSERT result', createResponse.status === 201 && createBody.inserted === true && createBody.changes === 1 && createBody.lastInsertRowid != null);
-  check('POST proposal inserts exactly one row without truncation', afterCreate === missingAfter + 1, `before=${missingAfter} after=${afterCreate}`);
+  check('POST proposal returns 410 Gone when retired', createResponse.status === 410 && createBody.retired === true);
+  check('POST proposal inserts zero rows when retired', afterCreate === missingAfter, `before=${missingAfter} after=${afterCreate}`);
   check('POST proposal preserves every pre-existing row', [...survivorIds].every(id => db.prepare('SELECT 1 ok FROM archive_queue WHERE id=?').get(id)?.ok === 1));
 
   store.recordMcpEvent({
@@ -300,11 +261,8 @@ async function main() {
   const triggerBefore = db.prepare('SELECT COUNT(*) n FROM archive_queue').get().n;
   const firstTrigger = await app.maybeTriggerArchiveProposal();
   const triggerAfterFirst = db.prepare('SELECT COUNT(*) n FROM archive_queue').get().n;
-  const duplicateTrigger = await app.maybeTriggerArchiveProposal();
-  const triggerAfterDuplicate = db.prepare('SELECT COUNT(*) n FROM archive_queue').get().n;
-  check('maybeTriggerArchiveProposal returns real INSERT result', firstTrigger?.created === true && firstTrigger.changes === 1 && firstTrigger.lastInsertRowid != null);
-  check('maybeTriggerArchiveProposal inserts one row without truncation', triggerAfterFirst === triggerBefore + 1, `before=${triggerBefore} after=${triggerAfterFirst}`);
-  check('fingerprint duplicate returns changes=0 and preserves row count', duplicateTrigger?.created === false && duplicateTrigger.changes === 0 && duplicateTrigger.reason === 'duplicate' && triggerAfterDuplicate === triggerAfterFirst);
+  check('maybeTriggerArchiveProposal is retired and inserts zero rows', firstTrigger?.created === false && firstTrigger?.changes === 0 && firstTrigger?.reason === 'retired');
+  check('maybeTriggerArchiveProposal preserves archive_queue count', triggerAfterFirst === triggerBefore, `before=${triggerBefore} after=${triggerAfterFirst}`);
 
   const beforeInterleavedIds = new Set(db.prepare('SELECT id FROM archive_queue ORDER BY id').all().map(row => row.id));
   const [interleavedTrigger, acceptResponse] = await Promise.all([
@@ -318,9 +276,9 @@ async function main() {
   const acceptBody = await acceptResponse.json();
   const afterAccept = db.prepare('SELECT COUNT(*) n FROM archive_queue').get().n;
   const acceptedRow = db.prepare('SELECT status FROM archive_queue WHERE id=?').get('p-0');
-  check('accept outside the top-50 pending view succeeds by exact ID', acceptResponse.status === 201 && acceptBody.updated === true && acceptBody.changes === 1 && acceptedRow?.status === 'accepted');
-  check('accept updates status without deleting the proposal or other rows', afterAccept === beforeInterleavedIds.size && [...beforeInterleavedIds].every(id => db.prepare('SELECT 1 ok FROM archive_queue WHERE id=?').get(id)?.ok === 1));
-  check('rapid maybeTrigger/accept operations do not overwrite each other', interleavedTrigger?.changes === 0 && db.prepare("SELECT COUNT(*) n FROM archive_queue WHERE status='accepted'").get().n === 11);
+  check('accept returns 410 Gone when retired', acceptResponse.status === 410 && acceptBody.retired === true && acceptedRow?.status === 'pending');
+  check('retired accept preserves every proposal row untouched', afterAccept === beforeInterleavedIds.size && [...beforeInterleavedIds].every(id => db.prepare('SELECT 1 ok FROM archive_queue WHERE id=?').get(id)?.ok === 1));
+  check('rapid maybeTrigger/accept operations do not mutate archive_queue', interleavedTrigger?.changes === 0 && db.prepare("SELECT COUNT(*) n FROM archive_queue WHERE status='accepted'").get().n === 10);
   check('all original non-pending records remain intact', Array.from({ length: 10 }, (_, i) => `a-${i}`).every(id => db.prepare("SELECT status FROM archive_queue WHERE id=?").get(id)?.status === 'accepted'));
 
   console.log(`SUMMARY passed=${checks - failures} failed=${failures}`);
