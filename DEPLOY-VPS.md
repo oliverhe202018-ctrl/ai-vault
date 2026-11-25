@@ -4,6 +4,11 @@
 
 **待批准功能：浏览器本地文件夹后台归档。** 新代码启动时会幂等新增 `client_archive_jobs`、`client_archive_files`、`client_archive_batches`、`client_archive_sources` 四张 SQLite 表；已有实例升级前必须备份，数据库目录需可写。无新增依赖、环境变量或 systemd / Docker 参数，Windows 的 `start.bat` 和 watchdog 也不需变更。任务仅由当前服务进程串行消费；重启会标记未完成执行任务为中断，浏览器重试可续传。前端和服务端接口需配套，旧同步入口返回 410，需刷新旧页面。详见 [设计与本地验收](docs/client-archive-release-20261104.md)。本次未部署，[发布预案草案](docs/client-archive-deployment-preflight.md)已准备，执行仍待明确批准。
 
+**Stage 3 升级说明（多工具直连同步与草稿下线）**：
+- 新增 `POST /api/sync/bridge/ingest`（需 `write`/`admin` scope）与 `GET /api/sync/bridge/status`，接入 `routing-engine.js` 三层路由引擎与 `config/project-aliases.json` 别名表；
+- 归档建议草稿写接口（`/api/archive/proposals*` POST/PUT/PATCH/DELETE 及 `/api/onboarding/proposals/confirm`）返回 `410 Gone`，自动触发与巡检不再写入 `archive_queue`，**保留 `archive_queue` 表结构不 `DROP TABLE`**；
+- 本地端使用 `bin/ai-vault-bridge.js --daemon`（Windows 可运行 `scripts/setup-bridge-autostart.ps1` 注册 `AI Vault Bridge Daemon`；Linux 可用 systemd/cron）。无新增 npm 依赖或必填环境变量。
+
 ---
 
 ## 0. 前置要求
@@ -547,6 +552,10 @@ curl -H "x-vault-token: $TOKEN" https://avv.6543666.xyz/api/projects
 
 # 搜索笔记
 curl -H "x-vault-token: $TOKEN" "https://avv.6543666.xyz/api/retrieve?q=test&project_id=personal-vault"
+
+# 检查桥接直连状态与已下线草稿接口
+curl -H "x-vault-token: $TOKEN" https://avv.6543666.xyz/api/sync/bridge/status
+curl -s -o /dev/null -w "%{http_code}\n" -X POST -H "x-vault-token: $TOKEN" https://avv.6543666.xyz/api/archive/proposals  # 预期 410
 ```
 
 ---

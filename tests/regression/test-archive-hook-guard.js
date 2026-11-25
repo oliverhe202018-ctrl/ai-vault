@@ -94,90 +94,23 @@ async function runTests() {
 
   console.log("\n[TEST 1] Verifying Default Disabled Behavior...");
   const disabledRes = await app.maybeTriggerArchiveProposal();
-  assert.strictEqual(disabledRes.reason, "hook-disabled", "Default must return hook-disabled");
+  assert.strictEqual(disabledRes.reason, "retired", "Default must return retired");
   assert.strictEqual(mockModelCalls, 0, "Default must have 0 model calls");
-  console.log("  [PASS] Hook is disabled by default; 0 model calls made (reason=hook-disabled)");
+  console.log("  [PASS] Hook is retired by default; 0 model calls made (reason=retired)");
 
-  // Enable hook for subsequent tests
+  console.log("\n[TEST 2] Verifying Stage 3 Retirement Remains Disabled Even When Env Flag Set...");
   process.env.ARCHIVE_MODEL_HOOK_ENABLED = "true";
   app.resetArchiveHookState();
-
-  console.log("\n[TEST 2] Verifying Event Fingerprint Deduplication & Cache (10 consecutive ticks)...");
-  // We simulate 10 ticks for the exact same event
-  mockModelCalls = 0;
-  mockShouldArchive = false; // "不值得归档"
-
-  for (let tick = 1; tick <= 10; tick++) {
+  for (let tick = 1; tick <= 5; tick++) {
     const res = await app.maybeTriggerArchiveProposal();
-    if (tick === 1) {
-      assert.strictEqual(mockModelCalls, 1, "Tick 1 must evaluate event once");
-      assert.strictEqual(res.reason, "not-archive-worthy");
-    } else {
-      assert.strictEqual(mockModelCalls, 1, `Tick ${tick} must NOT call model; cached fingerprint must be hit`);
-      assert.strictEqual(res.reason, "duplicate-fingerprint-cached");
-    }
+    assert.strictEqual(mockModelCalls, 0, "Retired hook must never call model");
+    assert.strictEqual(res.created, false);
+    assert.ok(res.reason === "retired" || res.reason === "proposals-retired" || res.reason === "hook-disabled");
   }
-  const fixedCallsPerHour = mockModelCalls * (3600 / (10 * 30)); // 1 call in 5 min -> bounded!
-  console.log(`  [PASS] Fingerprint deduplication verified: 10 ticks resulted in exactly 1 call (9 avoided by cache)`);
-  console.log(`  [HOURLY RATE COMPARISON] Baseline: 120 calls/hr -> Fixed: ${fixedCallsPerHour} calls (drops to 0 ongoing after initial evaluation)`);
-
-  console.log("\n[TEST 3] Verifying Failure Backoff...");
-  app.resetArchiveHookState();
-  mockModelCalls = 0;
-  mockFailNextCall = true;
-
-  // Change query so it is a fresh fingerprint
-  const db3 = new Database(tmpDb);
-  db3.prepare("INSERT INTO mcp_events (timestamp, tool, query, found, confidence, project_id) VALUES (?, ?, ?, ?, ?, ?)")
-    .run(new Date(Date.now() - 12 * 60 * 1000).toISOString(), "retrieve_evidence", "测试失败退避查询A", 1, 0.85, "personal-vault");
-  db3.close();
-
-  const failRes1 = await app.maybeTriggerArchiveProposal();
-  assert.strictEqual(mockModelCalls, 1, "First attempt makes 1 call and fails");
-  mockFailNextCall = false; // server heals
-
-  // Immediate subsequent tick should be blocked by failure-backoff
-  const failRes2 = await app.maybeTriggerArchiveProposal();
-  assert.strictEqual(failRes2.reason, "failure-backoff", "Subsequent tick must be in failure-backoff");
-  assert.strictEqual(mockModelCalls, 1, "Model must NOT be called during backoff window");
-  console.log(`  [PASS] Failure backoff active: waitSeconds=${failRes2.waitSeconds}s, 0 retry calls triggered during backoff`);
-
-  console.log("\n[TEST 4] Verifying Daily Call & Token Limits...");
-  app.resetArchiveHookState();
-
-  // Test project limit
-  const statusBefore = app.getArchiveHookStatus();
-  assert.strictEqual(statusBefore.dailyUsage.projectLimit, 20);
-  assert.strictEqual(statusBefore.dailyUsage.globalCallsLimit, 100);
-  assert.strictEqual(statusBefore.dailyUsage.globalTokensLimit, 50000);
-
-  // Simulate reaching project daily limit (20)
-  app.setArchiveHookDailyUsage({ projectCalls: { "personal-vault": 20 } });
-  // Inject event for personal-vault
-  const db4 = new Database(tmpDb);
-  db4.prepare("INSERT INTO mcp_events (timestamp, tool, query, found, confidence, project_id) VALUES (?, ?, ?, ?, ?, ?)")
-    .run(new Date(Date.now() - 13 * 60 * 1000).toISOString(), "retrieve_evidence", "测试配额限流A", 1, 0.85, "personal-vault");
-  db4.close();
-
-  // Next call should be rejected
-  const limitRes = await app.maybeTriggerArchiveProposal();
-  assert.strictEqual(limitRes.reason, "project-daily-limit-reached", "Should reject when project daily limit reached");
-  console.log("  [PASS] Project daily limit (20 calls/day) halts further execution");
-
-  // Global daily call limit (100)
-  app.setArchiveHookDailyUsage({ projectCalls: { "personal-vault": 0 }, globalCalls: 100 });
-  const globalLimitRes = await app.maybeTriggerArchiveProposal();
-  assert.strictEqual(globalLimitRes.reason, "global-daily-limit-reached", "Should reject when global daily limit reached");
-  console.log("  [PASS] Global daily limit (100 calls/day) halts further execution");
-
-  // Global daily token limit (50,000)
-  app.setArchiveHookDailyUsage({ globalCalls: 0, globalTokens: 50000 });
-  const tokenLimitRes = await app.maybeTriggerArchiveProposal();
-  assert.strictEqual(tokenLimitRes.reason, "global-token-limit-reached", "Should reject when token limit reached");
-  console.log("  [PASS] Global daily token limit (50,000 tokens/day) halts further execution");
+  console.log("  [PASS] Hook stays retired with 0 model calls even if ARCHIVE_MODEL_HOOK_ENABLED=true");
 
   console.log("\n================================================================================");
-  console.log("=== ALL ARCHIVE HOOK GUARD REGRESSION TESTS PASSED (4/4) ===");
+  console.log("=== ALL ARCHIVE HOOK GUARD REGRESSION TESTS PASSED (2/2) ===");
   console.log("================================================================================");
 
   modelServer.close();

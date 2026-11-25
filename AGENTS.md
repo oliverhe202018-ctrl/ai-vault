@@ -12,6 +12,7 @@
 5. **置信度阈值与段落核对**：当 `found=false` 或 `confidence < 0.35` 时，明确说"Vault 中没有相关资料"。服务端置信度是按排名算的，不代表答案可靠，Agent 必须核对返回段落是否回答了问题。
 6. **统一使用全局 CLI 归档与检索**：写入统一使用 CLI `save`，读取统一使用 CLI `retrieve` / `context`。**严禁直接打开本地 `vault.db` 写入，严禁修改其只读属性，严禁自行编写临时脚本绕过**。
 7. **VPS/远程主机权威来源**：需要连接、部署或扫描 VPS 时，必须先读取当前实例的 `vault-remote-hosts.json`（systemd 部署则为 `AI_VAULT_DATA_DIR/vault-remote-hosts.json`）。该文件是 SSH 目标、显示名称及允许扫描根路径的唯一真实来源；不得猜测地址、不得依赖旧会话内容、也不得重复向用户索要文件中已有的信息。**当前生产实例为 `119.45.19.136`（`ssh ubuntu@119.45.19.136`）；`vault-remote-hosts.json` 中的 `175.178.172.254` 是旧实例，未经用户明确指示不得连接。本条生产实例说明优先于旧主机清单；是否更新 119 上的主机清单另行决定。**
+8. **显式项目参数（MCP/REST 兼容）**：调用 `search_vault`、`retrieve_evidence`、`get_context_pack`、`save_memory`、`get_archive_queue` 时，必须显式传入 `project_id="<当前项目ID>"`；统一使用 snake_case 参数名。
 
 ## 数据库写入完整性规则
 
@@ -44,6 +45,7 @@
 1. **任务收尾时**：检查是否产生新结论/决策/SOP/踩坑点，提取结构化 Markdown 草稿文件。
 2. **产生新结论时**：调用全局 CLI `save` 命令行执行归档与回读校验。
 3. **归档成功判定**：只有 CLI 回读校验通过且返回 `SAVED: <线上NoteID>` 时，方可在最终汇报中记录“已归档至线上 AI Vault（Note ID: <线上ID>）”；严禁在汇报中声明“已归档至本地 vault.db”。若 CLI 失败，严禁编写临时脚本直连本地库，严禁修改本地库只读属性。
+4. **待整理检查**：如需检查缺少标签/分类/双链的待整理笔记，可调用 `get_archive_queue`（已收口为 `/api/notes/issues`）；本地对话另由 Bridge 守护进程自动增量同步兜底。
 
 ### 归档内容要求
 
@@ -59,6 +61,7 @@
 | 获取上下文 | CLI 上下文包 | `node C:\Users\a2515\.codex\tools\vault-save\vault-save.js context --project "<当前项目ID>" --task "<任务描述>"` |
 | 任务收尾 | CLI 归档 | `node C:\Users\a2515\.codex\tools\vault-save\vault-save.js save --project "<当前项目ID>" --title "..." --kind "决策" --category "..." --file "draft.md"` |
 | 环境自检 | CLI 自检 | `node C:\Users\a2515\.codex\tools\vault-save\vault-save.js selfcheck` |
+| 检查待办 | `get_archive_queue` | `{"project_id":"<当前项目ID>"}`（返回 `/api/notes/issues`） |
 
 ## WRAP-UP GATE（强制归档检查点）
 
@@ -67,14 +70,14 @@
 1. **代码开发任务完成**：新增/修改代码后，提取关键决策或 SOP
 2. **架构审查/深度分析完成**：保存研究发现和结论
 3. **问题排查/调试完成**：记录根因分析和解决方案
-4. **用户明确说"记住/保存/归档"**：立即调用 `save_memory` 或 `propose_archive`
+4. **用户明确说"记住/保存/归档"**：立即调用 `save_memory`
 
 ### 检查流程
 
 ```
 任务结束 → 检查是否产生新结论/决策/SOP
-  ├─ 是 → 调用 save_memory（用户已确认）或 propose_archive（待确认）
-  └─ 否 → 调用 get_archive_queue 检查是否有遗漏
+  ├─ 是 → 调用 save_memory 直接入库（归档建议草稿队列已下线）
+  └─ 否 → 调用 get_archive_queue 检查是否有待补全标签/链接的笔记
 ```
 
 ### 触发条件

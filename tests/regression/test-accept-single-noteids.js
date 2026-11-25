@@ -62,12 +62,10 @@ async function run() {
     req.end();
   });
 
-  assert.strictEqual(res.status, 201, "accept should return 201");
+  assert.strictEqual(res.status, 410, "retired accept should return 410 Gone");
   const body = JSON.parse(res.body);
-  assert.strictEqual(body.success, true, "success should be true");
-  assert.strictEqual(body.changes, 1, "changes should be 1");
-  assert(body.note && body.note.id, "note object should be returned with id");
-  console.log("[PASS] accept succeeded for note:", body.note.id);
+  assert.strictEqual(body.retired, true, "retired should be true");
+  console.log("[PASS] retired accept returned 410 Gone");
 
   server.close();
   try { fs.rmSync(testDir, { recursive: true, force: true }); } catch {}

@@ -1,9 +1,15 @@
 // [P1-B] 新鲜度扫描回归测试：验证不同阈值下的笔记标记、高频过时标记、提案类型区分
 // 运行方式：node tests/regression/test-freshness-scan.js
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-vault-freshness-'));
+process.env.AI_VAULT_DB = path.join(tmpDir, 'fixture.db');
 const store = require('../../store');
 const freshnessScan = require('../../freshness-scan');
 
 const db = store.getDb();
+db.prepare("INSERT OR IGNORE INTO projects (id, name, created_at) VALUES ('personal-vault', 'Personal AI Vault', '2026-01-01T00:00:00Z')").run();
 let passed = 0, failed = 0;
 
 function check(name, condition, detail = '') {
@@ -94,39 +100,25 @@ console.log('\n--- 5. 非高频过时笔记为 normal 优先级 ---');
   check('reason 不包含"高频检索"', normalCandidate && !normalCandidate.reason.includes('高频检索'));
 }
 
-// 测试 6: 新鲜度复核提案与低价值候选提案在类型上被区分
-console.log('\n--- 6. 新鲜度复核提案与低价值候选提案在类型上被区分 ---');
+// 测试 6: 归档建议草稿已下线 — runFreshnessScan 不再向 archive_queue 写入提案
+console.log('\n--- 6. 归档建议草稿已下线：runFreshnessScan 不再写入 archive_queue ---');
 {
+  const beforeCount = db.prepare("SELECT COUNT(*) as n FROM archive_queue WHERE source='auto-freshness-scan'").get().n;
   const result = freshnessScan.runFreshnessScan({ now: now.toISOString() });
-  check('提案已生成', result.proposals.length > 0);
-  const proposal = result.proposals[0];
-  check('inserted=true', proposal.inserted === true);
-
-  // 从 archive_queue 查询验证提案属性
-  const prop = db.prepare('SELECT * FROM archive_queue WHERE source=?').get('auto-freshness-scan');
-  check('提案 source=auto-freshness-scan', prop && prop.source === 'auto-freshness-scan');
-  check('提案 category=新鲜度复核', prop && prop.category === '新鲜度复核', `实际: ${prop && prop.category}`);
-  check('提案 shouldArchive=0', prop && prop.should_archive === 0);
-  check('提案标题包含"新鲜度复核"', prop && prop.title.includes('新鲜度复核'), `实际: ${prop && prop.title}`);
-
-  // 确认低价值扫描提案的 source 不同
-  const lowValueProp = db.prepare('SELECT * FROM archive_queue WHERE source=?').get('auto-low-value-scan');
-  if (lowValueProp) {
-    check('低价值提案 source=auto-low-value-scan', lowValueProp.source === 'auto-low-value-scan');
-    check('低价值提案 category != 新鲜度复核', lowValueProp.category !== '新鲜度复核');
-  } else {
-    check('低价值提案不存在（skip 类型区分检查）', true);
-  }
+  const afterCount = db.prepare("SELECT COUNT(*) as n FROM archive_queue WHERE source='auto-freshness-scan'").get().n;
+  check('返回 retired=true', result.retired === true);
+  check('提案数组为空', Array.isArray(result.proposals) && result.proposals.length === 0);
+  check('archive_queue 未新增记录', afterCount === beforeCount, `前: ${beforeCount} 后: ${afterCount}`);
 }
 
-// 测试 7: 幂等性 - 重复扫描不重复创建提案
-console.log('\n--- 7. 幂等性：重复扫描不重复创建提案 ---');
+// 测试 7: 幂等性 - 重复扫描依然保持零写入
+console.log('\n--- 7. 幂等性：重复扫描保持零写入 ---');
 {
   const beforeCount = db.prepare("SELECT COUNT(*) as n FROM archive_queue WHERE source='auto-freshness-scan'").get().n;
   const result = freshnessScan.runFreshnessScan({ now: now.toISOString() });
   const afterCount = db.prepare("SELECT COUNT(*) as n FROM archive_queue WHERE source='auto-freshness-scan'").get().n;
   check('提案数量不变', afterCount === beforeCount, `前: ${beforeCount} 后: ${afterCount}`);
-  check('第二次 inserted=false', result.proposals[0] && result.proposals[0].inserted === false);
+  check('第二次也返回 retired=true', result.retired === true);
 }
 
 // 测试 8: 自定义阈值参数
@@ -150,6 +142,8 @@ console.log('\n--- 9. 已合并笔记被排除 ---');
 console.log('\n--- 清理测试数据 ---');
 testIds.forEach(id => db.prepare('DELETE FROM notes WHERE id=?').run(id));
 db.prepare("DELETE FROM archive_queue WHERE source='auto-freshness-scan'").run();
+try { db.close(); } catch {}
+try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
 check('清理完成', true);
 
 console.log('\n' + '='.repeat(60));

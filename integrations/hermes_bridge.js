@@ -100,13 +100,13 @@ function buildTools(client) {
       return { success: Boolean(result && result.note), note: result && result.note };
     },
 
-    // vault_queue: 列出归档建议队列
+    // vault_queue: 列出缺少元数据/标签/双链的待整理笔记
     vault_queue: async ({ project_id }) => {
       const projectId = requireProjectId(project_id, 'vault_queue');
-      const result = await client.request('GET', '/api/archive/proposals', {
+      const result = await client.request('GET', '/api/notes/issues', {
         query: { project: projectId }
-      }).catch(() => ({ proposals: [] }));
-      return { proposals: (result && result.proposals) || [] };
+      }).catch(() => ({ notes: [] }));
+      return { suggestions: (result && result.notes) || [] };
     },
 
     // vault_context: 组装上下文包（基于 retrieve 结果生成 markdown）
@@ -159,7 +159,7 @@ const skillMeta = {
     },
     {
       name: 'vault_queue',
-      description: '列出归档建议队列（pending 草稿）',
+      description: '列出缺少元数据/标签/双链的待整理笔记',
       inputs: {
         project_id: { type: 'string', required: true }
       }

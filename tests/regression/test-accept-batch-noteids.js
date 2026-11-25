@@ -79,11 +79,10 @@ async function run() {
     req.end();
   });
 
-  assert.strictEqual(res.status, 200, "accept-batch should return 200");
+  assert.strictEqual(res.status, 410, "retired accept-batch should return 410 Gone");
   const body = JSON.parse(res.body);
-  assert.strictEqual(body.success, true, "success should be true");
-  assert.strictEqual(body.acceptedProposalIds.length, 2, "both proposals accepted");
-  console.log("[PASS] accept-batch succeeded with 2 notes accepted");
+  assert.strictEqual(body.retired, true, "retired should be true");
+  console.log("[PASS] retired accept-batch returned 410 Gone");
 
   server.close();
   try { fs.rmSync(testDir, { recursive: true, force: true }); } catch {}

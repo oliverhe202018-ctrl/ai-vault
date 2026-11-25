@@ -1,0 +1,98 @@
+{
+  "version": 1,
+  "description": "Project alias, workspace path, profile, and merged_into rules for AI Vault three-tier routing.",
+  "newProjectsToEnsure": [
+    {
+      "id": "ai-vault",
+      "name": "ai-vault",
+      "description": "AI Vault 本地知识库、三层自动路由与多工具自动桥接系统",
+      "color": "#38bdf8",
+      "location": {
+        "type": "local",
+        "rootPath": "D:\\project\\ai-vault"
+      }
+    }
+  ],
+  "projectAliases": {
+    "ai-vault": "ai-vault",
+    "ai_vault": "ai-vault",
+    "aivault": "ai-vault",
+    "ai vault": "ai-vault",
+    "personal-vault": "personal-vault",
+    "city-lord-app": "workspace-3a79b2006565",
+    "citylord-app": "workspace-3a79b2006565",
+    "citylord": "workspace-3a79b2006565",
+    "city lord": "workspace-3a79b2006565",
+    "city lord club": "workspace-3a79b2006565",
+    "city-lord-action-server": "workspace-3a79b2006565",
+    "wangsheng": "workspace-ac306bc59bfb",
+    "wangsheng-monorepo": "workspace-ac306bc59bfb",
+    "tongtu": "project-1787154631852",
+    "同途": "project-1787154631852",
+    "longevity": "workspace-2e2051e99977",
+    "longevity os": "workspace-2e2051e99977",
+    "抗衰": "workspace-2e2051e99977",
+    "majiang": "project-1792792727772",
+    "majiang-copilot": "project-1792792727772",
+    "ai-trader": "project-1785849495736",
+    "aitrader": "project-1785849495736",
+    "ai_trader": "project-1785849495736",
+    "ai trading desk": "project-1785849495736",
+    "sanya": "workspace-f24a59d39d32",
+    "sanya-project": "workspace-f24a59d39d32",
+    "ai标注": "project-1790170722396",
+    "foundry": "project-1793708641935"
+  },
+  "pathRules": [
+    { "pattern": "d:/project/ai-vault*", "projectId": "ai-vault" },
+    { "pattern": "*/codex/*/ai-vault*", "projectId": "ai-vault" },
+    { "pattern": "d:/project/同途*", "projectId": "project-1787154631852" },
+    { "pattern": "d:/project/tongtu*", "projectId": "project-1787154631852" },
+    { "pattern": "d:/project/ai标注*", "projectId": "project-1790170722396" },
+    { "pattern": "d:/project/foundry*", "projectId": "project-1793708641935" },
+    { "pattern": "d:/project/ai-trader*", "projectId": "project-1785849495736" },
+    { "pattern": "c:/users/a2515/ai-trader*", "projectId": "project-1785849495736" },
+    { "pattern": "*/worktrees/*/ai-trader*", "projectId": "project-1785849495736" },
+    { "pattern": "*/codex_worktrees/*/ai-trader*", "projectId": "project-1785849495736" },
+    { "pattern": "d:/project/city-lord*", "projectId": "workspace-3a79b2006565" },
+    { "pattern": "*/worktrees/*/city-lord*", "projectId": "workspace-3a79b2006565" },
+    { "pattern": "*/codex_worktrees/*/city-lord*", "projectId": "workspace-3a79b2006565" },
+    { "pattern": "d:/project/by*", "projectId": "workspace-6ebdb4125c4d" },
+    { "pattern": "d:/project/sanya-project*", "projectId": "workspace-f24a59d39d32" },
+    { "pattern": "d:/project/wwtp-ai-copilot*", "projectId": "workspace-298cae6fea9c" },
+    { "pattern": "d:/project/多agent交易桌*", "projectId": "workspace-e8a7ad642a2d" },
+    { "pattern": "d:/project/wangsheng*", "projectId": "workspace-ac306bc59bfb" },
+    { "pattern": "d:/project/earthgame*", "projectId": "workspace-a26fbcca89c8" },
+    { "pattern": "d:/project/majiang-copilot*", "projectId": "project-1792792727772" },
+    { "pattern": "d:/project/fangyan-yuyin*", "projectId": "workspace-05f19710ef74" },
+    { "pattern": "*/chatgpt/fangyan-yuyin*", "projectId": "workspace-05f19710ef74" },
+    { "pattern": "d:/project/eth-ol*", "projectId": "workspace-321dcc912ad1" },
+    { "pattern": "d:/project/公众号*", "projectId": "workspace-5432205f6c8e" },
+    { "pattern": "d:/project/sb*", "projectId": "workspace-9a158fd9e22e" },
+    { "pattern": "d:/project/ai-直播*", "projectId": "workspace-51b8b7ce4d91" },
+    { "pattern": "d:/project/抗衰*", "projectId": "workspace-2e2051e99977" }
+  ],
+  "profileAliases": {
+    "trader": "project-1785849495736",
+    "citylord": "workspace-3a79b2006565",
+    "longevity": "workspace-2e2051e99977",
+    "wangsheng": "workspace-ac306bc59bfb",
+    "vault": "ai-vault"
+  },
+  "titleKeywordRules": [
+    { "pattern": "(?:^|\\b)ai[-_ ]vault(?:\\b|$)|archive_queue|vault-save|g3[-_ ]hook2|session-inbox|codegraph|sqlite-vec", "projectId": "ai-vault", "overrideConflicts": true },
+    { "pattern": "longevity\\s*os|抗衰", "projectId": "workspace-2e2051e99977", "overrideConflicts": true },
+    { "pattern": "city\\s*lord|城市领主|territorylayer|safe-amap|领地护盾|领地结算", "projectId": "workspace-3a79b2006565", "overrideConflicts": true, "excludeProjectIds": ["workspace-5432205f6c8e"] },
+    { "pattern": "majiang-copilot|marvel-?ippo|marvel4000|yomi|game\\s*brain|b1\\.[0-9]+[a-z0-9-]*|raw-pwin", "projectId": "project-1792792727772", "overrideConflicts": true },
+    { "pattern": "冷冻牛肉|牛霖|保税区|海南深加工|肉制品oem", "projectId": "workspace-f24a59d39d32", "overrideConflicts": true },
+    { "pattern": "ai[-_ ]?trader|blind-v1r1|sina200|龙虎榜|\\bv123\\b|市场状态.*regime|切片回测|状态过滤器|walk-forward回测|夏普比率|paper\\s*trading.*策略|量化回测多策略|沪深300.*ma200|申万一级行业动量", "projectId": "project-1785849495736", "overrideConflicts": true, "excludeProjectIds": ["workspace-e8a7ad642a2d"], "matchSummary": true },
+    { "pattern": "同途|tongtu", "projectId": "project-1787154631852", "overrideConflicts": true }
+  ],
+  "unmappedLocalPlaceholders": {
+    "dajing-drama-studio": {
+      "projectId": "workspace-708dc247b9d3",
+      "localPath": "",
+      "note": "Not present under D:\\project during 2026-11-25 read-only scan; placeholder for future path binding."
+    }
+  }
+}

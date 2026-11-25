@@ -7,7 +7,7 @@
 //   AI_VAULT_SERVER  — server.js 的基地址（默认 http://localhost:3000）
 //   AI_VAULT_TOKEN   — write/admin scope token（用于写操作；读操作只需 read scope）
 //
-// 6 工具接口与返回结构与 Phase 1/2 保持一致，避免上游 Agent 调用回归。
+// 工具接口：search_vault / retrieve_evidence / read_evidence / get_context_pack / list_projects / get_archive_queue / save_memory / record_feedback / create_handoff / get_handoff。
 
 const readline = require('readline');
 
@@ -280,22 +280,6 @@ async function archiveQueue(projectId) {
   return (payload && Array.isArray(payload.notes)) ? payload.notes : [];
 }
 
-// [P3-T1] propose_archive：POST /api/archive/proposals（写操作需要 write/admin scope token）
-async function proposeArchive(args) {
-  const payload = await apiRequest('POST', '/api/archive/proposals', {
-    body: {
-      title: String(args.title || '会话归档草稿').slice(0, 160),
-      kind: ['决策', 'SOP', '项目背景', '研究', '知识'].includes(args.kind) ? args.kind : '知识',
-      category: String(args.category || '会话归档'),
-      summary: String(args.summary || args.content || '').slice(0, 8000),
-      suggestedTags: Array.isArray(args.suggestedTags) ? args.suggestedTags.slice(0, 12) : ['自动归档'],
-      projectId: args.project_id,
-      source: 'agent-propose'
-    }
-  });
-  return (payload && payload.proposal) || null;
-}
-
 // [P3-T1] save_memory：POST /api/notes（写操作需要 write/admin scope token）
 async function saveMemory(args) {
   const payload = await apiRequest('POST', '/api/notes', {
@@ -328,8 +312,6 @@ const tools = [
   tool('get_context_pack', 'Build a concise, evidence-only context pack for the current task (uses hybrid retrieval).', { type: 'object', properties: { task: { type: 'string' }, project_id: { type: 'string' }, limit: { type: 'number', minimum: 1, maximum: 20 }, intent: { type: 'string', enum: ['precise', 'broad'] } } }),
   tool('list_projects', 'List the available AI Vault projects.', { type: 'object', properties: {} }),
   tool('get_archive_queue', 'List notes that need structured metadata, tags, or explicit links. Use this proactively before ending meaningful work.', { type: 'object', properties: { project_id: { type: 'string' } } }),
-  // [P2-T5] Hook 式归档触发：Agent 在任务收尾时主动调用，归档草稿进入收件箱待用户确认
-  tool('propose_archive', 'Propose a draft archive note at session wrap-up. The draft enters the archive queue for user confirmation. Call this when a durable decision/SOP/finding emerged but is not yet saved.', { type: 'object', properties: { title: { type: 'string' }, kind: { type: 'string', enum: ['决策', 'SOP', '项目背景', '研究', '知识'] }, category: { type: 'string' }, summary: { type: 'string' }, suggestedTags: { type: 'array', items: { type: 'string' } }, project_id: { type: 'string' } }, required: ['title', 'summary'] }),
   tool('save_memory', 'Save a durable note after user confirmation. project_id is required: pass an exact project ID or a project name (case-insensitive). Call list_projects first when unsure. To save to the personal Vault, explicitly pass "personal-vault"; omission is rejected.', { type: 'object', properties: { project_id: { type: 'string', description: 'Required. Exact project ID or project name. Use "personal-vault" only when intentionally saving to the personal Vault.' }, title: { type: 'string' }, kind: { type: 'string', enum: ['决策', 'SOP', '项目背景', '研究', '知识'] }, kind_tier: { type: 'string', enum: ['fleeting', 'literature', 'permanent'], description: '笔记层级。默认：决策/SOP/项目背景→permanent，研究/知识→literature' }, category: { type: 'string' }, tags: { type: 'array', items: { type: 'string' } }, content: { type: 'string' } }, required: ['project_id', 'title', 'kind', 'content'] }),
   // [P3-T1-fix] handoff 工具：会话交接文档的创建与读取（走 server.js HTTP API）
   tool('create_handoff', 'Create a session handoff document for a project so another agent/session can resume work. Content should summarize goal, current state, key decisions, and next steps.', { type: 'object', properties: { project_id: { type: 'string' }, content: { type: 'string' } }, required: ['content'] }),
@@ -383,16 +365,9 @@ async function callTool(name, args) {
       return toolResult(JSON.stringify(payload, null, 2), payload);
     }
     if (name === 'get_archive_queue') {
-      const [suggestions, proposalsPayload] = await Promise.all([
-        archiveQueue(args.project_id),
-        apiRequest('GET', '/api/archive/proposals', { query: { project: args.project_id } })
-      ]);
-      const payload = { suggestions, proposals: (proposalsPayload && proposalsPayload.proposals) || [] };
+      const suggestions = await archiveQueue(args.project_id);
+      const payload = { suggestions };
       return toolResult(JSON.stringify(payload, null, 2), payload);
-    }
-    if (name === 'propose_archive') {
-      const proposal = await proposeArchive(args);
-      return toolResult(`Archive proposal created: ${proposal ? proposal.title : '(no title)'}`, { success: Boolean(proposal), proposal });
     }
     if (name === 'save_memory') {
       const note = await saveMemory(args);
@@ -437,7 +412,7 @@ function reply(id, result, error) {
 readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line', line => {
   try {
     const request = JSON.parse(line);
-    if (request.method === 'initialize') return reply(request.id, { protocolVersion: request.params?.protocolVersion || '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'ai-vault', version: '1.4.0' }, instructions: 'Before answering a project-specific question, call retrieve_evidence (mode defaults to hybrid: keyword+vector via RRF). It returns compact evidence list (id, title, score, excerpt) under 6KB. If a result is relevant, call read_evidence with the id to get full content. Cite only retrieved evidence, and report proof metrics. When found=false or confidence < 0.35, state explicitly that the Vault lacks sufficient evidence instead of fabricating. At session wrap-up (durable decision/SOP/finding emerged but unsaved), call propose_archive; user confirmation happens in the AI Vault UI. After confirmed save, call save_memory. WRAP-UP GATE: before ending any substantial work, you MUST run this checkpoint — check get_archive_queue, and if a durable decision/SOP/finding emerged but is unsaved, call propose_archive (user confirms in the AI Vault UI); never skip this gate.' });
+    if (request.method === 'initialize') return reply(request.id, { protocolVersion: request.params?.protocolVersion || '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'ai-vault', version: '1.4.0' }, instructions: 'Before answering a project-specific question, call retrieve_evidence (mode defaults to hybrid: keyword+vector via RRF). It returns compact evidence list (id, title, score, excerpt) under 6KB. If a result is relevant, call read_evidence with the id to get full content. Cite only retrieved evidence, and report proof metrics. When found=false or confidence < 0.35, state explicitly that the Vault lacks sufficient evidence instead of fabricating. At session wrap-up (durable decision/SOP/finding emerged but unsaved), call save_memory directly with the project_id. WRAP-UP GATE: before ending any substantial work, check get_archive_queue for notes missing metadata/links, and call save_memory directly for any unsaved durable decision, SOP, or finding.' });
     if (request.method === 'tools/list') return reply(request.id, { tools });
     if (request.method === 'tools/call') {
       const promise = ensureBackendConnected()

@@ -58,13 +58,13 @@ async function main() {
   check('GET onboarding returns all registered project statuses', overview.status === 200 && overview.body.projects.length === 2);
   check('GET onboarding marks complete project complete', overview.body.projects.find(item => item.projectId === projectComplete.id)?.complete === true);
   const missing = await request('POST', '/api/onboarding/check', { projectId: projectMissing.id });
-  check('POST onboarding check creates missing-project proposal', missing.status === 200 && missing.body.created === true && missing.body.proposal?.source === 'onboarding-check');
+  check('POST onboarding check skips proposal creation after retirement', missing.status === 200 && missing.body.created === false && missing.body.proposal === null && missing.body.retired === true);
   check('API check does not write missing rules file', !fs.existsSync(path.join(projectsRoot, projectMissing.name, '.trae', 'rules', 'project_rules.md')));
   const complete = await request('POST', '/api/onboarding/check', { projectId: projectComplete.id });
   check('POST onboarding check creates no complete-project proposal', complete.status === 200 && complete.body.status.complete === true && complete.body.proposal === null);
   const beforeNotes = store.loadData().notes.length;
-  const confirmed = await request('POST', '/api/onboarding/proposals/confirm', { proposalId: missing.body.proposal.id });
-  check('proposal confirmation changes status without creating a note', confirmed.status === 200 && confirmed.body.confirmed === true && store.loadData().notes.length === beforeNotes);
+  const confirmed = await request('POST', '/api/onboarding/proposals/confirm', { proposalId: 'retired-id' });
+  check('retired proposal confirmation endpoint returns 410 without creating a note', confirmed.status === 410 && confirmed.body.retired === true && store.loadData().notes.length === beforeNotes);
 }
 
 main().catch(error => { failures += 1; console.error(error.stack || error); }).finally(() => {

@@ -29,7 +29,7 @@ async function main() {
   const crypto = require('crypto');
   const tokenHash = crypto.createHash('sha256').update(TEST_TOKEN).digest('hex');
   db.prepare("INSERT INTO tokens (id, name, token_hash, scope, created_at, revoked) VALUES (?, ?, ?, ?, datetime('now'), 0)").run(
-    't1', 'test-token', tokenHash, 'read,write,admin'
+    't1', 'test-token', tokenHash, 'admin'
   );
   process.env.AI_VAULT_TOKEN = TEST_TOKEN;
   fs.writeFileSync(path.join(tmpDir, '.vault-token'), TEST_TOKEN, 'utf8');
@@ -223,111 +223,46 @@ async function main() {
   let cardLoaded = false;
   for (let i = 0; i < 40; i++) {
     const check = await cdpEval(`(() => {
-      const pills = document.querySelectorAll('#sysArchiveCard a.btn').length;
+      const h3 = document.querySelector('#sysArchiveCard h3')?.textContent || '';
       const text = document.querySelector('#sysArchiveContent')?.textContent || '';
-      return { pills, text };
+      return { h3, text, ready: Boolean(text && !text.includes('加载中')) };
     })()`);
-    if (check && check.pills > 0) {
+    if (check && check.ready) {
       cardLoaded = true;
       break;
     }
     await new Promise(r => setTimeout(r, 200));
   }
-  if (!cardLoaded) {
-    const rawContent = await cdpEval(`document.querySelector('#sysArchiveContent')?.innerHTML`);
-    console.log('[E2E WARNING] Card did not load pills. Current HTML:', rawContent);
-  }
-
-  // Evaluate card title and project pills
   const state1 = await cdpEval(`(() => {
-    const h3 = document.querySelector('#sysArchiveCard h3')?.textContent;
-    const statTotal = document.querySelector('#sysArchiveCard .stat b')?.textContent;
-    const pills = Array.from(document.querySelectorAll('#sysArchiveCard a.btn')).map(a => a.textContent.trim());
-    const notes = Array.from(document.querySelectorAll('#sysArchiveCard .note')).map(n => n.querySelector('div')?.textContent.trim());
-    return { h3, statTotal, pills, notesCount: notes.length, sampleNote: notes[0] };
+    const h3 = document.querySelector('#sysArchiveCard h3')?.textContent || '';
+    const content = document.querySelector('#sysArchiveContent')?.textContent || '';
+    const proposalHealth = document.querySelector('#sysProposalHealth')?.textContent || '';
+    const inboxDialog = document.getElementById('archiveInboxDialog');
+    return { h3, content, proposalHealth, hasInboxDialog: Boolean(inboxDialog) };
   })()`);
-  console.log('[E2E Check 1] Homepage Card Render State:', state1);
-
-  // Scroll sysArchiveCard into view and capture
-  await cdpEval(`document.getElementById('sysArchiveCard')?.scrollIntoView({ behavior: 'instant', block: 'start' })`);
-  await new Promise(r => setTimeout(r, 400));
-  const cardShot = await sendCdp('Page.captureScreenshot', { format: 'png' });
-  const cardData = cardShot.result?.data || cardShot.data;
-  fs.writeFileSync(path.join(artifactsDir, 'homepage-archive-card.png'), Buffer.from(cardData, 'base64'));
-  console.log('[E2E Screenshot Saved]: artifacts/homepage-archive-card.png');
-
-  // Click Alpha Project pill
-  console.log('[E2E Action] Clicking Alpha Project Pill in Homepage Card...');
-  await cdpEval(`(() => {
-    const alphaPill = Array.from(document.querySelectorAll('#sysArchiveCard a.btn')).find(a => a.textContent.includes('Alpha 项目'));
-    if (alphaPill) {
-      alphaPill.click();
-      return true;
-    }
-    return false;
-  })()`);
-
-  // Wait for dialog and hashroute processing
-  await new Promise(r => setTimeout(r, 1200));
-
-  const state2 = await cdpEval(`(() => {
-    const hash = window.location.hash;
-    const dlg = document.getElementById('archiveInboxDialog');
-    const pFilterVal = document.getElementById('archiveInboxProjectFilter')?.value;
-    const items = Array.from(document.querySelectorAll('#archiveInboxList .archive-item')).map(item => {
-      const title = item.querySelector('h4')?.textContent;
-      const cardId = item.dataset.proposalCard;
-      const selectVal = item.querySelector('.archive-project-select')?.value;
-      return { cardId, title, selectVal };
-    });
-    return {
-      hash,
-      dialogOpen: dlg ? dlg.open : false,
-      filterValue: pFilterVal,
-      itemCount: items.length,
-      items
-    };
-  })()`);
-  console.log('[E2E Check 2] Dialog Filtered to Alpha Project:', state2);
-
-  // Deep Link navigation to specific proposal
-  console.log('[E2E Action] Testing Deep Link navigation to prop-a1...');
-  await cdpEval(`(() => {
-    window.location.hash = '#/archive?project=proj-alpha&proposal=prop-a1';
-  })()`);
-
-  await new Promise(r => setTimeout(r, 1200));
-
-  const state3 = await cdpEval(`(() => {
-    const targetCard = document.querySelector('[data-proposal-card="prop-a1"]');
-    const outline = targetCard ? targetCard.style.outline : '';
-    const boxShadow = targetCard ? targetCard.style.boxShadow : '';
-    const unassignedBadge = targetCard ? !!targetCard.querySelector('.unassigned-badge') : false;
-    return {
-      hasTarget: Boolean(targetCard),
-      outline,
-      boxShadow,
-      unassignedBadge
-    };
-  })()`);
-  console.log('[E2E Check 3] Targeted Proposal Highlight State:', state3);
-
-  // Take screenshot of the open dialog with highlighted proposal
-  const screenshotRes = await sendCdp('Page.captureScreenshot', { format: 'png' });
-  const rawData = screenshotRes.result?.data || screenshotRes.data;
-  const screenshotPath = path.join(artifactsDir, 'archive-proposals-review.png');
-  fs.writeFileSync(screenshotPath, Buffer.from(rawData, 'base64'));
-  console.log('[E2E Screenshot Saved]:', screenshotPath);
+  console.log('[E2E Check 1] Retired Proposal UI / Bridge Card State:', state1);
+  if (!cardLoaded || !state1.h3.includes('自动桥接与导入动态') || state1.hasInboxDialog) {
+    throw new Error('Stage 3 retired proposal UI assertion failed: ' + JSON.stringify(state1));
+  }
+  const postRes = await fetch(`http://127.0.0.1:${TEST_PORT}/api/archive/proposals`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-vault-token': TEST_TOKEN },
+    body: JSON.stringify({ title: 'retired check', projectId: 'proj-alpha' })
+  });
+  if (postRes.status !== 410) {
+    throw new Error('Expected POST /api/archive/proposals to return 410 Gone, got ' + postRes.status);
+  }
 
   // Clean shutdown
   ws.close();
-  edgeProc.kill('SIGKILL');
+  try { edgeProc.kill(); } catch {}
   if (server.closeAllConnections) server.closeAllConnections();
-  server.close();
+  await new Promise(resolve => server.close(resolve));
+  try { store.getDb().close(); } catch {}
   try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
 
   console.log('>>> BROWSER E2E VERIFICATION COMPLETED SUCCESSFULLY! <<<');
-  process.exit(0);
+  setTimeout(() => process.exit(0), 50);
 }
 
 main().catch(err => {
