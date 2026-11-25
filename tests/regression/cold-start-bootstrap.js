@@ -73,9 +73,11 @@ async function main() {
     if (!(await waitHealthy())) { console.log('FIRST BOOT FAILED:\n' + child.log.slice(-2000)); process.exit(1); }
     report('冷启动：服务健康', true);
 
-    const tokenResp = await api('GET', '/api/vault-token');
-    const token = tokenResp.payload?.token;
-    report('冷启动：GET /api/vault-token 返回引导 token', !!token, `len=${token?.length || 0}`);
+    const tokenFile = path.join(DATA_DIR, '.vault-token');
+    const token = fs.existsSync(tokenFile) ? fs.readFileSync(tokenFile, 'utf8').trim() : null;
+    report('冷启动：.vault-token 文件生成并包含引导 token', !!token, `len=${token?.length || 0}`);
+    const tokenBlocked = await api('GET', '/api/vault-token');
+    report('冷启动安全：GET /api/vault-token 严格被拦截 (401)', tokenBlocked.status === 401, `status=${tokenBlocked.status}`);
 
     let r = await api('GET', '/api/projects', undefined, token);
     report('冷启动：引导 token 通过鉴权（GET /api/projects 200）', r.status === 200, `status=${r.status}`);
@@ -93,7 +95,7 @@ async function main() {
   try {
     if (!(await waitHealthy())) { console.log('SECOND BOOT FAILED:\n' + child.log.slice(-2000)); process.exit(1); }
     report('重启：服务健康', true);
-    const token = (await api('GET', '/api/vault-token')).payload?.token;
+    const token = fs.readFileSync(path.join(DATA_DIR, '.vault-token'), 'utf8').trim();
     const r = await api('GET', '/api/projects', undefined, token);
     report('重启：引导 token 仍通过鉴权', r.status === 200, `status=${r.status}`);
 

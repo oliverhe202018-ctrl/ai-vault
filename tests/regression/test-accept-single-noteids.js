@@ -37,13 +37,7 @@ async function run() {
   assert(r1.proposal && r1.proposal.id, "r1.proposal must be created");
   const propId = r1.proposal.id;
 
-  const token = await new Promise((resolve, reject) => {
-    http.get("http://127.0.0.1:39124/api/vault-token", r => {
-      let d = "";
-      r.on("data", chunk => d += chunk);
-      r.on("end", () => resolve(JSON.parse(d).token));
-    }).on("error", reject);
-  });
+  const token = store.getTokenPlaintext() || store.createToken('test-admin', 'admin').plaintext;
 
   const payload = JSON.stringify({
     proposalId: propId,

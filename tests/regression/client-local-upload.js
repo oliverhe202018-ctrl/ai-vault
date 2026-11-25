@@ -1,141 +1,48 @@
-const assert = require('assert');
-const { uploadClientLocal } = require('../../public/client-local-upload.js');
-
-const config = { maxClientUploadBytes: 2 * 1024 * 1024 };
-const filter = { isArchivableFile: () => true, extensionFor: path => path.slice(path.lastIndexOf('.')) };
-const candidate = index => ({ relativePath: `src/${index}.js`, file: { lastModified: 0, async text() { return `export default ${index};`; } } });
-
-async function run(options = {}) {
-  const progress = [];
-  const result = await uploadClientLocal({
-    candidates: options.candidates || Array.from({ length: 483 }, (_, index) => candidate(index)),
-    config,
-    filter,
-    folderName: 'wangsheng',
-    client: { hostId: 'test-host', hostLabel: 'Test laptop' },
-    fetchImpl: options.fetchImpl,
-    timeoutMs: options.timeoutMs || 1000,
-    slowAfterMs: options.slowAfterMs || 500,
-    onProgress: event => progress.push(event),
-    onSuccess: options.onSuccess,
-    now: () => new Date(0)
-  });
-  return { result, progress };
-}
-
+// Isolated boundary tests. Reported HTTP acceptance metrics come from client-archive-jobs.js.
+const assert = require('assert/strict');
+const { uploadClientLocal, DEFAULT_UPLOAD_TIMEOUT_MS } = require('../../public/client-local-upload');
+const filter = require('../../public/archive-filter');
+const candidates = Array.from({length: 43}, (_, i) => ({relativePath: 'src/' + i + '.js', file: {lastModified: 0, text: async () => 'export const n = ' + i}}));
 (async () => {
-  let captured;
-  let dashboardRefreshes = 0;
-  const success = await run({ fetchImpl: async (_url, options) => { captured = JSON.parse(options.body); return { ok: true, status: 201, async json() { return { imported: 32, project: { id: 'wangsheng-id', name: 'wangsheng' } }; } }; }, onSuccess: async data => { assert.equal(data.project.id, 'wangsheng-id'); dashboardRefreshes += 1; } });
-  const reads = success.progress.filter(event => event.phase === 'reading');
-  assert.equal(reads.length, 484, 'reports initial state and every one of 483 reads');
-  assert.deepEqual(reads.slice(1).map(event => event.done), Array.from({ length: 483 }, (_, index) => index + 1), 'read progress increments without gaps');
-  assert.equal(captured.files.length, 483);
-  assert.equal(dashboardRefreshes, 1, 'success callback refreshes the selected project and dashboard statistics');
-  assert.ok(success.progress.some(event => event.phase === 'uploading'));
-  const completion = success.progress.at(-1);
-  assert.deepEqual({ phase: completion.phase, total: completion.total, accepted: completion.accepted, imported: completion.imported, projectName: completion.projectName }, { phase: 'success', total: 483, accepted: 483, imported: 32, projectName: 'wangsheng' });
-  assert.ok(Number.isFinite(completion.readMs) && Number.isFinite(completion.requestMs), 'client success reports read and request timings');
-  console.log('PASS client upload reports reading, uploading, and success for 483 files');
-
-  const chineseMarkdown = '# 语音自学报告\n\n这是可正常归档的中文 Markdown。\n';
-  const sizeMismatchCandidates = [
-    { relativePath: 'docs/voice_vocu_self_learning_report.md', bytes: Buffer.byteLength(chineseMarkdown), file: { size: Buffer.byteLength(chineseMarkdown), lastModified: 0, async text() { return chineseMarkdown; } } },
-    { relativePath: 'broken/size-mismatch.md', bytes: 1, file: { size: 1, lastModified: 0, async text() { return '# 实际内容远大于声明大小\n'; } } },
-    { relativePath: 'web/README.md', bytes: Buffer.byteLength('# After mismatch\n'), file: { size: Buffer.byteLength('# After mismatch\n'), lastModified: 0, async text() { return '# After mismatch\n'; } } }
-  ];
-  const mismatch = await run({
-    candidates: sizeMismatchCandidates,
-    fetchImpl: async (_url, options) => {
-      captured = JSON.parse(options.body);
-      return { ok: true, status: 201, async json() { return { imported: 2, project: { id: 'mismatch-id', name: 'mismatch' } }; } };
-    }
-  });
-  assert.deepEqual(captured.files.map(file => file.relativePath), ['docs/voice_vocu_self_learning_report.md', 'web/README.md'], 'a real source/content size mismatch is skipped without discarding later candidates');
-  assert.equal(captured.files[0].bytes, Buffer.byteLength(chineseMarkdown), 'Chinese Markdown uses UTF-8 byte length, not string.length');
-  assert.equal(mismatch.progress.at(-1).skippedSizeMismatch, 1, 'size mismatch is visible in upload progress statistics');
-  console.log('PASS client upload keeps Chinese Markdown and skips one mismatched file without aborting');
-
-  const largeCandidate = index => ({ relativePath: `src/${index}.js`, file: { lastModified: 0, async text() { return `export const value${index} = '${'x'.repeat(100000)}';`; } } });
-  const largeCandidates = Array.from({ length: 21 }, (_, index) => largeCandidate(index));
-  const complete = await run({
-    candidates: largeCandidates,
-    fetchImpl: async (_url, options) => {
-      captured = JSON.parse(options.body);
-      return { ok: true, status: 201, async json() { return { imported: 20, project: { id: 'large-id', name: 'wangsheng' } }; } };
-    }
-  });
-  const completeBytes = complete.result ? captured.files.reduce((total, file) => total + file.bytes, 0) : 0;
-  assert.equal(captured.files.length, largeCandidates.length, 'transport does not apply a second content-selection rule');
-  assert.ok(completeBytes > config.maxClientUploadBytes, 'the client submits complete candidates and leaves the transport guard to the server');
-  assert.equal(complete.progress.filter(event => event.phase === 'reading').length, 22, 'all files still report reading progress before upload');
-  console.log('PASS client upload does not silently select by byte budget');
-
-  const originalSetTimeout = global.setTimeout;
-  const scheduledDelays = [];
-  global.setTimeout = (callback, delay, ...args) => {
-    scheduledDelays.push(delay);
-    return originalSetTimeout(callback, 0, ...args);
+  let job, batches = [], calls = [], lose = true, loseBeforeCommit = false;
+  const events = [];
+  const fetchImpl = async (url, options) => {
+    calls.push({url, method: options.method});
+    const body = options.body ? JSON.parse(options.body) : null;
+    let status = 200;
+    if (url === '/api/fs/client-jobs') job = { id: body.id, total: body.manifest.length, received: 0, state: 'uploading', files: body.manifest.map(f => ({...f, state: 'missing'})) };
+    else if (!job) status = 404;
+    else if (url.includes('/batches/')) {
+      batches.push(body.files);
+      assert.ok(body.files.length <= 20);
+      if (loseBeforeCommit) { loseBeforeCommit = false; throw Error('上传超时（25 秒）'); }
+      for (const f of body.files) job.files.find(m => m.relativePath === f.relativePath).state = 'uploaded';
+      job.received += body.files.length;
+      if (lose === '524') { lose = false; return { ok: false, status: 524, json: async () => { throw Error('Cloudflare HTML response'); } }; }
+      if (lose) { lose = false; throw Error('isolated lost response'); }
+    } else if (url.endsWith('/seal')) Object.assign(job, {state: 'completed', processed: job.total, imported: 1, failures: [], project: {id: 'boundary', name: 'boundary'}, archivedFiles: []});
+    return {ok: status === 200, status, json: async () => status === 404 ? {error: 'missing'} : structuredClone(job)};
   };
-  try {
-    await uploadClientLocal({ candidates: [candidate(1)], config, filter, folderName: 'wangsheng', client: { hostId: 'test-host', hostLabel: 'Test laptop' }, fetchImpl: async () => ({ ok: true, status: 201, async json() { return { imported: 1, project: { name: 'wangsheng' } }; } }) });
-  } finally {
-    global.setTimeout = originalSetTimeout;
-  }
-  assert.ok(scheduledDelays.some(delay => delay >= 5 * 60 * 1000), 'the default client upload deadline must not abort a server that takes longer than 60 seconds');
-  console.log('PASS client upload default deadline accommodates long successful server processing');
-
-  const assertFailure = async (fetchImpl, expected) => {
-    const progress = [];
-    await assert.rejects(() => uploadClientLocal({ candidates: [candidate(1)], config, filter, folderName: 'wangsheng', client: { hostId: 'test-host', hostLabel: 'Test laptop' }, fetchImpl, onProgress: event => progress.push(event) }), expected);
-    assert.equal(progress.at(-1).phase, 'error', 'failure is surfaced to the UI state instead of silently closing');
-  };
-  await assertFailure(async () => ({ ok: false, status: 400, async json() { return { error: '上传内容超过限制' }; } }), /上传内容超过限制/);
-  await assertFailure(async () => { throw new TypeError('Failed to fetch'); }, /Failed to fetch/);
-  console.log('PASS client upload surfaces HTTP and network failures for retry');
-
-  await assert.rejects(() => run({ candidates: [candidate(1)], fetchImpl: () => new Promise(() => {}), timeoutMs: 20, slowAfterMs: 5 }), /上传超时/);
-  console.log('PASS client upload times out instead of waiting indefinitely');
-
-  // Test controlled concurrent reading and decoupled onSuccess
-  let concurrentReads = 0;
-  let maxConcurrentReads = 0;
-  const fakeCandidates = Array.from({ length: 12 }, (_, i) => ({
-    relativePath: `file-${i}.txt`,
-    bytes: 10,
-    file: {
-      size: 10,
-      lastModified: 1700000000000,
-      async text() {
-        concurrentReads++;
-        maxConcurrentReads = Math.max(maxConcurrentReads, concurrentReads);
-        await new Promise(r => setTimeout(r, 10));
-        concurrentReads--;
-        return `content-${i}`;
-      }
-    }
-  }));
-
-  let onSuccessFinished = false;
-  const concurrentResult = await uploadClientLocal({
-    candidates: fakeCandidates,
-    filter: {
-      isArchivableFile: () => true,
-      extensionFor: () => 'txt'
-    },
-    concurrency: 4,
-    fetchImpl: async () => ({
-      ok: true,
-      status: 200,
-      json: async () => ({ imported: 12, project: { id: 'test-p', name: 'Test' } })
-    }),
-    onSuccess: async () => {
-      await new Promise(r => setTimeout(r, 50));
-      onSuccessFinished = true;
-    }
-  });
-  assert.equal(concurrentResult.imported, 12, 'imports 12 files');
-  assert.ok(maxConcurrentReads >= 2 && maxConcurrentReads <= 4, `reads run concurrently with pool max ${maxConcurrentReads}`);
-  assert.equal(onSuccessFinished, false, 'uploadClientLocal returns without blocking on async onSuccess when waitForSuccess=false');
-  console.log('PASS client upload reads concurrently and decouples async onSuccess');
-})().catch(error => { console.error(error.stack || error); process.exitCode = 1; });
+  const options = {candidates, filter, config: {maxNotes:43}, client: {}, folderName: 'boundary', fetchImpl, onProgress: e => events.push(e)};
+  await uploadClientLocal(options);
+  assert.deepEqual(batches.map(b => b.length), [20,20,3]);
+  assert.equal(calls[calls.findIndex(c => c.url.includes('/batches/')) + 1].method, 'GET');
+  assert.equal(events.filter(e => e.phase === 'reading').length, candidates.length + 1);
+  await uploadClientLocal(options);
+  assert.equal(batches.length, 3, 'completed task retry sends no files');
+  job = null; batches = []; calls = []; lose = '524';
+  await uploadClientLocal({...options, folderName: '524-boundary'});
+  assert.equal(calls[calls.findIndex(c => c.url.includes('/batches/')) + 1].method, 'GET', '524 also reconciles before any further POST');
+  assert.deepEqual(batches.map(b => b.length), [20,20,3], '524 does not duplicate its committed batch');
+  job = null; batches = []; calls = []; lose = false; loseBeforeCommit = true;
+  await uploadClientLocal({...options, folderName:'timeout-adaptive-boundary',sleep:async()=>{}});
+  assert.equal(calls[calls.findIndex(c => c.url.includes('/batches/'))+1].method,'GET');
+  assert.equal(batches[1].length,10,'confirmed missing files retry with half the batch size');
+  assert.equal(batches.slice(1).flat().length,43,'adaptive retry neither loses nor repeats confirmed files');
+  assert.ok(DEFAULT_UPLOAD_TIMEOUT_MS < 30000);
+  const failures = [];
+  await assert.rejects(uploadClientLocal({...options, candidates: candidates.slice(0,1), timeoutMs: 10, sleep: async () => {}, fetchImpl: () => new Promise(() => {}), onProgress: e => failures.push(e)}), /无法确认任务状态/);
+  assert.equal(failures.at(-1).phase, 'error');
+  assert.equal(filter.isArchivableFile({relativePath: 'lib/submodule/a.js', bytes: 2}), false);
+  console.log('PASS client upload boundary: batch cap, lost-response status query, repeat, deadline, progress, filters');
+})().catch(e => {console.error(e); process.exitCode = 1});

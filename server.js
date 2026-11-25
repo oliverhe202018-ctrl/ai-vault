@@ -76,6 +76,121 @@ const ARCHIVE_TRIGGER_ENABLED = process.env.ARCHIVE_TRIGGER_ENABLED !== 'false';
 const ARCHIVE_TRIGGER_IDLE_MS = Math.max(60000, Number.parseInt(process.env.ARCHIVE_TRIGGER_IDLE_MS || '300000', 10) || 300000);
 const ARCHIVE_TRIGGER_WINDOW_MS = 30 * 60 * 1000;
 const ARCHIVE_TRIGGER_SWEEP_MS = 60 * 1000;          // 60s 空闲巡检（archiveTriggerCheck 唯一自动入口）
+
+// [Hotfix-2] 会话收尾 LLM 智能提炼 Hook (maybeTriggerArchiveProposal) 配置与防循环机制：
+// 【核心区别说明 / Distinct Architecture Roles】:
+// 1. ARCHIVE_TRIGGER_ENABLED (默认开启 / true):
+//    控制 60 秒轮询的轻量规则兜底触发器 (archiveTriggerCheck)。基于纯静态正则关键字匹配，零外部模型调用，零 token 消耗。
+// 2. ARCHIVE_MODEL_HOOK_ENABLED (默认关闭 / false):
+//    控制 30 秒轮询的大模型智能提炼 Hook (maybeTriggerArchiveProposal)。基于配置的 LLM 连接提取会话决策与 SOP，
+//    会消耗外部大模型 API 配额与 token。为防止配置模型后未收尾会话造成无节制死循环调用，默认严格关闭。
+function isArchiveModelHookEnabled() {
+  return process.env.ARCHIVE_MODEL_HOOK_ENABLED === 'true' || process.env.ARCHIVE_HOOK_ENABLED === 'true';
+}
+
+// 防循环与配额硬限制 (Hard limits for model hook):
+const ARCHIVE_HOOK_PROJECT_DAILY_LIMIT = Math.max(1, Number(process.env.ARCHIVE_HOOK_PROJECT_DAILY_LIMIT) || 20);      // 每项目每日上限 20 次
+const ARCHIVE_HOOK_GLOBAL_DAILY_LIMIT = Math.max(1, Number(process.env.ARCHIVE_HOOK_GLOBAL_DAILY_LIMIT) || 100);        // 全局每日上限 100 次
+const ARCHIVE_HOOK_GLOBAL_DAILY_TOKEN_LIMIT = Math.max(1000, Number(process.env.ARCHIVE_HOOK_GLOBAL_DAILY_TOKEN_LIMIT) || 50000); // 全局每日 50,000 token
+
+// 1. 事件指纹缓存 (LRU/Map): 缓存所有已评估的会话指纹（含 shouldArchive=false "不值得归档" 及失败），杜绝重复调用
+const archiveHookFingerprintCache = new Map();
+const MAX_ARCHIVE_HOOK_CACHE_SIZE = 1000;
+
+function cacheArchiveHookFingerprint(fingerprint, outcome) {
+  if (archiveHookFingerprintCache.size >= MAX_ARCHIVE_HOOK_CACHE_SIZE) {
+    const oldestKey = archiveHookFingerprintCache.keys().next().value;
+    archiveHookFingerprintCache.delete(oldestKey);
+  }
+  archiveHookFingerprintCache.set(fingerprint, {
+    evaluatedAt: Date.now(),
+    ...outcome
+  });
+}
+
+// 2. 每项目单飞 (Per-project single-flight): 防止同一项目并发重入
+const archiveHookInFlightProjects = new Set();
+
+// 3. 失败退避 (Failure backoff): 阶梯递增退避 (5m -> 15m -> 30m -> 60m)
+const archiveHookFailures = new Map(); // projectId -> { count, nextEligibleAt }
+const ARCHIVE_HOOK_BACKOFF_DELAYS = [5 * 60 * 1000, 15 * 60 * 1000, 30 * 60 * 1000, 60 * 60 * 1000];
+
+function recordArchiveHookFailure(projectId) {
+  const current = archiveHookFailures.get(projectId) || { count: 0, nextEligibleAt: 0 };
+  const count = current.count + 1;
+  const delay = ARCHIVE_HOOK_BACKOFF_DELAYS[Math.min(count - 1, ARCHIVE_HOOK_BACKOFF_DELAYS.length - 1)];
+  archiveHookFailures.set(projectId, {
+    count,
+    nextEligibleAt: Date.now() + delay
+  });
+}
+
+function clearArchiveHookFailure(projectId) {
+  archiveHookFailures.delete(projectId);
+}
+
+// 4. 每日频次与 token 配额追踪器 (日界线自动重置)
+let archiveHookDailyTracker = {
+  date: new Date().toISOString().slice(0, 10),
+  globalCalls: 0,
+  globalTokens: 0,
+  projectCalls: new Map()
+};
+
+function getArchiveHookDailyTracker() {
+  const today = new Date().toISOString().slice(0, 10);
+  if (archiveHookDailyTracker.date !== today) {
+    archiveHookDailyTracker = {
+      date: today,
+      globalCalls: 0,
+      globalTokens: 0,
+      projectCalls: new Map()
+    };
+  }
+  return archiveHookDailyTracker;
+}
+
+function resetArchiveHookState() {
+  archiveHookFingerprintCache.clear();
+  archiveHookInFlightProjects.clear();
+  archiveHookFailures.clear();
+  archiveHookDailyTracker = {
+    date: new Date().toISOString().slice(0, 10),
+    globalCalls: 0,
+    globalTokens: 0,
+    projectCalls: new Map()
+  };
+}
+
+function setArchiveHookDailyUsage(patch) {
+  const tracker = getArchiveHookDailyTracker();
+  if (patch.projectCalls) {
+    for (const [k, v] of Object.entries(patch.projectCalls)) {
+      tracker.projectCalls.set(k, v);
+    }
+  }
+  if (typeof patch.globalCalls === 'number') tracker.globalCalls = patch.globalCalls;
+  if (typeof patch.globalTokens === 'number') tracker.globalTokens = patch.globalTokens;
+}
+
+function getArchiveHookStatus() {
+  const tracker = getArchiveHookDailyTracker();
+  return {
+    enabled: isArchiveModelHookEnabled(),
+    cachedFingerprints: archiveHookFingerprintCache.size,
+    inFlightProjects: Array.from(archiveHookInFlightProjects),
+    failures: Object.fromEntries(archiveHookFailures.entries()),
+    dailyUsage: {
+      date: tracker.date,
+      globalCalls: tracker.globalCalls,
+      globalCallsLimit: ARCHIVE_HOOK_GLOBAL_DAILY_LIMIT,
+      globalTokens: tracker.globalTokens,
+      globalTokensLimit: ARCHIVE_HOOK_GLOBAL_DAILY_TOKEN_LIMIT,
+      projectCalls: Object.fromEntries(tracker.projectCalls.entries()),
+      projectLimit: ARCHIVE_HOOK_PROJECT_DAILY_LIMIT
+    }
+  };
+}
 // 队列自检默认每天一次；最低一小时，避免错误配置造成高频全表巡检。
 const ARCHIVE_QUEUE_AUDIT_INTERVAL_MS = Math.max(60 * 60 * 1000, Number.parseInt(process.env.ARCHIVE_QUEUE_AUDIT_INTERVAL_MS || String(24 * 60 * 60 * 1000), 10) || 24 * 60 * 60 * 1000);
 // [P3-auto-bridge] codex 加入同步源，配合 auto-bridge 自动抓取本地会话
@@ -162,7 +277,6 @@ function resetLogRateLimitState() {
 const BRIDGE_PUSH_RATE_LIMIT_PER_MIN = parseInt(process.env.BRIDGE_PUSH_RATE_LIMIT_PER_MIN, 10) || 60;
 const BRIDGE_PUSH_MAX_BYTES_PER_MIN = parseInt(process.env.BRIDGE_PUSH_MAX_BYTES_PER_MIN, 10) || (100 * 1024 * 1024);
 const bridgePushRateMap = new Map(); // key: tokenId/ip -> [{ time, bytes }] // key: `${tokenId}:${ip}` → [timestamps]
-const clientLocalArchiveInFlight = new Set();
 const vectorInitializationState = {
   phase: 'not_started',
   running: false,
@@ -2253,12 +2367,7 @@ function workspaceProjectRoot(project) {
 }
 
 function workspaceFilePriority(file) {
-  const name = path.basename(file.relativePath).toLowerCase();
-  if (/^readme/.test(name)) return 0;
-  if (['package.json', 'pyproject.toml', 'requirements.txt', 'go.mod', 'cargo.toml'].includes(name)) return 1;
-  if (/^(docs?|architecture|design|decision|plan|roadmap|todo)/.test(file.relativePath.toLowerCase())) return 2;
-  if (/^(src\/)?(main|index|app|server)\./.test(file.relativePath.toLowerCase())) return 3;
-  return 5;
+  return archiveFilter.filePriority(file);
 }
 
 function projectScanFromFiles(rootPath, folderName, files) {
@@ -2484,15 +2593,45 @@ function archiveScannedProject(data, scan, options = {}) {
   return { project, scan, imported: archiveNotes.length, archivedFiles };
 }
 
-function archivedFilesFromExistingNotes(data, projectId, scan) {
-  return scan.candidates.flatMap(candidate => {
-    const title = `${scan.folderName} · ${candidate.relativePath}`;
-    const note = data.notes.find(item => item.projectId === projectId && item.title === title && normalizeTags(item.tags).includes('自动归档'));
-    if (!note) return [];
-    const text = readWorkspaceText({ ...candidate, text: scan.fileContents?.get(candidate.relativePath) || '' });
-    return text.trim() ? [{ relativePath: candidate.relativePath, noteId: note.id, hash: contentHash(text), archivedAt: note.updatedAt || note.createdAt || '' }] : [];
-  });
-}
+const { createClientArchiveJobs, sha256: clientArchiveHash } = require('./client-archive-jobs');
+const clientArchiveJobs = createClientArchiveJobs({
+  store, normaliseFiles: normaliseClientLocalFiles, validateLocation: clientLocalLocation, filter: archiveFilter,
+  startSave: trackSaveStart, endSave: trackSaveEnd,
+  prepare(job, files) {
+    const location = JSON.parse(job.location_json);
+    const scan = projectScanFromFiles(job.folder_name, job.folder_name, files);
+    const subset = { projects: store.listProjects(), notes: [], categories: [] };
+    const result = archiveScannedProject(subset, scan, {
+      location, sourceRoot: `browser:${location.hostId}:${job.folder_name}`, projectRoot: `browser:${job.folder_name}`,
+      fileLabelBase: `browser-local:${job.folder_name}`, continuousArchive: false, preserveClientArchiveSources: true
+    });
+    const summary = subset.notes.find(note => normalizeTags(note.tags).includes('项目扫描'));
+    const oldSummary = store.getDb().prepare("SELECT id,created_at FROM notes WHERE project_id=? AND title=? AND tags_json LIKE '%项目扫描%' ORDER BY created_at LIMIT 1")
+      .get(result.project.id, summary.title);
+    summary.id = oldSummary?.id || `client-summary-${clientArchiveHash(result.project.id)}`;
+    summary.createdAt = oldSummary?.created_at || summary.createdAt;
+    return { project: result.project, summary, summaryCreated: !oldSummary, selectedPaths: scan.candidates.filter(f => scan.fileContents.get(f.relativePath)?.trim()).map(f => f.relativePath) };
+  },
+  buildNote(job, plan, file) {
+    const location = JSON.parse(job.location_json);
+    const scan = projectScanFromFiles(job.folder_name, job.folder_name, [{ relativePath: file.relative_path, text: file.text, bytes: file.bytes, extension: archiveFilter.extensionFor(file.relative_path) }]);
+    const subset = { projects: [plan.project], notes: [], categories: [] };
+    archiveScannedProject(subset, scan, { location, sourceRoot: `browser:${location.hostId}:${job.folder_name}`, fileLabelBase: `browser-local:${job.folder_name}`, continuousArchive: false, preserveClientArchiveSources: true });
+    const note = subset.notes.find(n => !normalizeTags(n.tags).includes('项目扫描'));
+    note.id = `client-source-${clientArchiveHash(`${plan.project.id}\0${file.hash}`)}`;
+    // Reuse older synchronous imports too; their note hash includes the source wrapper.
+    const legacy = store.getDb().prepare("SELECT id,content FROM notes WHERE project_id=? AND title=? AND tags_json LIKE '%自动归档%' ORDER BY created_at")
+      .all(plan.project.id, note.title).find(n => n.content.split('## 来源摘录\n').slice(1).join('## 来源摘录\n') === file.text);
+    if (legacy) note.id = legacy.id;
+    return note;
+  },
+  afterWrite(note, project) {
+    if (cachedIncrementalIndex) cachedIncrementalIndex.updateNote(note, 'upsert');
+    requestBurstDataCache = null;
+    pendingUpdatedNoteIds.add(note.id);
+  },
+  afterFinish() { scheduleVectorAndLinksUpdate(loadData(), [...pendingUpdatedNoteIds]); }
+});
 
 const GITHUB_REPO_URL_PATTERN = /^https:\/\/github\.com\/([A-Za-z0-9][A-Za-z0-9._-]{0,100})\/([A-Za-z0-9][A-Za-z0-9._-]{0,100})(?:\.git)?\/?$/;
 const GITHUB_CLONE_TIMEOUT_MS = 60000;
@@ -3100,11 +3239,6 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { ok: true, service: 'ai-vault' });
   }
 
-  // [UX] 无认证 token 暴露端点：供本机浏览器自动填充 UI（仅返回明文 token，无其他数据）
-  if (pathname === '/api/vault-token' && method === 'GET') {
-    const token = store.getTokenPlaintext();
-    return sendJson(res, token ? 200 : 404, token ? { token } : { error: 'no token' });
-  }
 
   if (pathname.startsWith('/api/')) {
     const authHeader = req.headers['authorization'];
@@ -3136,6 +3270,28 @@ const server = http.createServer(async (req, res) => {
       store.writeAudit({ tokenId: authInfo.id, tokenName: authInfo.name, action: 'forbidden_admin', ip: req.socket.remoteAddress, detail: pathname });
       return sendJson(res, 403, { error: 'Forbidden: admin scope required' });
     }
+  }
+
+  // Admit/poll before the legacy full-data loader. No archive work in HTTP handlers.
+  if (pathname === '/api/fs/client-jobs' || pathname.startsWith('/api/fs/client-jobs/')) {
+    let deadline;
+    try {
+      if (!['write', 'admin'].includes(authInfo.scope)) return sendJson(res, 403, { error: 'write scope required' });
+      deadline = setTimeout(() => {
+        if (!res.writableEnded) sendJson(res, 408, { error: '任务请求超过 25 秒，请先查询任务状态' });
+        req.destroy();
+      }, 25000);
+      const parts = pathname.split('/').slice(4);
+      if (!parts.length && method === 'POST') return sendJson(res, 202, clientArchiveJobs.create(await parseJsonBody(req, 512 * 1024), authInfo.id));
+      const [id, operation, batchId] = parts;
+      if (parts.length === 1 && method === 'GET') return sendJson(res, 200, clientArchiveJobs.status(id, authInfo.id));
+      if (parts.length === 2 && operation === 'seal' && method === 'POST') return sendJson(res, 202, clientArchiveJobs.seal(id, authInfo.id));
+      if (parts.length === 3 && operation === 'batches' && method === 'POST') return sendJson(res, 202, clientArchiveJobs.upload(id, batchId, await parseJsonBody(req, 8 * 1024 * 1024), authInfo.id));
+      return sendJson(res, 404, { error: '任务接口不存在' });
+    } catch (error) {
+      if (!res.writableEnded) return sendJson(res, error.statusCode || error.status || 400, { error: error.message });
+    } finally { clearTimeout(deadline); }
+    return;
   }
 
   // ── [Phase 2] 使用统计 REST APIs ──
@@ -3517,16 +3673,72 @@ const server = http.createServer(async (req, res) => {
     } catch { return sendJson(res, 400, { error: 'Invalid JSON' }); }
   }
   // [P2-T5] 归档建议草稿管理（server 端路由；MCP 同名工具调用这些函数）
+  // [NEW] 归档提案汇总接口（纯 SQL 聚合，支持跨项目全库概览）
+  if (pathname === '/api/archive/proposals/summary' && method === 'GET') {
+    try {
+      const summary = store.getArchiveProposalsSummary();
+      return sendJson(res, 200, summary);
+    } catch (error) {
+      return sendJson(res, 500, { error: error.message || '获取归档提案汇总失败' });
+    }
+  }
+  // [P2-T5] 归档建议草稿管理（server 端路由；MCP 同名工具调用这些函数）
   if (pathname === '/api/archive/proposals' && method === 'GET') {
     const rawProject = query.project || query.projectId || query.project_id;
     let filterProject = null;
-    if (rawProject && rawProject !== 'all') {
+    let isUnassigned = false;
+
+    if (rawProject === 'unassigned' || rawProject === '__unassigned__') {
+      isUnassigned = true;
+    } else if (rawProject && rawProject !== 'all') {
       try { filterProject = resolveProjectId(data, rawProject); } catch { filterProject = rawProject; }
     }
+
+    const hasNewParams = query.status !== undefined || query.source !== undefined || query.type !== undefined ||
+      query.fields !== undefined || query.limit !== undefined || query.offset !== undefined ||
+      query.stale7d !== undefined || query.proposalId !== undefined || query.proposal_id !== undefined ||
+      query.id !== undefined || isUnassigned || rawProject === 'all';
+
+    const limit = Math.max(1, Math.min(200, Number.parseInt(query.limit, 10) || 50));
+    const offset = Math.max(0, Number.parseInt(query.offset, 10) || 0);
+    const brief = query.fields === 'brief';
+    const status = query.status !== undefined ? query.status : 'pending';
+    const source = query.source ? String(query.source) : undefined;
+    const type = query.type ? String(query.type) : undefined;
+    const stale7d = query.stale7d === '1' || query.stale7d === 'true';
+    const proposalId = query.proposalId || query.proposal_id || query.id;
+
+    const queryOptions = {
+      projectId: isUnassigned ? '__unassigned__' : filterProject,
+      unassigned: isUnassigned,
+      status,
+      source,
+      type,
+      stale7d,
+      proposalId,
+      limit,
+      offset,
+      fields: brief ? 'brief' : undefined
+    };
+
+    const proposals = store.loadArchiveProposals(queryOptions);
+
+    if (!hasNewParams) {
+      return sendJson(res, 200, {
+        projectId: filterProject,
+        proposals,
+        reviewCandidates: store.listArchiveReviewCandidates(filterProject)
+      });
+    }
+
+    const total = store.countArchiveProposals(queryOptions);
     return sendJson(res, 200, {
-      projectId: filterProject,
-      proposals: loadArchiveProposals(filterProject),
-      reviewCandidates: store.listArchiveReviewCandidates(filterProject)
+      projectId: isUnassigned ? '__unassigned__' : filterProject,
+      proposals,
+      total,
+      limit,
+      offset,
+      reviewCandidates: filterProject ? store.listArchiveReviewCandidates(filterProject) : []
     });
   }
   if (pathname === '/api/archive/proposals' && method === 'POST') {
@@ -4004,51 +4216,7 @@ const server = http.createServer(async (req, res) => {
     }
   }
   if (pathname === '/api/fs/scan-client' && method === 'POST') {
-    const t0 = Date.now();
-    const timing = {};
-    try {
-      const body = await parseJsonBody(req, ARCHIVE_MAX_CLIENT_REQUEST_BYTES, { onMetrics: metrics => Object.assign(timing, metrics) });
-      const folderName = String(body?.folderName || '').trim().replace(/[\\/]+/g, ' ').slice(0, 120);
-      if (!folderName || folderName.includes('\0')) throw new Error('请填写有效的文件夹名称');
-      const normalizeStartedAt = Date.now();
-      const files = normaliseClientLocalFiles(body?.files);
-      const uploadedBytes = files.reduce((total, file) => total + file.bytes, 0);
-      if (uploadedBytes > ARCHIVE_MAX_CLIENT_UPLOAD_BYTES) throw new Error(`上传内容超过 ${Math.floor(ARCHIVE_MAX_CLIENT_UPLOAD_BYTES / 1024 / 1024)} MB 限制`);
-      const location = clientLocalLocation(body?.client, folderName);
-      timing.normalizeMs = Date.now() - normalizeStartedAt;
-      const archiveStartedAt = Date.now();
-      const scan = projectScanFromFiles(folderName, folderName, files);
-      const existing = activeProjects(data).find(project => project.location?.hostId === location.hostId && workspaceProjectRoot(project) === folderName);
-      if (existing?.settings?.workspaceArchiveFingerprint === scan.fingerprint) {
-        timing.archiveMs = Date.now() - archiveStartedAt;
-        timing.saveMs = 0;
-        timing.totalMs = Date.now() - t0;
-        store.recordUsageEvent({ eventType: 'workspace_archive', source: '/api/fs/scan-client', success: 1, durationMs: timing.totalMs, resultCount: 0, projectId: existing.id, metadata: { ...timing, duplicate: true, status: 'duplicate' } });
-        store.writeAudit({ tokenId: authInfo.id, tokenName: authInfo.name, action: 'client_local_workspace_archive_duplicate', ip: req.socket.remoteAddress, resourceId: existing.id, detail: JSON.stringify({ fileCount: files.length, uploadedBytes, hostId: location.hostId, fingerprint: scan.fingerprint }) });
-        return sendJson(res, 200, { success: true, duplicate: true, project: existing, scan, imported: 0, archivedFiles: archivedFilesFromExistingNotes(data, existing.id, scan), timing });
-      }
-      const requestKey = contentHash(`${location.hostId}\0${folderName}\0${scan.fingerprint}`);
-      if (clientLocalArchiveInFlight.has(requestKey)) throw new Error('相同内容正在归档中，请勿重复提交');
-      clientLocalArchiveInFlight.add(requestKey);
-      let archived;
-      try {
-        archived = archiveScannedProject(data, scan, { location, sourceRoot: `browser:${location.hostId}:${folderName}`, projectRoot: `browser:${folderName}`, fileLabelBase: `browser-local:${folderName}`, continuousArchive: false, preserveClientArchiveSources: true });
-        timing.archiveMs = Date.now() - archiveStartedAt;
-        const saveStartedAt = Date.now();
-        saveData(data);
-        timing.saveMs = Date.now() - saveStartedAt;
-      } finally {
-        clientLocalArchiveInFlight.delete(requestKey);
-      }
-      timing.totalMs = Date.now() - t0;
-      store.recordUsageEvent({ eventType: 'workspace_archive', source: '/api/fs/scan-client', success: 1, durationMs: timing.totalMs, resultCount: archived.imported, projectId: archived.project.id, metadata: { ...timing, status: 'completed' } });
-      store.writeAudit({ tokenId: authInfo.id, tokenName: authInfo.name, action: 'client_local_workspace_archive', ip: req.socket.remoteAddress, resourceId: archived.project.id, detail: JSON.stringify({ fileCount: files.length, uploadedBytes, hostId: location.hostId, fingerprint: scan.fingerprint, timing }) });
-      return sendJson(res, 201, { success: true, ...archived, timing });
-    } catch (error) {
-      timing.totalMs = Date.now() - t0;
-      store.recordUsageEvent({ eventType: 'workspace_archive', source: '/api/fs/scan-client', success: 0, durationMs: timing.totalMs, resultCount: 0, errorCode: classifyGeneralError(error), metadata: { ...timing, status: 'failed' } });
-      return sendJson(res, 400, { error: error.message || '浏览器本地文件夹归档失败' });
-    }
+    return sendJson(res, 410, { error: '旧版同步上传接口已停用，请刷新页面后使用后台归档任务', jobsUrl: '/api/fs/client-jobs' });
   }
   if (pathname === '/api/workspace-projects' && method === 'GET') {
     const listing = listWorkspaceProjects();
@@ -4919,62 +5087,141 @@ async function maybeRunDailySync() {
   try { await runSessionSync(data); } catch (error) { console.error('[AI Vault] daily session sync failed:', error.message); }
 }
 
-// [P2-T5][P1-T4] 归档 Hook：检测会话收尾信号（10 分钟空闲 / 有 retrieve 无 save / 新笔记未归档）
+// [P2-T5][P1-T4][Hotfix-2] 归档 Hook：检测会话收尾信号（10 分钟空闲 / 有 retrieve 无 save / 新笔记未归档）
+// 增加严格防循环机制：指纹去重（不值得归档亦缓存）、每项目单飞、失败退避、项目与全局每日限流、token 上限、环境变量默认关闭
 async function maybeTriggerArchiveProposal() {
+  // 守卫 1: 环境变量控制，默认关闭
+  if (!isArchiveModelHookEnabled()) {
+    return { created: false, changes: 0, lastInsertRowid: null, reason: 'hook-disabled' };
+  }
+
   const events = loadMcpEvents();
-  if (events.length === 0) return;
+  if (events.length === 0) return { created: false, changes: 0, lastInsertRowid: null, reason: 'no-events' };
   const retrieveEvents = events.filter(e => e.tool === 'retrieve_evidence' || e.tool === 'get_context_pack');
   const saveEvents = events.filter(e => e.tool === 'save_memory');
-  if (retrieveEvents.length === 0) return;
+  if (retrieveEvents.length === 0) return { created: false, changes: 0, lastInsertRowid: null, reason: 'no-retrieve-events' };
+
   const lastRetrieve = retrieveEvents[retrieveEvents.length - 1];
   const lastAny = events[events.length - 1];
   const lastRetrieveTime = new Date(lastRetrieve.timestamp).getTime();
   const idleMs = Date.now() - lastRetrieveTime;
+
   // 条件 1：距上次 retrieve 调用超过 10 分钟无新调用
   const idleTriggered = idleMs >= ARCHIVE_IDLE_THRESHOLD_MS;
   // 条件 2：retrieve 命中过但从未 save_memory
   const noSaveTriggered = saveEvents.length === 0 && retrieveEvents.some(e => e.found);
-  if (!idleTriggered && !noSaveTriggered) return;
-  // 提取会话摘要（最近 5 条 retrieve 查询）
+  if (!idleTriggered && !noSaveTriggered) return { created: false, changes: 0, lastInsertRowid: null, reason: 'conditions-not-met' };
+
+  // 规范化 recentQueries
   const recentQueries = [...new Set(retrieveEvents.slice(-5).map(e => String(e.query || '').trim().toLowerCase()).filter(Boolean))].sort();
+  if (recentQueries.length === 0) return { created: false, changes: 0, lastInsertRowid: null, reason: 'no-valid-queries' };
   const sessionSummary = recentQueries.join('\n');
+
   const data = loadData();
-  const settings = modelSettings(data);
   const rawCandidate = String(lastRetrieve.projectId || '').trim();
   let projectId = 'personal-vault';
   if (rawCandidate && rawCandidate !== 'personal-vault') {
     try { projectId = resolveProjectId(data, rawCandidate); } catch { projectId = rawCandidate; }
   }
+
+  // 守卫 2: 每项目单飞 (Per-project single-flight)
+  if (archiveHookInFlightProjects.has(projectId)) {
+    return { created: false, changes: 0, lastInsertRowid: null, reason: 'project-in-flight' };
+  }
+
+  // 守卫 3: 失败退避 (Failure backoff: 发生错误时不缓存指纹，由退避窗口抑制高频重试)
+  const failState = archiveHookFailures.get(projectId);
+  if (failState && Date.now() < failState.nextEligibleAt) {
+    const waitSec = Math.ceil((failState.nextEligibleAt - Date.now()) / 1000);
+    return { created: false, changes: 0, lastInsertRowid: null, reason: 'failure-backoff', waitSeconds: waitSec };
+  }
+
+  // 守卫 4: 事件指纹去重（“不值得归档”的结果亦缓存，绝不重复触发）
+  const eventFingerprint = crypto.createHash('sha256')
+    .update(`${projectId}::${sessionSummary}::${lastRetrieve.timestamp}`)
+    .digest('hex');
+
+  if (archiveHookFingerprintCache.has(eventFingerprint)) {
+    const cached = archiveHookFingerprintCache.get(eventFingerprint);
+    return { created: false, changes: 0, lastInsertRowid: null, reason: 'duplicate-fingerprint-cached', cachedOutcome: cached.shouldArchive };
+  }
+
+  // 守卫 5: 每日配额与 token 上限 (任一先到即停)
+  const tracker = getArchiveHookDailyTracker();
+  const projCalls = tracker.projectCalls.get(projectId) || 0;
+
+  if (projCalls >= ARCHIVE_HOOK_PROJECT_DAILY_LIMIT) {
+    rateLimitedWarn(`archive_hook_proj_limit_${projectId}`, `[AI Vault] archive hook skipped: project ${projectId} daily limit reached (${projCalls}/${ARCHIVE_HOOK_PROJECT_DAILY_LIMIT})`);
+    return { created: false, changes: 0, lastInsertRowid: null, reason: 'project-daily-limit-reached' };
+  }
+
+  if (tracker.globalCalls >= ARCHIVE_HOOK_GLOBAL_DAILY_LIMIT) {
+    rateLimitedWarn('archive_hook_global_limit', `[AI Vault] archive hook skipped: global daily limit reached (${tracker.globalCalls}/${ARCHIVE_HOOK_GLOBAL_DAILY_LIMIT})`);
+    return { created: false, changes: 0, lastInsertRowid: null, reason: 'global-daily-limit-reached' };
+  }
+
+  if (tracker.globalTokens >= ARCHIVE_HOOK_GLOBAL_DAILY_TOKEN_LIMIT) {
+    rateLimitedWarn('archive_hook_token_limit', `[AI Vault] archive hook skipped: global daily token limit reached (${tracker.globalTokens}/${ARCHIVE_HOOK_GLOBAL_DAILY_TOKEN_LIMIT})`);
+    return { created: false, changes: 0, lastInsertRowid: null, reason: 'global-token-limit-reached' };
+  }
+
+  const settings = modelSettings(data);
   let proposal = { id: `prop-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`, source: idleTriggered ? 'idle' : 'no-save', triggerEvent: lastAny.tool, projectId, queries: recentQueries, createdAt: new Date().toISOString(), status: 'pending' };
-  if (settings.activeConnectionId) {
-    try {
-      const result = await callConfiguredModel(data, settings.activeConnectionId, [
-        { role: 'system', content: '判断以下会话摘要是否包含值得长期保存的决策/SOP/研究结论。输出严格 JSON：{"shouldArchive":true|false,"kind":"决策|SOP|项目背景|研究|知识","title":"","summary":"","suggestedTags":[""]}。无价值时 shouldArchive=false。不要编造未在摘要中出现的内容。' },
-        { role: 'user', content: `会话最近 5 条查询：\n${sessionSummary}` }
-      ], { source: 'archive_trigger_check', projectId, json: true, maxTokens: 600, temperature: 0.1 });
-      const cleaned = result.content.replace(/^```json\s*|```$/g, '').trim();
-      try { Object.assign(proposal, JSON.parse(cleaned)); } catch { proposal.shouldArchive = false; proposal.parseError = '模型未返回有效 JSON'; }
-    } catch (error) {
-      proposal.shouldArchive = false;
-      proposal.modelError = error.message;
+
+  archiveHookInFlightProjects.add(projectId);
+  try {
+    if (settings.activeConnectionId) {
+      try {
+        const result = await callConfiguredModel(data, settings.activeConnectionId, [
+          { role: 'system', content: '判断以下会话摘要是否包含值得长期保存的决策/SOP/研究结论。输出严格 JSON：{"shouldArchive":true|false,"kind":"决策|SOP|项目背景|研究|知识","title":"","summary":"","suggestedTags":[""]}。无价值时 shouldArchive=false。不要编造未在摘要中出现的内容。' },
+          { role: 'user', content: `会话最近 5 条查询：\n${sessionSummary}` }
+        ], { source: 'archive_trigger_check', projectId, json: true, maxTokens: 600, temperature: 0.1 });
+
+        // 记入调用数与 token 消耗
+        tracker.globalCalls++;
+        tracker.projectCalls.set(projectId, projCalls + 1);
+        const tokensUsed = Number(result?.usage?.totalTokens || (result?.usage?.inputTokens || 0) + (result?.usage?.outputTokens || 0)) || 0;
+        tracker.globalTokens += tokensUsed;
+
+        clearArchiveHookFailure(projectId);
+
+        const cleaned = result.content.replace(/^\`\`\`json\s*|\`\`\`$/g, '').trim();
+        try { Object.assign(proposal, JSON.parse(cleaned)); } catch { proposal.shouldArchive = false; proposal.parseError = '模型未返回有效 JSON'; }
+      } catch (error) {
+        recordArchiveHookFailure(projectId);
+        proposal.shouldArchive = false;
+        proposal.modelError = error.message;
+        rateLimitedWarn('archive_hook_model_err', `[AI Vault] archive hook model call failed: ${error.message}`);
+      }
+    } else {
+      // 未配置模型时降级为规则判断
+      const rulePattern = /决定|采用|步骤|SOP|结论|方案|约束|原则|选型|部署|实施|验收/i;
+      const matched = rulePattern.test(sessionSummary);
+      proposal.shouldArchive = matched;
+      proposal.kind = matched ? '知识' : null;
+      proposal.title = matched ? `会话归档 · ${recentQueries[0]?.slice(0, 40) || '未命名'}` : '';
+      proposal.summary = matched ? `基于规则匹配的会话归档草稿。查询关键词：\n${sessionSummary}` : '';
+      proposal.suggestedTags = matched ? ['自动归档', '规则触发'] : [];
+      proposal.ruleBased = true;
     }
-  } else {
-    // [P2-T5] 未配置模型时降级为规则判断
-    const rulePattern = /决定|采用|步骤|SOP|结论|方案|约束|原则|选型|部署|实施|验收/i;
-    const matched = rulePattern.test(sessionSummary);
-    proposal.shouldArchive = matched;
-    proposal.kind = matched ? '知识' : null;
-    proposal.title = matched ? `会话归档 · ${recentQueries[0]?.slice(0, 40) || '未命名'}` : '';
-    proposal.summary = matched ? `基于规则匹配的会话归档草稿。查询关键词：\n${sessionSummary}` : '';
-    proposal.suggestedTags = matched ? ['自动归档', '规则触发'] : [];
-    proposal.ruleBased = true;
+
+    // 无论模型判断是 true 还是 false（"不值得归档"），均缓存指纹；若为网络/调用异常则不缓存指纹，走失败退避
+    if (!proposal.modelError) {
+      cacheArchiveHookFingerprint(eventFingerprint, {
+        shouldArchive: Boolean(proposal.shouldArchive),
+        title: proposal.title || null
+      });
+    }
+
+    if (proposal.shouldArchive) {
+      const result = store.createOrReuseArchiveProposal(proposal);
+      if (result.created) console.log(`[AI Vault] archive proposal created: ${proposal.title} (source=${proposal.source}, rowid=${result.lastInsertRowid})`);
+      return result;
+    }
+    return { created: false, changes: 0, lastInsertRowid: null, reason: 'not-archive-worthy' };
+  } finally {
+    archiveHookInFlightProjects.delete(projectId);
   }
-  if (proposal.shouldArchive) {
-    const result = store.createOrReuseArchiveProposal(proposal);
-    if (result.created) console.log(`[AI Vault] archive proposal created: ${proposal.title} (source=${proposal.source}, rowid=${result.lastInsertRowid})`);
-    return result;
-  }
-  return { created: false, changes: 0, lastInsertRowid: null, reason: 'not-archive-worthy' };
 }
 
 // [P1-T4] 服务端归档兜底 Trigger：不依赖 Agent 自觉，确定性判断
@@ -5249,6 +5496,9 @@ module.exports = {
   archiveProposalToNote,
   server,
   maybeTriggerArchiveProposal,
+  getArchiveHookStatus,
+  resetArchiveHookState,
+  setArchiveHookDailyUsage,
   archiveTriggerCheck,
   runScheduledArchiveQueueMaintenance,
   runSessionSync,

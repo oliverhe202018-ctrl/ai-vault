@@ -54,13 +54,7 @@ async function run() {
   const id1 = r1.proposal.id;
   const id2 = r2.proposal.id;
 
-  const token = await new Promise((resolve, reject) => {
-    http.get("http://127.0.0.1:39123/api/vault-token", r => {
-      let d = "";
-      r.on("data", chunk => d += chunk);
-      r.on("end", () => resolve(JSON.parse(d).token));
-    }).on("error", reject);
-  });
+  const token = store.getTokenPlaintext() || store.createToken('test-admin', 'admin').plaintext;
 
   const payload = JSON.stringify({
     proposalIds: [id1, id2],

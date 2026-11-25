@@ -30,15 +30,8 @@ async function waitHealth(port, maxTries = 120) {
 }
 
 async function getToken(port) {
-  return new Promise((resolve, reject) => {
-    http.get("http://127.0.0.1:" + port + "/api/vault-token", r => {
-      let d = "";
-      r.on("data", c => d += c);
-      r.on("end", () => {
-        try { resolve(JSON.parse(d).token); } catch(e) { reject(e); }
-      });
-    }).on("error", reject);
-  });
+  const tokenFile = path.join(TEST_DIR, '.vault-token');
+  return fs.readFileSync(tokenFile, 'utf8').trim();
 }
 
 function sendSplitTcp(port, token, payloadBuf, splitPositions) {

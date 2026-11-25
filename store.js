@@ -257,6 +257,7 @@ function migrateSchema(conn = getDb()) {
       inferred_reason TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_archive_queue_project_status ON archive_queue(project_id, status);
+    CREATE INDEX IF NOT EXISTS idx_archive_queue_status_created ON archive_queue(status, created_at);
     -- 归档草稿的近似重复候选。仅保存元数据相似度与引用，不保存/修改记忆正文。
     CREATE TABLE IF NOT EXISTS archive_review_candidates (
       id TEXT PRIMARY KEY,
@@ -456,6 +457,7 @@ function migrateSchema(conn = getDb()) {
   if (!chunkCols.includes('project_id')) execWithRetry('ALTER TABLE chunks ADD COLUMN project_id TEXT', 'chunks.project_id');
   execWithRetry('CREATE INDEX IF NOT EXISTS idx_chunks_project ON chunks(project_id)', 'idx_chunks_project');
   execWithRetry('CREATE INDEX IF NOT EXISTS idx_archive_queue_project_status ON archive_queue(project_id, status)', 'idx_archive_queue_project_status');
+  execWithRetry('CREATE INDEX IF NOT EXISTS idx_archive_queue_status_created ON archive_queue(status, created_at)', 'idx_archive_queue_status_created');
   const needsChunksProjectBackfill = conn.prepare("SELECT 1 FROM chunks WHERE project_id IS NULL OR TRIM(project_id) = '' LIMIT 1").get();
   if (needsChunksProjectBackfill) {
   const backfillChunksProject = conn.transaction(() => {
@@ -540,6 +542,10 @@ function parseJson(value, fallback) {
 function stringifyJson(value) { return value == null ? null : JSON.stringify(value); }
 
 // [P3-T1] loadData — 与原 server.js loadData() 返回结构完全一致
+function listProjects() {
+  return getDb().prepare('SELECT * FROM projects ORDER BY created_at').all().map(rowToProject);
+}
+
 function loadData() {
   const conn = getDb();
   const projects = conn.prepare('SELECT * FROM projects ORDER BY created_at').all()
@@ -1280,18 +1286,41 @@ function replaceChunks(noteId, chunks) {
 }
 
 // [P3-T1] archive_queue（替代 vault_archive_proposals.json）
-function rowToArchiveProposal(r) {
+function rowToArchiveProposal(r, brief = false) {
   if (!r) return null;
-  return {
-    id: r.id, title: r.title, kind: r.kind, category: r.category, summary: r.summary,
+  const isBrief = Boolean(brief);
+  const summary = isBrief && r.summary ? String(r.summary).slice(0, 200) : r.summary;
+  const proposal = {
+    id: r.id, title: r.title, kind: r.kind, category: r.category, summary,
     suggestedTags: parseJson(r.suggested_tags_json, []), projectId: r.project_id, source: r.source,
-    triggerEvent: r.trigger_event, queries: parseJson(r.queries_json, []),
-    shouldArchive: !!r.should_archive, createdAt: r.created_at, status: r.status,
+    triggerEvent: r.trigger_event, queries: isBrief ? undefined : parseJson(r.queries_json, []),
+    shouldArchive: !(!r.should_archive), createdAt: r.created_at, status: r.status,
     fingerprint: r.fingerprint || null, supersededBy: r.superseded_by || null,
     inferredProjectId: r.inferred_project_id || null,
     inferredConfidence: r.inferred_confidence || null,
     inferredReason: r.inferred_reason || null
   };
+  if (isBrief) delete proposal.queries;
+  return proposal;
+}
+
+function classifyProposalType(r) {
+  const source = String(r?.source || '').trim();
+  const shouldArchive = !(!(r?.should_archive ?? r?.shouldArchive));
+  if (source === 'auto-low-value-scan' || source === 'auto-freshness-scan' || (source.startsWith('auto-') && source.endsWith('-scan'))) {
+    return 'maintenance';
+  }
+  if (shouldArchive || ['idle', 'no-save', 'auto-trigger', 'agent-propose', 'onboarding-check', 'session-sync', 'distilled-sop'].includes(source)) {
+    return 'archive';
+  }
+  return 'other';
+}
+
+function classifyMaintenanceSubtype(r) {
+  const source = String(r?.source || '').trim();
+  if (source === 'auto-low-value-scan') return 'lowValueScan';
+  if (source === 'auto-freshness-scan') return 'freshnessScan';
+  return 'other';
 }
 
 function calculateArchiveProposalFingerprint(proposal) {
@@ -1369,12 +1398,205 @@ function archiveProposalMetadataSimilarity(left, right) {
   return { summarySimilarity, tagSimilarity, kindMatch, score };
 }
 
-function loadArchiveProposals(projectId) {
-  const sql = projectId
-    ? 'SELECT * FROM archive_queue WHERE status=? AND project_id=? ORDER BY datetime(created_at) DESC LIMIT 50'
-    : 'SELECT * FROM archive_queue WHERE status=? ORDER BY datetime(created_at) DESC LIMIT 50';
-  return getDb().prepare(sql).all(...(projectId ? ['pending', projectId] : ['pending']))
-    .map(rowToArchiveProposal);
+function buildArchiveProposalsQuery(options = {}) {
+  const whereClauses = [];
+  const params = [];
+
+  const status = options.status !== undefined ? options.status : 'pending';
+  if (status && status !== 'all') {
+    whereClauses.push('status = ?');
+    params.push(status);
+  }
+
+  const projectId = options.projectId !== undefined ? options.projectId : (options.project_id !== undefined ? options.project_id : options.project);
+  if (options.unassigned === true || projectId === '__unassigned__' || projectId === 'unassigned') {
+    whereClauses.push("(project_id IS NULL OR TRIM(project_id) = '')");
+  } else if (projectId && projectId !== 'all') {
+    whereClauses.push('project_id = ?');
+    params.push(projectId);
+  }
+
+  const proposalId = options.proposalId || options.proposal_id;
+  if (proposalId) {
+    whereClauses.push('id = ?');
+    params.push(proposalId);
+  }
+
+  if (options.source) {
+    whereClauses.push('source = ?');
+    params.push(options.source);
+  }
+
+  if (options.type === 'maintenance') {
+    whereClauses.push("(source IN ('auto-low-value-scan', 'auto-freshness-scan') OR (source LIKE 'auto-%-scan' AND source IS NOT NULL))");
+  } else if (options.type === 'archive') {
+    whereClauses.push("NOT (source IN ('auto-low-value-scan', 'auto-freshness-scan') OR (source LIKE 'auto-%-scan' AND source IS NOT NULL))");
+    whereClauses.push("(COALESCE(should_archive, 0) = 1 OR COALESCE(source, '') IN ('idle', 'no-save', 'auto-trigger', 'agent-propose', 'onboarding-check', 'session-sync', 'distilled-sop'))");
+  } else if (options.type === 'other') {
+    whereClauses.push("NOT (source IN ('auto-low-value-scan', 'auto-freshness-scan') OR (source LIKE 'auto-%-scan' AND source IS NOT NULL))");
+    whereClauses.push("NOT (COALESCE(should_archive, 0) = 1 OR COALESCE(source, '') IN ('idle', 'no-save', 'auto-trigger', 'agent-propose', 'onboarding-check', 'session-sync', 'distilled-sop'))");
+  }
+
+  if (options.stale7d === true || options.stale7d === '1' || options.stale7d === 'true') {
+    whereClauses.push("datetime(created_at) <= datetime('now', '-7 days')");
+  }
+
+  if (options.proposalId || options.id) {
+    whereClauses.push('id = ?');
+    params.push(options.proposalId || options.id);
+  }
+
+  const whereSql = whereClauses.length ? `WHERE ${whereClauses.join(' AND ')}` : '';
+  return { whereSql, params };
+}
+
+function loadArchiveProposals(projectOrOptions, maybeOptions) {
+  let options = {};
+  if (typeof projectOrOptions === 'string' || projectOrOptions === null) {
+    options = Object.assign({}, maybeOptions, { projectId: projectOrOptions });
+  } else if (projectOrOptions && typeof projectOrOptions === 'object') {
+    options = Object.assign({}, projectOrOptions);
+  }
+
+  const limit = Math.max(1, Math.min(200, Number(options.limit) || 50));
+  const offset = Math.max(0, Number(options.offset) || 0);
+  const brief = Boolean(options.fields === 'brief' || options.brief);
+
+  const { whereSql, params } = buildArchiveProposalsQuery(options);
+  const cols = brief
+    ? 'id, title, kind, category, substr(summary, 1, 200) AS summary, suggested_tags_json, project_id, source, trigger_event, should_archive, created_at, status, fingerprint, superseded_by, inferred_project_id, inferred_confidence, inferred_reason'
+    : '*';
+  const sql = `SELECT ${cols} FROM archive_queue ${whereSql} ORDER BY datetime(created_at) DESC, id DESC LIMIT ? OFFSET ?`;
+  const rows = getDb().prepare(sql).all(...params, limit, offset);
+  return rows.map(r => rowToArchiveProposal(r, brief));
+}
+
+function countArchiveProposals(options = {}) {
+  const { whereSql, params } = buildArchiveProposalsQuery(options);
+  const sql = `SELECT COUNT(*) AS count FROM archive_queue ${whereSql}`;
+  const row = getDb().prepare(sql).get(...params);
+  return row ? Number(row.count || 0) : 0;
+}
+
+function getArchiveProposalsSummary() {
+  const db = getDb();
+  const projectRows = db.prepare(`
+    SELECT 
+      CASE WHEN a.project_id IS NULL OR TRIM(a.project_id) = '' THEN '__unassigned__' ELSE a.project_id END AS pid,
+      p.name AS p_name,
+      CASE WHEN p.id IS NOT NULL THEN 1 ELSE 0 END AS project_exists,
+      COUNT(*) AS total_count,
+      SUM(CASE WHEN (CASE WHEN (a.source IN ('auto-low-value-scan', 'auto-freshness-scan') OR (a.source LIKE 'auto-%-scan' AND a.source IS NOT NULL)) THEN 'maintenance' WHEN (COALESCE(a.should_archive, 0) = 1 OR COALESCE(a.source, '') IN ('idle', 'no-save', 'auto-trigger', 'agent-propose', 'onboarding-check', 'session-sync', 'distilled-sop')) THEN 'archive' ELSE 'other' END) = 'maintenance' THEN 1 ELSE 0 END) AS maintenance_count,
+      SUM(CASE WHEN (CASE WHEN (a.source IN ('auto-low-value-scan', 'auto-freshness-scan') OR (a.source LIKE 'auto-%-scan' AND a.source IS NOT NULL)) THEN 'maintenance' WHEN (COALESCE(a.should_archive, 0) = 1 OR COALESCE(a.source, '') IN ('idle', 'no-save', 'auto-trigger', 'agent-propose', 'onboarding-check', 'session-sync', 'distilled-sop')) THEN 'archive' ELSE 'other' END) = 'archive' THEN 1 ELSE 0 END) AS archive_count,
+      SUM(CASE WHEN (CASE WHEN (a.source IN ('auto-low-value-scan', 'auto-freshness-scan') OR (a.source LIKE 'auto-%-scan' AND a.source IS NOT NULL)) THEN 'maintenance' WHEN (COALESCE(a.should_archive, 0) = 1 OR COALESCE(a.source, '') IN ('idle', 'no-save', 'auto-trigger', 'agent-propose', 'onboarding-check', 'session-sync', 'distilled-sop')) THEN 'archive' ELSE 'other' END) = 'other' THEN 1 ELSE 0 END) AS other_count,
+      SUM(CASE WHEN datetime(a.created_at) <= datetime('now', '-7 days') THEN 1 ELSE 0 END) AS stale7d_count,
+      MIN(a.created_at) AS oldest_created_at,
+      MAX(a.created_at) AS latest_created_at
+    FROM archive_queue a
+    LEFT JOIN projects p ON a.project_id = p.id
+    WHERE a.status = 'pending'
+    GROUP BY pid
+    ORDER BY total_count DESC, pid ASC
+  `).all();
+
+  const sourceRows = db.prepare(`
+    SELECT source, COUNT(*) AS count
+    FROM archive_queue
+    WHERE status = 'pending'
+    GROUP BY source
+    ORDER BY count DESC
+  `).all();
+
+  const maintenanceRow = db.prepare(`
+    SELECT 
+      SUM(CASE WHEN source = 'auto-low-value-scan' THEN 1 ELSE 0 END) AS low_value_scan,
+      SUM(CASE WHEN source = 'auto-freshness-scan' THEN 1 ELSE 0 END) AS freshness_scan,
+      SUM(CASE WHEN (source LIKE 'auto-%-scan' OR source IN ('auto-low-value-scan', 'auto-freshness-scan')) AND source NOT IN ('auto-low-value-scan', 'auto-freshness-scan') THEN 1 ELSE 0 END) AS other
+    FROM archive_queue
+    WHERE status = 'pending'
+  `).get() || {};
+
+  let total = 0;
+  let archiveTotal = 0;
+  let maintenanceTotal = 0;
+  let otherTotal = 0;
+  let stale7dTotal = 0;
+
+  const projects = [];
+  let unassigned = {
+    count: 0,
+    archiveCount: 0,
+    maintenanceCount: 0,
+    otherCount: 0,
+    stale7d: 0,
+    oldestCreatedAt: null,
+    latestCreatedAt: null
+  };
+
+  for (const row of projectRows) {
+    const count = Number(row.total_count || 0);
+    const archiveCount = Number(row.archive_count || 0);
+    const maintenanceCount = Number(row.maintenance_count || 0);
+    const otherCount = Number(row.other_count || 0);
+    const stale7d = Number(row.stale7d_count || 0);
+
+    total += count;
+    archiveTotal += archiveCount;
+    maintenanceTotal += maintenanceCount;
+    otherTotal += otherCount;
+    stale7dTotal += stale7d;
+
+    if (row.pid === '__unassigned__') {
+      unassigned = {
+        count,
+        archiveCount,
+        maintenanceCount,
+        otherCount,
+        stale7d,
+        oldestCreatedAt: row.oldest_created_at || null,
+        latestCreatedAt: row.latest_created_at || null
+      };
+    } else {
+      const projectExists = Boolean(row.project_exists);
+      let projectName = row.p_name;
+      if (!projectName) {
+        projectName = projectExists ? row.pid : `${row.pid}（项目不存在）`;
+      }
+      projects.push({
+        projectId: row.pid,
+        projectName,
+        projectExists,
+        count,
+        archiveCount,
+        maintenanceCount,
+        otherCount,
+        stale7d,
+        oldestCreatedAt: row.oldest_created_at || null,
+        latestCreatedAt: row.latest_created_at || null
+      });
+    }
+  }
+
+  const bySource = {};
+  for (const s of sourceRows) {
+    bySource[s.source || 'unknown'] = Number(s.count || 0);
+  }
+
+  return {
+    total,
+    archiveTotal,
+    maintenanceTotal,
+    otherTotal,
+    stale7dTotal,
+    maintenanceBreakdown: {
+      lowValueScan: Number(maintenanceRow.low_value_scan || 0),
+      freshnessScan: Number(maintenanceRow.freshness_scan || 0),
+      other: Number(maintenanceRow.other || 0)
+    },
+    projects,
+    unassigned,
+    bySource
+  };
 }
 function getArchiveProposal(id) {
   return rowToArchiveProposal(getDb().prepare('SELECT * FROM archive_queue WHERE id=?').get(id));
@@ -3268,11 +3490,11 @@ function ensureAuditProtectionTriggers(conn = getDb()) {
 
 module.exports = {
   recordNoteFeedback, updateProjectCodeIndexStatus, updateProjectLocation, updateNotesSourceLocation, ensureNullIdTrigger, ensureAuditProtectionTriggers,
-  DATA_DIR, DB_FILE, SECRETS_FILE, TOKEN_FILE, getDb, migrateSchema, hasVecSupport,
+  DATA_DIR, DB_FILE, SECRETS_FILE, TOKEN_FILE, getDb, migrateSchema, hasVecSupport, listProjects,
   addNoteChangeListener, loadData, getIndexSummary, getNotesSummary, getNoteIssues, getOverviewNoteStats, saveData, saveNote, deleteNote, getNote, mergeNote, findSimilarPermanent, getSimilarityCheckStats, recordRetrievalHits,
   saveLink, clearLinks, deleteLinksForNotes, listLinks,
   listChunks, listChunksBatch, listNoteIdsWithChunks, saveChunkEmbedding, saveChunkEmbeddingVec, listVectorSyncFailures, checkVectorConsistency, searchVecKnn, deleteChunkEmbeddings, replaceChunks, getFirstChunkHashes,
-  loadArchiveProposals, getArchiveProposal, updateArchiveProposalProject, getArchiveProposalByFingerprint, createArchiveProposal, saveArchiveProposal, saveArchiveProposals, deleteArchiveProposal, acceptArchiveProposal, acceptArchiveProposalWithNote,
+  loadArchiveProposals, countArchiveProposals, getArchiveProposalsSummary, classifyProposalType, classifyMaintenanceSubtype, getArchiveProposal, updateArchiveProposalProject, getArchiveProposalByFingerprint, createArchiveProposal, saveArchiveProposal, saveArchiveProposals, deleteArchiveProposal, acceptArchiveProposal, acceptArchiveProposalWithNote,
   createArchiveProposalIfAbsent, createOrReuseArchiveProposal, calculateArchiveProposalFingerprint, canonicalizeArchiveProposalKind, archiveProposalMetadataSimilarity, dedupePendingProposals,
   refreshArchiveReviewCandidates, refreshArchiveReviewCandidatesAsync, runArchiveQueueMaintenanceAsync, listArchiveReviewCandidates, resolveArchiveReviewCandidate, resolveArchiveReviewCandidateByKeeping, resolveArchiveReviewCandidatesByRecommendation, estimateArchiveProposalContextTokens, runArchiveQueueMaintenance, clearPendingAutoProposals,
   enqueueJob, claimJob, completeJob, failJob, recoverStaleJobs, listJobs, deleteEntityLinksForNote,

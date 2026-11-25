@@ -1,0 +1,25 @@
+// Isolated policy boundaries; no mocked measurements are used as release metrics.
+const assert = require('assert/strict'), fs = require('fs'), os = require('os'), path = require('path');
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vault-client-policy-'));
+Object.assign(process.env, { NODE_ENV: 'test', AI_VAULT_DB: path.join(dir, 'test.db'), AI_VAULT_DATA_DIR: dir });
+const store = require('../../store'), filter = require('../../public/archive-filter');
+const { createClientArchiveJobs, sha256 } = require('../../client-archive-jobs');
+const jobs = createClientArchiveJobs({ store, filter, validateLocation: client => client, normaliseFiles: fs => fs.map(f => ({...f,text:f.content,bytes:Buffer.byteLength(f.content)})) });
+const make = () => ({ id: require('crypto').randomBytes(24).toString('hex'), folderName:'policy', client:{hostId:'fixture'}, manifest:[{relativePath:'docs/a.md',hash:sha256('hello'),bytes:5}] });
+const a=make(), b=make(), c=make();
+jobs.create(a,'token-a'); jobs.create(b,'token-a');
+assert.throws(()=>jobs.create(c,'token-a'),/最多 2/);
+jobs.create(c,'token-b');
+assert.throws(()=>jobs.status(a.id,'token-b'),/不存在/);
+assert.throws(()=>jobs.upload(a.id,'one',{files:[{relativePath:'docs/a.md',content:'hello'}]},'token-b'),/不存在/);
+jobs.upload(a.id,'one',{files:[{relativePath:'docs/a.md',content:'hello'}]},'token-a');
+assert.equal(store.getDb().prepare('SELECT text FROM client_archive_files WHERE job_id=?').get(a.id).text,'hello');
+jobs.cleanup(Date.now()+8*86400000);
+assert.equal(jobs.status(a.id,'token-a').state,'expired');
+assert.equal(store.getDb().prepare('SELECT text FROM client_archive_files WHERE job_id=?').get(a.id).text,null);
+assert.throws(()=>jobs.seal(a.id,'token-a'),/过期/);
+jobs.cleanup(Date.now()+39*86400000);
+assert.throws(()=>jobs.status(a.id,'token-a'),/不存在/);
+assert.ok(store.getDb().prepare("SELECT count(*) n FROM audit_log WHERE action='client_archive_retention_delete'").get().n>0);
+console.log('PASS isolated policy: token ownership, two-task quota, staged-body expiry, scoped audited retention');
+setImmediate(() => store.getDb().close());
