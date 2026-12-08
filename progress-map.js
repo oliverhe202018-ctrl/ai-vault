@@ -7,7 +7,7 @@ const MAX_RANGE_DAYS = 365;
 const DEFAULT_DAYS = 14;
 const DEFAULT_MAX_INPUT_CHARS = 24000;
 const DEFAULT_MAX_SUMMARY_CHARS = 600;
-const DEFAULT_TIMEOUT_MS = 30000;
+const DEFAULT_TIMEOUT_MS = 60000;
 
 const PLAN_STATUSES = ['planned', 'in_progress', 'partial', 'blocked', 'done'];
 const STATUS_LABELS = {
@@ -433,7 +433,8 @@ async function generateDailyProgress({
       source: usageSource,
       projectId: project.id,
       json: true,
-      maxTokens: 500,
+      // Give reasoning/thinking models headroom so thoughts do not exhaust output tokens before JSON content.
+      maxTokens: 2400,
       temperature: 0.1,
       timeoutMs
     });

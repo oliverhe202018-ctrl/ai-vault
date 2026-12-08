@@ -5719,7 +5719,7 @@ async function runProgressMapForDate(date, options = {}) {
         usageSource,
         maxInputChars: PROGRESS_MAP_INPUT_CHARS,
         maxSummaryChars: PROGRESS_MAP_SUMMARY_MAX_CHARS,
-        timeoutMs: 30000,
+        timeoutMs: 60000,
         planItems
       });
       results.push(result);
