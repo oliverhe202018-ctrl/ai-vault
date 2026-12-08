@@ -10,6 +10,7 @@ const zlib = require('zlib');
 // [P3-T1] 数据访问层迁移至 store.js（SQLite），server.js 只改 import 不改业务逻辑
 const store = require('./store');
 const modelPool = require('./model-pool');
+const progressMap = require('./progress-map');
 // [P2-T1] 向量检索基础设施（本地离线推理 + 可选 hnswlib）
 const embedder = require('./embedder');
 const vectorStore = require('./vector-store');
@@ -29,6 +30,23 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const SERVER_STARTED_AT = new Date().toISOString();
 const API_CONTRACT_VERSION = 1;
 const latestRetrievalByProject = {};
+
+// ── Progress Map 配置（阶段 2）──
+function progressEnvInt(name, fallback, min, max) {
+  const value = Number(process.env[name]);
+  if (!Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, Math.trunc(value)));
+}
+const PROGRESS_MAP_ENABLED = process.env.AI_VAULT_PROGRESS_ENABLED !== 'false';
+const PROGRESS_MAP_TIMEZONE = progressMap.resolveTimezone(process.env.AI_VAULT_TIMEZONE || 'Asia/Shanghai');
+const PROGRESS_MAP_HOUR = progressEnvInt('AI_VAULT_PROGRESS_HOUR', 4, 0, 23);
+const PROGRESS_MAP_MINUTE = progressEnvInt('AI_VAULT_PROGRESS_MINUTE', 30, 0, 59);
+const PROGRESS_MAP_DAILY_LLM_CAP = progressEnvInt('AI_VAULT_PROGRESS_DAILY_LLM_CAP', 100, 1, 10000);
+const PROGRESS_MAP_PROJECT_DAILY_CAP = progressEnvInt('AI_VAULT_PROGRESS_PROJECT_DAILY_CAP', 1, 1, 100);
+const PROGRESS_MAP_MANUAL_PROJECT_DAILY_CAP = progressEnvInt('AI_VAULT_PROGRESS_MANUAL_PROJECT_DAILY_CAP', 3, 1, 100);
+const PROGRESS_MAP_MAX_PROJECTS = progressEnvInt('AI_VAULT_PROGRESS_MAX_PROJECTS', 50, 1, 500);
+const PROGRESS_MAP_INPUT_CHARS = progressEnvInt('AI_VAULT_PROGRESS_INPUT_CHARS', 24000, 2000, 200000);
+const PROGRESS_MAP_SUMMARY_MAX_CHARS = progressEnvInt('AI_VAULT_PROGRESS_SUMMARY_MAX_CHARS', 600, 100, 4000);
 
 function resolveBuildVersion() {
   try {
@@ -3110,7 +3128,7 @@ function parseMultipartImport(buffer, contentType) {
   return fields;
 }
 
-const VERSIONED_PUBLIC_ASSETS = new Set(['archive-filter.js', 'client-directory-scan.js', 'client-local-upload.js', 'client-archive-history.js', 'usage-panel.js']);
+const VERSIONED_PUBLIC_ASSETS = new Set(['archive-filter.js', 'client-directory-scan.js', 'client-local-upload.js', 'client-archive-history.js', 'usage-panel.js', 'progress-map-ui.js', 'progress-map-ui.css']);
 
 function publicAssetVersion(assetName) {
   if (!VERSIONED_PUBLIC_ASSETS.has(assetName)) return '';
@@ -3304,7 +3322,7 @@ const server = http.createServer(async (req, res) => {
     rateLimitMap.set(rlKey, hits);
     // [P3-T2] scope 拦截：write/admin 才能写，admin 才能删/管理 token
     const isWrite = method === 'POST' || method === 'PUT' || method === 'DELETE';
-    const isAdminOnly = pathname.startsWith('/api/tokens') || pathname.startsWith('/api/audit') || pathname.startsWith('/api/health/vectors') || pathname === '/api/sync/git' || pathname === '/api/maintenance/low-value-scan' || pathname === '/api/maintenance/freshness-scan' || pathname === '/api/maintenance/archive-queue' || pathname.startsWith('/api/archive/proposals') && method === 'DELETE';
+    const isAdminOnly = pathname.startsWith('/api/tokens') || pathname.startsWith('/api/audit') || pathname.startsWith('/api/health/vectors') || pathname === '/api/sync/git' || pathname === '/api/maintenance/low-value-scan' || pathname === '/api/maintenance/freshness-scan' || pathname === '/api/maintenance/archive-queue' || (pathname === '/api/progress-map/backfill' && method === 'POST') || pathname.startsWith('/api/archive/proposals') && method === 'DELETE';
     if (isWrite && !['write', 'admin'].includes(authInfo.scope)) {
       store.writeAudit({ tokenId: authInfo.id, tokenName: authInfo.name, action: 'forbidden_write', ip: req.socket.remoteAddress, detail: pathname });
       return sendJson(res, 403, { error: 'Forbidden: write scope required' });
@@ -3893,6 +3911,341 @@ const server = http.createServer(async (req, res) => {
   const tLoad0 = Date.now();
   const data = loadRequestBurstData(method);
   const loadDataMs = Date.now() - tLoad0;
+  // ── Progress Map REST APIs（阶段 2）──
+  if (pathname === '/api/progress-map' && method === 'GET') {
+    try {
+      const payload = buildProgressMapPayload(data, query, req, query.includeMarkdown === '1');
+      return sendJson(res, 200, payload);
+    } catch (error) {
+      return sendJson(res, error.statusCode || 400, { error: error.message || '读取进程地图失败' });
+    }
+  }
+  if (pathname === '/api/progress-map/export' && method === 'GET') {
+    try {
+      const payload = buildProgressMapPayload(data, query, req, true);
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="PROGRESS_MAP.md"');
+      res.setHeader('Cache-Control', 'no-store, max-age=0');
+      return res.end(payload.markdown || '');
+    } catch (error) {
+      return sendJson(res, error.statusCode || 400, { error: error.message || '导出进程地图失败' });
+    }
+  }
+  if (pathname === '/api/progress-map/refresh' && method === 'POST') {
+    try {
+      const body = await parseJsonBody(req);
+      const date = body.date ? String(body.date) : progressMap.todayInTimeZone(PROGRESS_MAP_TIMEZONE);
+      if (!progressMap.isValidDate(date)) return sendJson(res, 400, { error: 'date must be YYYY-MM-DD' });
+      const projectId = body.projectId ? resolveProjectId(data, body.projectId) : null;
+      const result = await runProgressMapForDate(date, {
+        projectId,
+        force: body.force === true,
+        trigger: 'manual',
+        usageSource: 'progress_map_manual',
+        tokenInfo: authInfo,
+        ip: req.socket.remoteAddress
+      });
+      store.writeAudit({
+        tokenId: authInfo?.id,
+        tokenName: authInfo?.name,
+        action: 'progress_map_refresh',
+        ip: req.socket.remoteAddress,
+        detail: JSON.stringify({ date, projectId, force: body.force === true, results: result.results.map(item => ({ projectId: item.projectId, status: item.status })) })
+      });
+      return sendJson(res, 200, { success: true, ...result });
+    } catch (error) {
+      return sendJson(res, error.statusCode || 400, { error: error.message || '刷新日进展失败' });
+    }
+  }
+  if (pathname === '/api/progress-map/backfill' && method === 'POST') {
+    if (authInfo.scope !== 'admin') return sendJson(res, 403, { error: 'Forbidden: admin scope required' });
+    try {
+      const body = await parseJsonBody(req);
+      const today = progressMap.todayInTimeZone(PROGRESS_MAP_TIMEZONE);
+      const to = body.to ? String(body.to) : today;
+      const from = body.from ? String(body.from) : progressMap.addDays(to, -29);
+      if (!progressMap.isValidDate(from) || !progressMap.isValidDate(to)) return sendJson(res, 400, { error: 'from/to must be YYYY-MM-DD' });
+      if (from > to) return sendJson(res, 400, { error: 'from must be <= to' });
+      if (progressMap.diffDays(from, to) + 1 > progressMap.MAX_RANGE_DAYS) return sendJson(res, 400, { error: `date range exceeds ${progressMap.MAX_RANGE_DAYS} days` });
+      const requestedProjects = Array.isArray(body.projectIds) && body.projectIds.length
+        ? body.projectIds.map(value => resolveProjectId(data, value))
+        : activeProjects(data).map(project => project.id);
+      const projects = activeProjects(data).filter(project => requestedProjects.includes(project.id));
+      if (!projects.length) return sendJson(res, 400, { error: '没有可回填的活跃项目' });
+      const bounds = progressMap.rangeBounds(from, to, PROGRESS_MAP_TIMEZONE);
+      const notesByProject = {};
+      for (const project of projects) {
+        notesByProject[project.id] = store.listNotesForProjectInRange(project.id, bounds);
+      }
+      const estimate = progressMap.estimateBackfill({ projects, notesByProject, from, to, timeZone: PROGRESS_MAP_TIMEZONE });
+      const dryRun = body.dryRun !== false;
+      if (dryRun) {
+        store.writeAudit({
+          tokenId: authInfo?.id,
+          tokenName: authInfo?.name,
+          action: 'progress_map_backfill',
+          ip: req.socket.remoteAddress,
+          detail: JSON.stringify({ dryRun: true, from, to, estimate })
+        });
+        return sendJson(res, 200, { success: true, dryRun: true, from, to, estimate });
+      }
+      const maxCallsPerDay = Math.min(PROGRESS_MAP_DAILY_LLM_CAP, Math.max(1, Number(body.maxCallsPerDay) || PROGRESS_MAP_DAILY_LLM_CAP));
+      const jobs = [];
+      for (const project of projects) {
+        for (const chunk of splitProgressDateRange(from, to, 31)) {
+          const job = store.enqueueJob('progress-map-backfill', {
+            projectId: project.id,
+            from: chunk.from,
+            to: chunk.to,
+            timeZone: PROGRESS_MAP_TIMEZONE,
+            maxCallsPerDay
+          }, { dedupeKey: `progress-map-backfill:${project.id}:${chunk.from}:${chunk.to}` });
+          jobs.push({ projectId: project.id, from: chunk.from, to: chunk.to, ...job });
+        }
+      }
+      store.writeAudit({
+        tokenId: authInfo?.id,
+        tokenName: authInfo?.name,
+        action: 'progress_map_backfill',
+        ip: req.socket.remoteAddress,
+        detail: JSON.stringify({ dryRun: false, from, to, jobs: jobs.map(job => job.id), estimate })
+      });
+      return sendJson(res, 202, { success: true, dryRun: false, from, to, jobs, estimate });
+    } catch (error) {
+      return sendJson(res, error.statusCode || 400, { error: error.message || '启动历史回填失败' });
+    }
+  }
+  {
+    const backfillMatch = pathname.match(/^\/api\/progress-map\/backfill\/([^/]+)$/);
+    if (backfillMatch && method === 'GET') {
+      const job = store.getJob(decodeURIComponent(backfillMatch[1]));
+      if (!job) return sendJson(res, 404, { error: 'Backfill job not found' });
+      const payload = job.payload || {};
+      let progress = null;
+      if (payload.projectId && payload.from && payload.to) {
+        const total = progressMap.diffDays(payload.from, payload.to) + 1;
+        const done = store.countDailyProgressInRange(payload.projectId, payload.from, payload.to);
+        progress = { done, total };
+      }
+      return sendJson(res, 200, { ...job, progress });
+    }
+  }
+  {
+    const dailyMatch = pathname.match(/^\/api\/progress-map\/daily\/([^/]+)\/(\d{4}-\d{2}-\d{2})$/);
+    if (dailyMatch && method === 'PUT') {
+      try {
+        const projectId = resolveProjectId(data, decodeURIComponent(dailyMatch[1]));
+        const date = dailyMatch[2];
+        if (!progressMap.isValidDate(date)) return sendJson(res, 400, { error: 'date must be YYYY-MM-DD' });
+        const body = await parseJsonBody(req);
+        const editedSummary = String(body.editedSummary === undefined ? body.edited_summary : body.editedSummary || '');
+        if (editedSummary.length > 2000) return sendJson(res, 400, { error: 'editedSummary must be <= 2000 characters' });
+        const existing = store.getDailyProgress(projectId, date);
+        if (body.expectedUpdatedAt && existing && existing.updatedAt !== body.expectedUpdatedAt) {
+          return sendJson(res, 409, { error: 'Daily progress changed since it was loaded', current: existing });
+        }
+        const item = store.saveEditedDailyProgress({
+          projectId,
+          date,
+          editedSummary,
+          isLocked: body.isLocked !== false && body.is_locked !== false,
+          editedBy: authInfo?.id || authInfo?.name || 'manual'
+        });
+        store.writeAudit({
+          tokenId: authInfo?.id,
+          tokenName: authInfo?.name,
+          action: 'progress_daily_edit',
+          resourceId: `${projectId}:${date}`,
+          ip: req.socket.remoteAddress,
+          detail: JSON.stringify({ projectId, date, isLocked: item.isLocked, length: editedSummary.length })
+        });
+        return sendJson(res, 200, { success: true, item });
+      } catch (error) {
+        return sendJson(res, error.statusCode || 400, { error: error.message || '编辑日进展失败' });
+      }
+    }
+  }
+  {
+    const unlockMatch = pathname.match(/^\/api\/progress-map\/daily\/([^/]+)\/(\d{4}-\d{2}-\d{2})\/lock$/);
+    if (unlockMatch && method === 'DELETE') {
+      try {
+        const projectId = resolveProjectId(data, decodeURIComponent(unlockMatch[1]));
+        const date = unlockMatch[2];
+        const changes = store.unlockDailyProgress(projectId, date);
+        store.writeAudit({
+          tokenId: authInfo?.id,
+          tokenName: authInfo?.name,
+          action: 'progress_daily_unlock',
+          resourceId: `${projectId}:${date}`,
+          ip: req.socket.remoteAddress,
+          detail: JSON.stringify({ projectId, date, changes })
+        });
+        return sendJson(res, 200, { success: true, isLocked: false, changes });
+      } catch (error) {
+        return sendJson(res, error.statusCode || 400, { error: error.message || '解锁日进展失败' });
+      }
+    }
+  }
+  if (pathname === '/api/progress-map/plans/reorder' && method === 'POST') {
+    try {
+      const body = await parseJsonBody(req);
+      const projectId = resolveProjectId(data, body.projectId || body.project_id);
+      const orderedIds = Array.isArray(body.orderedIds) ? body.orderedIds.map(String).filter(Boolean) : [];
+      if (!orderedIds.length) return sendJson(res, 400, { error: 'orderedIds is required' });
+      const changes = store.reorderPlanItems(projectId, orderedIds);
+      store.writeAudit({
+        tokenId: authInfo?.id,
+        tokenName: authInfo?.name,
+        action: 'progress_plan_reorder',
+        ip: req.socket.remoteAddress,
+        detail: JSON.stringify({ projectId, count: orderedIds.length, changes })
+      });
+      return sendJson(res, 200, { success: true, changes });
+    } catch (error) {
+      return sendJson(res, error.statusCode || 400, { error: error.message || '调整计划排序失败' });
+    }
+  }
+  if (pathname === '/api/progress-map/plans' && method === 'GET') {
+    try {
+      const projectId = query.project ? resolveCompatProjectId(data, query.project, '/api/progress-map/plans', req) : null;
+      const projectIds = projectId ? [projectId] : activeProjects(data).map(project => project.id);
+      const items = store.listPlanItemsForProjects(projectIds, query.status);
+      return sendJson(res, 200, { items, projectId });
+    } catch (error) {
+      return sendJson(res, error.statusCode || 400, { error: error.message || '读取计划项失败' });
+    }
+  }
+  if (pathname === '/api/progress-map/plans' && method === 'POST') {
+    try {
+      const body = await parseJsonBody(req);
+      const projectId = resolveProjectId(data, body.projectId || body.project_id);
+      const title = String(body.title || '').trim();
+      if (!title) return sendJson(res, 400, { error: 'title is required' });
+      if (title.length > 200) return sendJson(res, 400, { error: 'title must be <= 200 characters' });
+      const item = store.createPlanItem({
+        projectId,
+        title,
+        status: body.status,
+        progressNote: body.progressNote !== undefined ? body.progressNote : body.progress_note,
+        remainingGaps: body.remainingGaps !== undefined ? body.remainingGaps : body.remaining_gaps,
+        priority: body.priority,
+        sortOrder: body.sortOrder !== undefined ? body.sortOrder : body.sort_order,
+        targetDate: body.targetDate !== undefined ? body.targetDate : body.target_date
+      });
+      store.writeAudit({
+        tokenId: authInfo?.id,
+        tokenName: authInfo?.name,
+        action: 'progress_plan_create',
+        resourceId: item.id,
+        ip: req.socket.remoteAddress,
+        detail: JSON.stringify({ projectId, title: item.title, status: item.status })
+      });
+      return sendJson(res, 201, { success: true, item });
+    } catch (error) {
+      return sendJson(res, error.statusCode || 400, { error: error.message || '创建计划项失败' });
+    }
+  }
+  {
+    const planMatch = pathname.match(/^\/api\/progress-map\/plans\/([^/]+)$/);
+    if (planMatch && method === 'PUT') {
+      try {
+        const id = decodeURIComponent(planMatch[1]);
+        const existing = store.getPlanItem(id);
+        if (!existing) return sendJson(res, 404, { error: 'Plan item not found' });
+        const body = await parseJsonBody(req);
+        const item = store.updatePlanItem(id, {
+          title: body.title,
+          status: body.status,
+          progressNote: body.progressNote !== undefined ? body.progressNote : body.progress_note,
+          remainingGaps: body.remainingGaps !== undefined ? body.remainingGaps : body.remaining_gaps,
+          priority: body.priority,
+          sortOrder: body.sortOrder !== undefined ? body.sortOrder : body.sort_order,
+          targetDate: body.targetDate !== undefined ? body.targetDate : body.target_date
+        });
+        store.writeAudit({
+          tokenId: authInfo?.id,
+          tokenName: authInfo?.name,
+          action: 'progress_plan_update',
+          resourceId: id,
+          ip: req.socket.remoteAddress,
+          detail: JSON.stringify({ projectId: item.projectId, oldStatus: existing.status, newStatus: item.status })
+        });
+        return sendJson(res, 200, { success: true, item });
+      } catch (error) {
+        return sendJson(res, error.statusCode || 400, { error: error.message || '更新计划项失败' });
+      }
+    }
+    if (planMatch && method === 'DELETE') {
+      try {
+        const id = decodeURIComponent(planMatch[1]);
+        const existing = store.getPlanItem(id);
+        if (!existing) return sendJson(res, 404, { error: 'Plan item not found' });
+        const changes = store.deletePlanItem(id);
+        store.writeAudit({
+          tokenId: authInfo?.id,
+          tokenName: authInfo?.name,
+          action: 'progress_plan_delete',
+          resourceId: id,
+          ip: req.socket.remoteAddress,
+          detail: JSON.stringify({ projectId: existing.projectId, title: existing.title, changes })
+        });
+        return sendJson(res, 200, { success: true, changes });
+      } catch (error) {
+        return sendJson(res, error.statusCode || 400, { error: error.message || '删除计划项失败' });
+      }
+    }
+  }
+  if (pathname === '/api/progress-map/suggestions' && method === 'GET') {
+    try {
+      const projectId = query.project ? resolveCompatProjectId(data, query.project, '/api/progress-map/suggestions', req) : null;
+      const items = store.listPlanSuggestions({ projectId, status: query.status || 'pending' });
+      return sendJson(res, 200, { items, projectId });
+    } catch (error) {
+      return sendJson(res, error.statusCode || 400, { error: error.message || '读取计划建议失败' });
+    }
+  }
+  {
+    const applyMatch = pathname.match(/^\/api\/progress-map\/suggestions\/([^/]+)\/apply$/);
+    if (applyMatch && method === 'POST') {
+      try {
+        const result = store.applyPlanSuggestion(decodeURIComponent(applyMatch[1]), {
+          tokenId: authInfo?.id,
+          tokenName: authInfo?.name
+        });
+        if (!result) return sendJson(res, 404, { error: 'Pending suggestion not found' });
+        store.writeAudit({
+          tokenId: authInfo?.id,
+          tokenName: authInfo?.name,
+          action: 'progress_plan_suggestion_apply',
+          resourceId: result.suggestion.id,
+          ip: req.socket.remoteAddress,
+          detail: JSON.stringify({ planItemId: result.item.id, status: result.item.status })
+        });
+        return sendJson(res, 200, { success: true, ...result });
+      } catch (error) {
+        return sendJson(res, error.statusCode || 400, { error: error.message || '采纳建议失败' });
+      }
+    }
+    const dismissMatch = pathname.match(/^\/api\/progress-map\/suggestions\/([^/]+)\/dismiss$/);
+    if (dismissMatch && method === 'POST') {
+      try {
+        const changes = store.dismissPlanSuggestion(decodeURIComponent(dismissMatch[1]));
+        if (!changes) return sendJson(res, 404, { error: 'Pending suggestion not found' });
+        store.writeAudit({
+          tokenId: authInfo?.id,
+          tokenName: authInfo?.name,
+          action: 'progress_plan_suggestion_dismiss',
+          resourceId: decodeURIComponent(dismissMatch[1]),
+          ip: req.socket.remoteAddress,
+          detail: JSON.stringify({ changes })
+        });
+        return sendJson(res, 200, { success: true, changes });
+      } catch (error) {
+        return sendJson(res, error.statusCode || 400, { error: error.message || '忽略建议失败' });
+      }
+    }
+  }
   if (pathname === '/api/system/overview' && method === 'GET') {
     try {
       const projectId = query.project ? resolveCompatProjectId(data, query.project, '/api/system/overview', req) : undefined;
@@ -5243,6 +5596,172 @@ const server = http.createServer(async (req, res) => {
   serveStatic(req, res, pathname);
 });
 
+// ── Progress Map 聚合与执行 ──
+function resolveProgressProject(data, hint) {
+  const requested = String(hint || '').trim();
+  if (!requested) {
+    const error = new Error('project is required');
+    error.statusCode = 400;
+    throw error;
+  }
+  const match = resolveProject(data, requested);
+  if (match?.ambiguous) {
+    const error = new Error(`项目标识 "${requested}" 匹配到多个项目：${match.candidates.map(project => `${project.name || project.id} (${project.id})`).join('、')}`);
+    error.statusCode = 409;
+    throw error;
+  }
+  if (!match) {
+    const error = new Error(`项目不存在：${requested}`);
+    error.statusCode = 404;
+    throw error;
+  }
+  return match;
+}
+
+function buildProgressMapPayload(data, query, req, includeMarkdown) {
+  const requested = String(query.project || '').trim();
+  const projects = requested
+    ? [resolveProgressProject(data, requested)]
+    : activeProjects(data);
+  const range = progressMap.resolveRange({
+    from: query.from,
+    to: query.to,
+    days: query.days,
+    cursor: query.cursor,
+    timeZone: PROGRESS_MAP_TIMEZONE
+  });
+  const projectIds = projects.map(project => project.id);
+  const dailyRows = store.listDailyProgress({ projectIds, from: range.from, to: range.to });
+  const planItems = store.listPlanItemsForProjects(projectIds);
+  const suggestions = projectIds.length ? store.listPlanSuggestions({ projectIds, status: 'pending' }) : [];
+  const model = progressMap.buildProgressMapModel({
+    projects,
+    dailyRows,
+    planItems,
+    suggestions,
+    range,
+    timeZone: PROGRESS_MAP_TIMEZONE,
+    includeEmpty: query.includeEmpty === '1' || query.include_empty === '1'
+  });
+  const hasMore = store.hasDailyProgressBefore(projectIds, range.from);
+  return {
+    ...model,
+    hasMore,
+    nextCursor: hasMore ? range.from : null,
+    markdown: includeMarkdown ? model.markdown : undefined
+  };
+}
+
+function splitProgressDateRange(from, to, maxDays = 31) {
+  const chunks = [];
+  let start = from;
+  while (start <= to) {
+    let end = progressMap.addDays(start, Math.max(1, maxDays) - 1);
+    if (end > to) end = to;
+    chunks.push({ from: start, to: end });
+    start = progressMap.addDays(end, 1);
+  }
+  return chunks;
+}
+
+async function runProgressMapForDate(date, options = {}) {
+  const data = loadData();
+  const timeZone = PROGRESS_MAP_TIMEZONE;
+  const allProjects = activeProjects(data);
+  let projects = allProjects;
+  if (options.projectId) {
+    const match = allProjects.find(project => project.id === options.projectId);
+    if (!match) {
+      const error = new Error(`项目不存在：${options.projectId}`);
+      error.statusCode = 404;
+      throw error;
+    }
+    projects = [match];
+  }
+  projects = projects.slice(0, PROGRESS_MAP_MAX_PROJECTS);
+  const dayStart = progressMap.dayBounds(date, timeZone).startIso;
+  const usageSource = options.usageSource || 'progress_map_manual';
+  const results = [];
+  let calls = 0;
+  for (const project of projects) {
+    if (options.maxCallsPerDay && calls >= options.maxCallsPerDay) {
+      results.push({ projectId: project.id, status: 'run_cap_reached' });
+      break;
+    }
+    const globalCalls = store.countUsageEvents({ sourcePrefix: 'progress_map_', since: dayStart });
+    if (globalCalls >= PROGRESS_MAP_DAILY_LLM_CAP) {
+      results.push({ projectId: project.id, status: 'global_quota_exceeded' });
+      break;
+    }
+    if (usageSource === 'progress_map_daily') {
+      const projectCalls = store.countUsageEvents({ source: 'progress_map_daily', projectId: project.id, since: dayStart });
+      if (projectCalls >= PROGRESS_MAP_PROJECT_DAILY_CAP) {
+        results.push({ projectId: project.id, status: 'project_quota_exceeded' });
+        continue;
+      }
+    }
+    if (usageSource === 'progress_map_manual') {
+      const projectCalls = store.countUsageEvents({ source: 'progress_map_manual', projectId: project.id, since: dayStart });
+      if (projectCalls >= PROGRESS_MAP_MANUAL_PROJECT_DAILY_CAP) {
+        results.push({ projectId: project.id, status: 'project_manual_quota_exceeded' });
+        continue;
+      }
+    }
+    try {
+      const planItems = store.listPlanItems(project.id);
+      const result = await progressMap.generateDailyProgress({
+        store,
+        callModel: (messages, modelOptions) => callConfiguredModel(loadData(), null, messages, modelOptions),
+        project,
+        date,
+        timeZone,
+        force: options.force === true,
+        usageSource,
+        maxInputChars: PROGRESS_MAP_INPUT_CHARS,
+        maxSummaryChars: PROGRESS_MAP_SUMMARY_MAX_CHARS,
+        timeoutMs: 30000,
+        planItems
+      });
+      results.push(result);
+      if (result.status === 'generated' || result.status === 'error') calls += 1;
+    } catch (error) {
+      results.push({ projectId: project.id, date, status: 'error', error: error.message });
+      calls += 1;
+    }
+  }
+  return { date, timezone: timeZone, results };
+}
+
+let progressMapDoneDate = '';
+async function maybeRunDailyProgressMap() {
+  if (!PROGRESS_MAP_ENABLED) return;
+  const clock = progressMap.localClock(new Date(), PROGRESS_MAP_TIMEZONE);
+  if (progressMapDoneDate === clock.date) return;
+  if (clock.hour < PROGRESS_MAP_HOUR || (clock.hour === PROGRESS_MAP_HOUR && clock.minute < PROGRESS_MAP_MINUTE)) return;
+  progressMapDoneDate = clock.date;
+  try {
+    const result = await runProgressMapForDate(clock.date, {
+      trigger: 'daily',
+      usageSource: 'progress_map_daily'
+    });
+    const detail = {
+      date: clock.date,
+      timezone: PROGRESS_MAP_TIMEZONE,
+      generated: result.results.filter(item => item.status === 'generated').length,
+      unchanged: result.results.filter(item => item.status === 'unchanged').length,
+      locked: result.results.filter(item => item.status === 'locked').length,
+      empty: result.results.filter(item => item.status === 'empty').length,
+      errors: result.results.filter(item => item.status === 'error').length,
+      quota: result.results.filter(item => String(item.status).includes('quota')).length
+    };
+    store.writeAudit({ tokenId: null, tokenName: 'system', action: 'progress_map_daily_run', ip: '127.0.0.1', detail: JSON.stringify(detail) });
+    console.log(`[AI Vault] progress map daily run done: ${JSON.stringify(detail)}`);
+  } catch (error) {
+    console.warn('[AI Vault] progress map daily run failed:', error.message);
+    store.writeAudit({ tokenId: null, tokenName: 'system', action: 'progress_map_daily_run', ip: '127.0.0.1', detail: JSON.stringify({ error: error.message }) });
+  }
+}
+
 async function maybeRunDailySync() {
   const data = loadData();
   if (!data.syncSettings?.enabled) return;
@@ -5529,6 +6048,45 @@ JOB_HANDLERS.set('entity-extract', async (payload) => {
   return { entities: names.length };
 });
 
+// Progress Map 历史回填：按项目串行逐日生成，单 job 有调用上限，超出后自然结束，次日可重跑。
+JOB_HANDLERS.set('progress-map-backfill', async (payload, job) => {
+  const projectId = String(payload?.projectId || '').trim();
+  const from = String(payload?.from || '').trim();
+  const to = String(payload?.to || '').trim();
+  if (!projectId || !progressMap.isValidDate(from) || !progressMap.isValidDate(to)) {
+    throw new Error('progress-map-backfill: missing projectId/from/to');
+  }
+  const maxCallsPerDay = Math.max(1, Math.min(PROGRESS_MAP_DAILY_LLM_CAP, Number(payload?.maxCallsPerDay) || PROGRESS_MAP_DAILY_LLM_CAP));
+  const dates = progressMap.dateList(from, to);
+  let calls = 0;
+  let generated = 0;
+  for (const date of dates) {
+    if (calls >= maxCallsPerDay) break;
+    // Keep the jobs.locked_at fresh; a 31-day chunk can exceed the 10-minute stale-job timeout.
+    if (job && job.id) store.getDb().prepare("UPDATE jobs SET locked_at=datetime('now') WHERE id=? AND status='running'").run(job.id);
+    const result = await runProgressMapForDate(date, {
+      projectId,
+      trigger: 'backfill',
+      usageSource: 'progress_map_backfill',
+      maxCallsPerDay: maxCallsPerDay - calls
+    });
+    const generatedThisDay = result.results.filter(item => item.status === 'generated').length;
+    const attemptedThisDay = result.results.filter(item => item.status === 'generated' || item.status === 'error').length;
+    generated += generatedThisDay;
+    calls += attemptedThisDay;
+    if (result.results.some(item => item.status === 'global_quota_exceeded' || item.status === 'run_cap_reached')) break;
+    if (attemptedThisDay) await new Promise(resolve => setTimeout(resolve, 1500));
+  }
+  store.writeAudit({
+    tokenId: null,
+    tokenName: 'system',
+    action: 'progress_map_backfill_job',
+    ip: '127.0.0.1',
+    detail: JSON.stringify({ projectId, from, to, calls, generated, dates: dates.length })
+  });
+  return { projectId, from, to, calls, generated, dates: dates.length };
+});
+
 ensureSessionInbox();
 // [T9-followup] 服务先监听；SQLite 向量在后台分批反序列化并让出事件循环，避免大库冷启动阻断 /api/notes。
 async function initializeVectorStore() {
@@ -5655,6 +6213,11 @@ async function maybeRunDailyMaintenanceScans() {
 setInterval(() => { maybeRunDailyMaintenanceScans().catch(() => {}); }, 10 * 60 * 1000).unref();
 // [ASYNC-BOOT] 启动解耦：延后 15 秒并在异步宏任务中执行，绝不阻塞启动阶段的事件循环与端口探活
 setTimeout(() => { maybeRunDailyMaintenanceScans().catch(() => {}); }, 15000).unref();
+// Progress Map：10 分钟轮询 + 启动 20 秒后补跑；当天 04:30（配置时区）后只执行一次
+if (PROGRESS_MAP_ENABLED) {
+  setInterval(() => { maybeRunDailyProgressMap().catch(() => {}); }, 10 * 60 * 1000).unref();
+  setTimeout(() => { maybeRunDailyProgressMap().catch(() => {}); }, 20000).unref();
+}
 
 module.exports = {
   chunkNote,

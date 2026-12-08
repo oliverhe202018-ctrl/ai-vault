@@ -200,6 +200,18 @@ npm run sync            # CLI 入口
 
 相关环境变量（见 `.env.example`）：`AI_VAULT_DAILY_SCAN_HOUR`、`AI_VAULT_ALERT_MAX_DAILY_NOTES`、`AI_VAULT_ALERT_DUP_TITLE_RATIO`、`AI_VAULT_ALERT_PENDING_BACKLOG`。
 
+## 全局项目进程地图（Progress Map）
+
+服务内置按 `project_id + date` 聚合的进程地图：每日 04:30（`AI_VAULT_TIMEZONE`，默认 `Asia/Shanghai`）自动提炼当日归档活动为 1–3 句摘要，并支持人工编辑锁定、后续计划项五态（待启动/进行中/部分完成/阻塞/已完成）、`remaining_gaps` 维护与 `PROGRESS_MAP.md` 导出。
+
+- 读取：`GET /api/progress-map?days=7|14|30|90`；导出：`GET /api/progress-map/export`
+- 刷新：`POST /api/progress-map/refresh`；回填：`POST /api/progress-map/backfill`（admin，默认 dry-run，按 31 天分块入 jobs）
+- 写入：`PUT /api/progress-map/daily/:projectId/:date`、`DELETE .../lock`、计划项 CRUD、建议 apply/dismiss
+- MCP：`get_progress_map`、`list_plan_items`（只读）；`upsert_plan_item`、`update_daily_progress`（write scope）；`AI_VAULT_MCP_READONLY=1` 可隐藏并拒绝写工具
+- 配额：全局 100 次/日、定时单项目 1 次/日、手动单项目 3 次/日；`is_locked=1` 的日摘要不会被定时任务覆盖
+
+完整设计与接口契约见 [`docs/progress-map-design.md`](docs/progress-map-design.md)。
+
 存量库升级到本版本后执行一次 hash 回填（**必须先重启服务到新代码**，否则旧进程的内存快照回写会把 hash 冲回空）：
 
 ```bash

@@ -482,6 +482,77 @@ function migrateSchema(conn = getDb()) {
   // [FIX] 使用 execWithRetry 包裹 backfillChunksProject，防止 SQLITE_BUSY 导致启动崩溃
   execWithRetry(() => backfillChunksProject.immediate(), 'backfillChunksProject');
   }
+  // ── Progress Map：三张纯增量表 + 查询索引（不改存量表结构） ──
+  execWithRetry(`
+    CREATE TABLE IF NOT EXISTS project_daily_progress (
+      id                 TEXT PRIMARY KEY,
+      project_id         TEXT NOT NULL,
+      date               TEXT NOT NULL
+                         CHECK (date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'),
+      auto_summary       TEXT,
+      edited_summary     TEXT,
+      is_locked          INTEGER NOT NULL DEFAULT 0 CHECK (is_locked IN (0, 1)),
+      source_note_ids    TEXT NOT NULL DEFAULT '[]',
+      source_fingerprint TEXT,
+      source_count       INTEGER NOT NULL DEFAULT 0,
+      status             TEXT NOT NULL DEFAULT 'ok'
+                         CHECK (status IN ('ok', 'empty', 'error')),
+      model              TEXT,
+      generated_at       TEXT,
+      edited_at          TEXT,
+      edited_by          TEXT,
+      error              TEXT,
+      updated_at         TEXT NOT NULL,
+      FOREIGN KEY (project_id) REFERENCES projects(id)
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_progress_daily_project_date
+      ON project_daily_progress(project_id, date);
+    CREATE INDEX IF NOT EXISTS idx_progress_daily_date
+      ON project_daily_progress(date DESC);
+
+    CREATE TABLE IF NOT EXISTS project_plan_items (
+      id             TEXT PRIMARY KEY,
+      project_id     TEXT NOT NULL,
+      title          TEXT NOT NULL,
+      status         TEXT NOT NULL DEFAULT 'planned'
+                     CHECK (status IN ('planned', 'in_progress', 'partial', 'blocked', 'done')),
+      progress_note  TEXT,
+      remaining_gaps TEXT,
+      priority       INTEGER NOT NULL DEFAULT 3,
+      sort_order     INTEGER NOT NULL DEFAULT 0,
+      target_date    TEXT,
+      completed_at   TEXT,
+      source         TEXT NOT NULL DEFAULT 'manual'
+                     CHECK (source IN ('manual', 'suggested')),
+      created_at     TEXT NOT NULL,
+      updated_at     TEXT NOT NULL,
+      FOREIGN KEY (project_id) REFERENCES projects(id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_progress_plan_project_status
+      ON project_plan_items(project_id, status, sort_order);
+    CREATE INDEX IF NOT EXISTS idx_progress_plan_project_sort
+      ON project_plan_items(project_id, sort_order, created_at);
+
+    CREATE TABLE IF NOT EXISTS project_plan_suggestions (
+      id                TEXT PRIMARY KEY,
+      project_id        TEXT NOT NULL,
+      plan_item_id      TEXT NOT NULL,
+      suggested_status  TEXT NOT NULL
+                        CHECK (suggested_status IN ('planned', 'in_progress', 'partial', 'blocked', 'done')),
+      reason            TEXT,
+      evidence_note_ids TEXT NOT NULL DEFAULT '[]',
+      created_at        TEXT NOT NULL,
+      applied_at        TEXT,
+      dismissed_at      TEXT,
+      FOREIGN KEY (project_id) REFERENCES projects(id),
+      FOREIGN KEY (plan_item_id) REFERENCES project_plan_items(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_progress_suggestion_pending
+      ON project_plan_suggestions(project_id, plan_item_id, created_at DESC);
+
+    CREATE INDEX IF NOT EXISTS idx_notes_project_created
+      ON notes(project_id, created_at);
+  `, 'progress_map_tables');
   execWithRetry(`
     CREATE TRIGGER IF NOT EXISTS trg_chunks_project_insert
     BEFORE INSERT ON chunks
@@ -2849,6 +2920,493 @@ function saveProjectDigestNote(note) {
     });
 }
 
+// ── Progress Map：项目每日推进 + 后续计划 + 状态建议 ──
+// 约束：只做单条 INSERT / UPSERT / 带 WHERE 的 UPDATE；绝不调用 saveData()，绝不无 WHERE 删除。
+const PLAN_STATUSES = ['planned', 'in_progress', 'partial', 'blocked', 'done'];
+const DAILY_PROGRESS_STATUSES = ['ok', 'empty', 'error'];
+
+function isDateKey(value) {
+  const text = String(value || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(text)) return false;
+  const [year, month, day] = text.split('-').map(Number);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const check = new Date(Date.UTC(year, month - 1, day));
+  return check.getUTCFullYear() === year && check.getUTCMonth() === month - 1 && check.getUTCDate() === day;
+}
+
+function normalizePlanStatus(value, fallback = 'planned') {
+  const status = String(value || fallback).trim();
+  if (!PLAN_STATUSES.includes(status)) {
+    const error = new Error(`Invalid plan status: ${status}. Allowed: ${PLAN_STATUSES.join(', ')}`);
+    error.statusCode = 400;
+    throw error;
+  }
+  return status;
+}
+
+function normalizePriority(value) {
+  const priority = Number(value === undefined || value === null || value === '' ? 3 : value);
+  if (!Number.isInteger(priority) || priority < 1 || priority > 5) {
+    const error = new Error('priority must be an integer between 1 and 5');
+    error.statusCode = 400;
+    throw error;
+  }
+  return priority;
+}
+
+function progressDailyId(projectId, date) {
+  return 'pdp-' + crypto.createHash('sha256').update(`${projectId}|${date}`).digest('hex').slice(0, 16);
+}
+
+function rowToDailyProgress(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    projectId: row.project_id,
+    date: row.date,
+    autoSummary: row.auto_summary || '',
+    editedSummary: row.edited_summary || '',
+    isLocked: row.is_locked === 1,
+    sourceNoteIds: parseJson(row.source_note_ids, []),
+    sourceFingerprint: row.source_fingerprint || null,
+    sourceCount: Number(row.source_count || 0),
+    status: row.status || 'ok',
+    model: row.model || null,
+    generatedAt: row.generated_at || null,
+    editedAt: row.edited_at || null,
+    editedBy: row.edited_by || null,
+    error: row.error || null,
+    updatedAt: row.updated_at
+  };
+}
+
+function rowToPlanItem(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    projectId: row.project_id,
+    title: row.title,
+    status: row.status,
+    progressNote: row.progress_note || '',
+    remainingGaps: row.remaining_gaps || '',
+    priority: Number(row.priority || 3),
+    sortOrder: Number(row.sort_order || 0),
+    targetDate: row.target_date || null,
+    completedAt: row.completed_at || null,
+    source: row.source || 'manual',
+    createdAt: row.created_at,
+    updatedAt: row.updated_at
+  };
+}
+
+function rowToPlanSuggestion(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    projectId: row.project_id,
+    planItemId: row.plan_item_id,
+    suggestedStatus: row.suggested_status,
+    reason: row.reason || '',
+    evidenceNoteIds: parseJson(row.evidence_note_ids, []),
+    createdAt: row.created_at,
+    appliedAt: row.applied_at || null,
+    dismissedAt: row.dismissed_at || null
+  };
+}
+
+function listNotesForProjectInRange(projectId, bounds = {}) {
+  if (!projectId) return [];
+  const startIso = bounds.startIso;
+  const endIso = bounds.endIso;
+  const startDate = bounds.startDate;
+  const endDate = bounds.endDate;
+  const startSpace = bounds.startSpace;
+  const endSpace = bounds.endSpace;
+  if (!startIso || !endIso || !startDate || !endDate || !startSpace || !endSpace) {
+    throw new Error('listNotesForProjectInRange requires startIso/endIso/startDate/endDate/startSpace/endSpace');
+  }
+  return getDb().prepare(`
+    SELECT * FROM notes
+    WHERE project_id = @projectId
+      AND (
+        (created_at >= @startIso AND created_at < @endIso)
+        OR (updated_at >= @startIso AND updated_at < @endIso)
+        OR (created_at >= @startDate AND created_at < @endDate)
+        OR (updated_at >= @startDate AND updated_at < @endDate)
+        OR (created_at >= @startSpace AND created_at < @endSpace)
+        OR (updated_at >= @startSpace AND updated_at < @endSpace)
+        OR created_at NOT LIKE '____-__-__%'
+        OR updated_at NOT LIKE '____-__-__%'
+      )
+  `).all({ projectId, startIso, endIso, startDate, endDate, startSpace, endSpace }).map(rowToNote);
+}
+
+function listDailyProgress({ projectIds = [], from, to } = {}) {
+  const ids = (Array.isArray(projectIds) ? projectIds : []).map(String).filter(Boolean);
+  if (!ids.length) return [];
+  const placeholders = ids.map(() => '?').join(',');
+  const params = [...ids];
+  let where = `project_id IN (${placeholders})`;
+  if (from) { where += ' AND date >= ?'; params.push(String(from)); }
+  if (to) { where += ' AND date <= ?'; params.push(String(to)); }
+  return getDb().prepare(`SELECT * FROM project_daily_progress WHERE ${where} ORDER BY date DESC, project_id`).all(...params).map(rowToDailyProgress);
+}
+
+function getDailyProgress(projectId, date) {
+  return rowToDailyProgress(getDb().prepare('SELECT * FROM project_daily_progress WHERE project_id=? AND date=?').get(projectId, date));
+}
+
+function hasDailyProgressBefore(projectIds = [], date) {
+  const ids = (Array.isArray(projectIds) ? projectIds : []).map(String).filter(Boolean);
+  if (!ids.length || !isDateKey(date)) return false;
+  const placeholders = ids.map(() => '?').join(',');
+  return Boolean(getDb().prepare(`SELECT 1 FROM project_daily_progress WHERE project_id IN (${placeholders}) AND date < ? LIMIT 1`).get(...ids, date));
+}
+
+function countDailyProgressInRange(projectId, from, to) {
+  return getDb().prepare('SELECT COUNT(*) AS c FROM project_daily_progress WHERE project_id=? AND date >= ? AND date <= ?').get(projectId, from, to).c;
+}
+
+function upsertAutoDailyProgress(row = {}) {
+  const projectId = String(row.projectId || '').trim();
+  const date = String(row.date || '').trim();
+  if (!projectId || !isDateKey(date)) {
+    const error = new Error('upsertAutoDailyProgress requires projectId and date (YYYY-MM-DD)');
+    error.statusCode = 400;
+    throw error;
+  }
+  const status = DAILY_PROGRESS_STATUSES.includes(row.status) ? row.status : 'ok';
+  const now = row.updatedAt || new Date().toISOString();
+  const sourceNoteIds = Array.isArray(row.sourceNoteIds) ? row.sourceNoteIds : [];
+  const info = getDb().prepare(`
+    INSERT INTO project_daily_progress
+      (id, project_id, date, auto_summary, edited_summary, is_locked,
+       source_note_ids, source_fingerprint, source_count, status,
+       model, generated_at, updated_at)
+    VALUES
+      (@id, @project_id, @date, @auto_summary, NULL, 0,
+       @source_note_ids, @source_fingerprint, @source_count, @status,
+       @model, @generated_at, @updated_at)
+    ON CONFLICT(project_id, date) DO UPDATE SET
+      auto_summary       = excluded.auto_summary,
+      source_note_ids    = excluded.source_note_ids,
+      source_fingerprint = excluded.source_fingerprint,
+      source_count       = excluded.source_count,
+      status             = excluded.status,
+      model              = excluded.model,
+      generated_at       = excluded.generated_at,
+      error              = NULL,
+      updated_at         = excluded.updated_at
+    WHERE project_daily_progress.is_locked = 0
+  `).run({
+    id: progressDailyId(projectId, date),
+    project_id: projectId,
+    date,
+    auto_summary: String(row.autoSummary || '').slice(0, 4000),
+    source_note_ids: JSON.stringify(sourceNoteIds),
+    source_fingerprint: row.sourceFingerprint || null,
+    source_count: Number(row.sourceCount || 0),
+    status,
+    model: row.model || null,
+    generated_at: row.generatedAt || now,
+    updated_at: now
+  });
+  return { changes: info.changes, item: getDailyProgress(projectId, date) };
+}
+
+function saveEditedDailyProgress({ projectId, date, editedSummary, isLocked = true, editedBy = null } = {}) {
+  const pid = String(projectId || '').trim();
+  const day = String(date || '').trim();
+  if (!pid || !isDateKey(day)) {
+    const error = new Error('saveEditedDailyProgress requires projectId and date (YYYY-MM-DD)');
+    error.statusCode = 400;
+    throw error;
+  }
+  const now = new Date().toISOString();
+  const locked = isLocked === false ? 0 : 1;
+  getDb().prepare(`
+    INSERT INTO project_daily_progress
+      (id, project_id, date, auto_summary, edited_summary, is_locked,
+       source_note_ids, source_count, status, edited_at, edited_by, updated_at)
+    VALUES
+      (@id, @project_id, @date, NULL, @edited_summary, @is_locked,
+       '[]', 0, 'ok', @edited_at, @edited_by, @updated_at)
+    ON CONFLICT(project_id, date) DO UPDATE SET
+      edited_summary = excluded.edited_summary,
+      is_locked      = excluded.is_locked,
+      edited_at      = excluded.edited_at,
+      edited_by      = excluded.edited_by,
+      updated_at     = excluded.updated_at
+  `).run({
+    id: progressDailyId(pid, day),
+    project_id: pid,
+    date: day,
+    edited_summary: String(editedSummary === undefined || editedSummary === null ? '' : editedSummary).slice(0, 4000),
+    is_locked: locked,
+    edited_at: now,
+    edited_by: editedBy || null,
+    updated_at: now
+  });
+  return getDailyProgress(pid, day);
+}
+
+function unlockDailyProgress(projectId, date) {
+  return getDb().prepare('UPDATE project_daily_progress SET is_locked=0, updated_at=? WHERE project_id=? AND date=?')
+    .run(new Date().toISOString(), projectId, date).changes;
+}
+
+function saveDailyProgressError({ projectId, date, error }) {
+  const pid = String(projectId || '').trim();
+  const day = String(date || '').trim();
+  if (!pid || !isDateKey(day)) return { changes: 0, item: null };
+  const now = new Date().toISOString();
+  const info = getDb().prepare(`
+    INSERT INTO project_daily_progress
+      (id, project_id, date, auto_summary, edited_summary, is_locked,
+       source_note_ids, source_count, status, error, updated_at)
+    VALUES
+      (@id, @project_id, @date, NULL, NULL, 0,
+       '[]', 0, 'error', @error, @updated_at)
+    ON CONFLICT(project_id, date) DO UPDATE SET
+      status     = 'error',
+      error      = excluded.error,
+      updated_at = excluded.updated_at
+    WHERE project_daily_progress.is_locked = 0
+  `).run({
+    id: progressDailyId(pid, day),
+    project_id: pid,
+    date: day,
+    error: String(error || 'progress generation failed').slice(0, 800),
+    updated_at: now
+  });
+  return { changes: info.changes, item: getDailyProgress(pid, day) };
+}
+
+function listPlanItemsForProjects(projectIds = [], status) {
+  const ids = (Array.isArray(projectIds) ? projectIds : []).map(String).filter(Boolean);
+  if (!ids.length) return [];
+  const placeholders = ids.map(() => '?').join(',');
+  const params = [...ids];
+  let where = `project_id IN (${placeholders})`;
+  if (status && status !== 'all') { where += ' AND status = ?'; params.push(normalizePlanStatus(status)); }
+  return getDb().prepare(`SELECT * FROM project_plan_items WHERE ${where} ORDER BY project_id, sort_order, datetime(created_at)`).all(...params).map(rowToPlanItem);
+}
+
+function listPlanItems(projectId, status) {
+  return listPlanItemsForProjects(projectId ? [projectId] : [], status);
+}
+
+function getPlanItem(id) {
+  return rowToPlanItem(getDb().prepare('SELECT * FROM project_plan_items WHERE id=?').get(id));
+}
+
+function createPlanItem(item = {}) {
+  const projectId = String(item.projectId || '').trim();
+  const title = String(item.title || '').trim();
+  if (!projectId || !title) {
+    const error = new Error('createPlanItem requires projectId and title');
+    error.statusCode = 400;
+    throw error;
+  }
+  const status = normalizePlanStatus(item.status || 'planned');
+  const now = new Date().toISOString();
+  const targetDate = item.targetDate ? String(item.targetDate).slice(0, 10) : null;
+  if (targetDate && !isDateKey(targetDate)) {
+    const error = new Error('targetDate must be YYYY-MM-DD');
+    error.statusCode = 400;
+    throw error;
+  }
+  const sortOrder = item.sortOrder === undefined || item.sortOrder === null
+    ? Number(getDb().prepare('SELECT COALESCE(MAX(sort_order),0) + 10 AS n FROM project_plan_items WHERE project_id=?').get(projectId).n)
+    : Number(item.sortOrder);
+  const id = item.id || `plan-${crypto.randomUUID()}`;
+  getDb().prepare(`
+    INSERT INTO project_plan_items
+      (id, project_id, title, status, progress_note, remaining_gaps,
+       priority, sort_order, target_date, completed_at, source, created_at, updated_at)
+    VALUES
+      (@id, @project_id, @title, @status, @progress_note, @remaining_gaps,
+       @priority, @sort_order, @target_date, @completed_at, @source, @created_at, @updated_at)
+  `).run({
+    id,
+    project_id: projectId,
+    title: title.slice(0, 200),
+    status,
+    progress_note: item.progressNote == null ? null : String(item.progressNote).slice(0, 2000),
+    remaining_gaps: item.remainingGaps == null ? null : String(item.remainingGaps).slice(0, 4000),
+    priority: normalizePriority(item.priority),
+    sort_order: Number.isFinite(sortOrder) ? sortOrder : 0,
+    target_date: targetDate,
+    completed_at: status === 'done' ? now : null,
+    source: item.source === 'suggested' ? 'suggested' : 'manual',
+    created_at: now,
+    updated_at: now
+  });
+  return getPlanItem(id);
+}
+
+function updatePlanItem(id, patch = {}) {
+  const current = getPlanItem(id);
+  if (!current) return null;
+  const fields = [];
+  const params = { id, updated_at: new Date().toISOString() };
+  if (patch.title !== undefined) {
+    const title = String(patch.title || '').trim();
+    if (!title) { const error = new Error('title cannot be empty'); error.statusCode = 400; throw error; }
+    fields.push('title=@title'); params.title = title.slice(0, 200);
+  }
+  if (patch.status !== undefined) {
+    const status = normalizePlanStatus(patch.status);
+    fields.push('status=@status'); params.status = status;
+    if (status === 'done') {
+      fields.push('completed_at=@completed_at');
+      params.completed_at = patch.completedAt || current.completedAt || new Date().toISOString();
+    } else {
+      fields.push('completed_at=NULL');
+    }
+  }
+  if (patch.progressNote !== undefined) {
+    fields.push('progress_note=@progress_note');
+    params.progress_note = patch.progressNote == null ? null : String(patch.progressNote).slice(0, 2000);
+  }
+  if (patch.remainingGaps !== undefined) {
+    fields.push('remaining_gaps=@remaining_gaps');
+    params.remaining_gaps = patch.remainingGaps == null ? null : String(patch.remainingGaps).slice(0, 4000);
+  }
+  if (patch.priority !== undefined) {
+    fields.push('priority=@priority'); params.priority = normalizePriority(patch.priority);
+  }
+  if (patch.sortOrder !== undefined) {
+    fields.push('sort_order=@sort_order'); params.sort_order = Number(patch.sortOrder) || 0;
+  }
+  if (patch.targetDate !== undefined) {
+    const targetDate = patch.targetDate ? String(patch.targetDate).slice(0, 10) : null;
+    if (targetDate && !isDateKey(targetDate)) {
+      const error = new Error('targetDate must be YYYY-MM-DD');
+      error.statusCode = 400;
+      throw error;
+    }
+    fields.push('target_date=@target_date');
+    params.target_date = targetDate;
+  }
+  if (!fields.length) return current;
+  fields.push('updated_at=@updated_at');
+  getDb().prepare(`UPDATE project_plan_items SET ${fields.join(', ')} WHERE id=@id`).run(params);
+  return getPlanItem(id);
+}
+
+function deletePlanItem(id) {
+  const conn = getDb();
+  let changes = 0;
+  const tx = conn.transaction(() => {
+    // Suggestions are derived hints, not historical records; remove them with the plan item.
+    conn.prepare('DELETE FROM project_plan_suggestions WHERE plan_item_id=?').run(id);
+    changes = conn.prepare('DELETE FROM project_plan_items WHERE id=?').run(id).changes;
+  });
+  tx();
+  return changes;
+}
+
+function reorderPlanItems(projectId, orderedIds = []) {
+  const ids = (Array.isArray(orderedIds) ? orderedIds : []).map(String).filter(Boolean);
+  if (!projectId || !ids.length) return 0;
+  const conn = getDb();
+  const update = conn.prepare('UPDATE project_plan_items SET sort_order=?, updated_at=? WHERE id=? AND project_id=?');
+  let changes = 0;
+  const tx = conn.transaction(() => {
+    const now = new Date().toISOString();
+    ids.forEach((id, index) => { changes += update.run((index + 1) * 10, now, id, projectId).changes; });
+  });
+  tx();
+  return changes;
+}
+
+function listPlanSuggestions({ projectId, projectIds = [], status = 'pending' } = {}) {
+  const ids = projectId ? [projectId] : (Array.isArray(projectIds) ? projectIds : []).map(String).filter(Boolean);
+  const params = [];
+  const where = [];
+  if (ids.length) {
+    where.push(`project_id IN (${ids.map(() => '?').join(',')})`);
+    params.push(...ids);
+  }
+  if (status === 'pending') where.push('applied_at IS NULL AND dismissed_at IS NULL');
+  else if (status === 'applied') where.push('applied_at IS NOT NULL');
+  else if (status === 'dismissed') where.push('dismissed_at IS NOT NULL');
+  else if (status !== 'all') where.push('applied_at IS NULL AND dismissed_at IS NULL');
+  const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
+  return getDb().prepare(`SELECT * FROM project_plan_suggestions ${clause} ORDER BY datetime(created_at) DESC`).all(...params).map(rowToPlanSuggestion);
+}
+
+function getPlanSuggestion(id) {
+  return rowToPlanSuggestion(getDb().prepare('SELECT * FROM project_plan_suggestions WHERE id=?').get(id));
+}
+
+function createPlanSuggestion(suggestion = {}) {
+  const projectId = String(suggestion.projectId || '').trim();
+  const planItemId = String(suggestion.planItemId || '').trim();
+  if (!projectId || !planItemId) {
+    const error = new Error('createPlanSuggestion requires projectId and planItemId');
+    error.statusCode = 400;
+    throw error;
+  }
+  const suggestedStatus = normalizePlanStatus(suggestion.suggestedStatus);
+  const id = suggestion.id || `sug-${crypto.randomUUID()}`;
+  const now = new Date().toISOString();
+  getDb().prepare(`
+    INSERT INTO project_plan_suggestions
+      (id, project_id, plan_item_id, suggested_status, reason, evidence_note_ids, created_at)
+    VALUES (@id, @project_id, @plan_item_id, @suggested_status, @reason, @evidence_note_ids, @created_at)
+  `).run({
+    id,
+    project_id: projectId,
+    plan_item_id: planItemId,
+    suggested_status: suggestedStatus,
+    reason: suggestion.reason == null ? null : String(suggestion.reason).slice(0, 1000),
+    evidence_note_ids: JSON.stringify(Array.isArray(suggestion.evidenceNoteIds) ? suggestion.evidenceNoteIds : []),
+    created_at: now
+  });
+  return getPlanSuggestion(id);
+}
+
+function applyPlanSuggestion(id, { tokenId = null, tokenName = null } = {}) {
+  const conn = getDb();
+  let result = null;
+  const tx = conn.transaction(() => {
+    const suggestion = getPlanSuggestion(id);
+    if (!suggestion || suggestion.appliedAt || suggestion.dismissedAt) return;
+    const item = getPlanItem(suggestion.planItemId);
+    if (!item) return;
+    const now = new Date().toISOString();
+    conn.prepare(`UPDATE project_plan_items SET status=?, completed_at=?, updated_at=? WHERE id=?`)
+      .run(suggestion.suggestedStatus, suggestion.suggestedStatus === 'done' ? now : null, now, item.id);
+    conn.prepare('UPDATE project_plan_suggestions SET applied_at=? WHERE id=? AND applied_at IS NULL AND dismissed_at IS NULL')
+      .run(now, id);
+    result = { suggestion: getPlanSuggestion(id), item: getPlanItem(item.id) };
+  });
+  tx();
+  return result;
+}
+
+function dismissPlanSuggestion(id) {
+  return getDb().prepare('UPDATE project_plan_suggestions SET dismissed_at=? WHERE id=? AND applied_at IS NULL AND dismissed_at IS NULL')
+    .run(new Date().toISOString(), id).changes;
+}
+
+function countUsageEvents({ source, sourcePrefix, projectId, since } = {}) {
+  const where = [];
+  const params = [];
+  if (source) { where.push('source = ?'); params.push(String(source)); }
+  if (sourcePrefix) { where.push('source LIKE ?'); params.push(`${String(sourcePrefix)}%`); }
+  if (projectId) { where.push('project_id = ?'); params.push(String(projectId)); }
+  if (since) { where.push('created_at >= ?'); params.push(String(since)); }
+  const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
+  return getDb().prepare(`SELECT COUNT(*) AS c FROM usage_events ${clause}`).get(...params).c;
+}
+
+function getJob(id) {
+  return mapJob(getDb().prepare('SELECT * FROM jobs WHERE id=?').get(id));
+}
+
 // ── [P2-T1] 时间感知辅助 ──
 function markNoteSuperseded(noteId, supersededBy) {
   getDb().prepare('UPDATE notes SET valid_until=?, supersedes_id=? WHERE id=?')
@@ -3583,5 +4141,14 @@ module.exports = {
   rowToNote, markNoteSuperseded, supersedeNote, getVersionChain, getCurrentNotes, computeContentHash, findNoteIdByHash, findActiveNoteBySessionKey, loadProjects, loadProfileNoteMetadata, getBridgeIngestStats,
   getMocBaseNotes, findActiveMoc, saveMocNote,
   getProjectDigestBaseNotes, listProjectDigests, findLatestProjectDigest, saveProjectDigestNote,
+  PLAN_STATUSES, DAILY_PROGRESS_STATUSES, isDateKey, progressDailyId,
+  rowToDailyProgress, rowToPlanItem, rowToPlanSuggestion,
+  listNotesForProjectInRange, listDailyProgress, getDailyProgress, hasDailyProgressBefore,
+  countDailyProgressInRange, upsertAutoDailyProgress, saveEditedDailyProgress,
+  unlockDailyProgress, saveDailyProgressError,
+  listPlanItemsForProjects, listPlanItems, getPlanItem, createPlanItem, updatePlanItem,
+  deletePlanItem, reorderPlanItems,
+  listPlanSuggestions, getPlanSuggestion, createPlanSuggestion, applyPlanSuggestion, dismissPlanSuggestion,
+  countUsageEvents, getJob,
   recordUsageEvent, getUsageSummary, getUsageTimeseries, getUsageBreakdown, getRecentUsageEvents
 };

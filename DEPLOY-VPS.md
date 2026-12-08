@@ -134,6 +134,24 @@ AI_VAULT_PROJECTS_ROOT=/opt/ai-vault-projects
 AI_VAULT_HOST_LABEL=VPS-01
 ```
 
+**Progress Map（全局项目进程地图）可选配置**：
+
+```bash
+# 默认开启；设为 false 时停止每日 04:30 调度（读取/编辑接口仍可用）
+AI_VAULT_PROGRESS_ENABLED=true
+# 业务时区：默认 Asia/Shanghai，可改为 America/Chicago 等 IANA 时区
+AI_VAULT_TIMEZONE=Asia/Shanghai
+# 每日自动提炼时间，默认 04:30（错开 04:00 维护扫描）
+AI_VAULT_PROGRESS_HOUR=4
+AI_VAULT_PROGRESS_MINUTE=30
+# 配额：全局 100/日；定时单项目 1/日；手动刷新单项目 3/日
+AI_VAULT_PROGRESS_DAILY_LLM_CAP=100
+AI_VAULT_PROGRESS_PROJECT_DAILY_CAP=1
+AI_VAULT_PROGRESS_MANUAL_PROJECT_DAILY_CAP=3
+```
+
+这些变量只影响 Progress Map 的调度与模型调用配额，不改变现有笔记/项目表结构；服务启动时 `migrateSchema()` 会自动幂等创建三张新表。
+
 **AI_VAULT_PROJECTS_ROOT（项目库扫描）说明**：
 
 - 推荐路径：`/opt/ai-vault-projects` 或 `~/projects`；目录需存在且 avault 用户可读：`sudo mkdir -p /opt/ai-vault-projects && sudo chown avault:avault /opt/ai-vault-projects`

@@ -13,6 +13,7 @@ const readline = require('readline');
 
 const SERVER_BASE = (process.env.AI_VAULT_SERVER || 'http://localhost:3000').replace(/\/$/, '');
 const VAULT_TOKEN = process.env.AI_VAULT_TOKEN || '';
+const MCP_READONLY = process.env.AI_VAULT_MCP_READONLY === '1' || process.env.AI_VAULT_MCP_READONLY === 'true';
 const REQUEST_TIMEOUT_MS = Math.max(Number(process.env.AI_VAULT_REQUEST_TIMEOUT_MS) || 30000, 100);
 const HEALTHCHECK_IDLE_MS = Math.max(Number(process.env.AI_VAULT_HEALTHCHECK_IDLE_MS) || 300000, 0);
 let lastBackendSuccessAt = 0;
@@ -315,8 +316,59 @@ const tools = [
   tool('save_memory', 'Save a durable note after user confirmation. project_id is required: pass an exact project ID or a project name (case-insensitive). Call list_projects first when unsure. To save to the personal Vault, explicitly pass "personal-vault"; omission is rejected.', { type: 'object', properties: { project_id: { type: 'string', description: 'Required. Exact project ID or project name. Use "personal-vault" only when intentionally saving to the personal Vault.' }, title: { type: 'string' }, kind: { type: 'string', enum: ['决策', 'SOP', '项目背景', '研究', '知识'] }, kind_tier: { type: 'string', enum: ['fleeting', 'literature', 'permanent'], description: '笔记层级。默认：决策/SOP/项目背景→permanent，研究/知识→literature' }, category: { type: 'string' }, tags: { type: 'array', items: { type: 'string' } }, content: { type: 'string' } }, required: ['project_id', 'title', 'kind', 'content'] }),
   // [P3-T1-fix] handoff 工具：会话交接文档的创建与读取（走 server.js HTTP API）
   tool('create_handoff', 'Create a session handoff document for a project so another agent/session can resume work. Content should summarize goal, current state, key decisions, and next steps.', { type: 'object', properties: { project_id: { type: 'string' }, content: { type: 'string' } }, required: ['content'] }),
-  tool('get_handoff', 'Get the latest session handoff document for a project, with recent history.', { type: 'object', properties: { project_id: { type: 'string' } } })
+  tool('get_handoff', 'Get the latest session handoff document for a project, with recent history.', { type: 'object', properties: { project_id: { type: 'string' } } }),
+  // [Progress Map] 只读聚合与写入边界：read tools 可在只读 token 下运行；write tools 需要 write/admin。
+  tool('get_progress_map', 'Read the global project progress map (daily summaries + plan items) as one document. Read-only.', {
+    type: 'object',
+    properties: {
+      project_id: { type: 'string' },
+      from: { type: 'string' },
+      to: { type: 'string' },
+      days: { type: 'number', minimum: 1, maximum: 365 },
+      include_markdown: { type: 'boolean' }
+    }
+  }),
+  tool('list_plan_items', 'List plan items for a project, including status, progress note and remaining gaps. Read-only.', {
+    type: 'object',
+    properties: {
+      project_id: { type: 'string' },
+      status: { type: 'string', enum: ['planned', 'in_progress', 'partial', 'blocked', 'done'] }
+    },
+    required: ['project_id']
+  }),
+  tool('upsert_plan_item', 'Create or update a plan item. Requires write scope. Status is always explicit and is never changed automatically.', {
+    type: 'object',
+    properties: {
+      project_id: { type: 'string' },
+      id: { type: 'string' },
+      title: { type: 'string' },
+      status: { type: 'string', enum: ['planned', 'in_progress', 'partial', 'blocked', 'done'] },
+      progress_note: { type: 'string' },
+      remaining_gaps: { type: 'string' },
+      priority: { type: 'number', minimum: 1, maximum: 5 },
+      sort_order: { type: 'number' },
+      target_date: { type: 'string' }
+    },
+    required: ['project_id']
+  }),
+  tool('update_daily_progress', 'Edit a daily progress summary and lock it against automatic overwrite. Requires write scope.', {
+    type: 'object',
+    properties: {
+      project_id: { type: 'string' },
+      date: { type: 'string', description: 'YYYY-MM-DD' },
+      edited_summary: { type: 'string' },
+      is_locked: { type: 'boolean' }
+    },
+    required: ['project_id', 'date', 'edited_summary']
+  })
 ];
+
+const PROGRESS_WRITE_TOOLS = new Set(['upsert_plan_item', 'update_daily_progress']);
+const WRITE_TOOLS = new Set(['save_memory', 'create_handoff', 'record_feedback', 'upsert_plan_item', 'update_daily_progress']);
+
+function visibleTools() {
+  return MCP_READONLY ? tools.filter(item => !WRITE_TOOLS.has(item.name)) : tools;
+}
 
 function toolResult(text, structuredContent) {
   return { content: [{ type: 'text', text }], structuredContent };
@@ -329,6 +381,9 @@ function toolError(message) {
 // [P3-T1] callTool：所有工具改为 async，通过 HTTP API 完成
 async function callTool(name, args) {
   try {
+    if (MCP_READONLY && WRITE_TOOLS.has(name)) {
+      return toolError(`AI_VAULT_MCP_READONLY=1: write tool "${name}" is disabled in this MCP process`);
+    }
     if (name === 'search_vault') {
       const payload = await searchNotes(args.query, args.project_id, args.limit);
       return toolResult(payload.found ? JSON.stringify(payload, null, 2) : 'No matching Vault evidence was found. State that the Vault does not contain this information.', payload);
@@ -396,6 +451,52 @@ async function callTool(name, args) {
       const h = payload.latest;
       return toolResult(h ? `# Latest Handoff\n- ID: ${h.id}\n- 项目: ${h.projectId}\n- 创建时间: ${h.createdAt}\n- supersedes: ${h.supersedesId || '无'}\n\n${h.content}` : '该项目暂无 handoff。', payload);
     }
+    if (name === 'get_progress_map') {
+      const payload = await apiRequest('GET', '/api/progress-map', {
+        query: {
+          project: args.project_id,
+          from: args.from,
+          to: args.to,
+          days: args.days,
+          includeMarkdown: args.include_markdown === false ? '0' : '1'
+        }
+      });
+      return toolResult(payload.markdown || JSON.stringify(payload, null, 2), payload);
+    }
+    if (name === 'list_plan_items') {
+      const payload = await apiRequest('GET', '/api/progress-map/plans', {
+        query: { project: args.project_id, status: args.status }
+      });
+      return toolResult(JSON.stringify(payload, null, 2), payload);
+    }
+    if (name === 'upsert_plan_item') {
+      if (!args.id && !String(args.title || '').trim()) return toolError('title is required when creating a plan item');
+      const path = args.id
+        ? `/api/progress-map/plans/${encodeURIComponent(args.id)}`
+        : '/api/progress-map/plans';
+      const payload = await apiRequest(args.id ? 'PUT' : 'POST', path, {
+        body: {
+          projectId: args.project_id,
+          title: args.title,
+          status: args.status,
+          progressNote: args.progress_note,
+          remainingGaps: args.remaining_gaps,
+          priority: args.priority,
+          sortOrder: args.sort_order,
+          targetDate: args.target_date
+        }
+      });
+      return toolResult(payload.item ? `Plan item ${payload.item.id} saved.` : 'Plan item saved.', payload);
+    }
+    if (name === 'update_daily_progress') {
+      const payload = await apiRequest('PUT', `/api/progress-map/daily/${encodeURIComponent(args.project_id)}/${encodeURIComponent(args.date)}`, {
+        body: {
+          editedSummary: args.edited_summary,
+          isLocked: args.is_locked !== false
+        }
+      });
+      return toolResult(`Daily progress ${args.date} updated${args.is_locked === false ? '' : ' and locked'}.`, payload);
+    }
     return toolError(`Unknown tool: ${name}`);
   } catch (error) {
     throw error instanceof McpBridgeError
@@ -409,31 +510,45 @@ function reply(id, result, error) {
   process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id, ...(error ? { error } : { result }) })}\n`);
 }
 
-readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line', line => {
-  try {
-    const request = JSON.parse(line);
-    if (request.method === 'initialize') return reply(request.id, { protocolVersion: request.params?.protocolVersion || '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'ai-vault', version: '1.4.0' }, instructions: 'Before answering a project-specific question, call retrieve_evidence (mode defaults to hybrid: keyword+vector via RRF). It returns compact evidence list (id, title, score, excerpt) under 6KB. If a result is relevant, call read_evidence with the id to get full content. Cite only retrieved evidence, and report proof metrics. When found=false or confidence < 0.35, state explicitly that the Vault lacks sufficient evidence instead of fabricating. At session wrap-up (durable decision/SOP/finding emerged but unsaved), call save_memory directly with the project_id. WRAP-UP GATE: before ending any substantial work, check get_archive_queue for notes missing metadata/links, and call save_memory directly for any unsaved durable decision, SOP, or finding.' });
-    if (request.method === 'tools/list') return reply(request.id, { tools });
-    if (request.method === 'tools/call') {
-      const promise = ensureBackendConnected()
-        .then(() => callTool(request.params?.name, request.params?.arguments || {}));
-      promise.then(
-        result => reply(request.id, result),
-        error => reply(request.id, null, {
-          code: Number.isInteger(error.code) ? error.code : -32000,
-          message: error.message || 'AI Vault MCP request failed',
-          data: {
-            status: error.status || null,
-            backend: SERVER_BASE
-          }
-        })
-      );
-      return;
+if (require.main === module) {
+  readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line', line => {
+    try {
+      const request = JSON.parse(line);
+      if (request.method === 'initialize') return reply(request.id, { protocolVersion: request.params?.protocolVersion || '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'ai-vault', version: '1.4.0' }, instructions: 'Before answering a project-specific question, call retrieve_evidence (mode defaults to hybrid: keyword+vector via RRF). It returns compact evidence list (id, title, score, excerpt) under 6KB. If a result is relevant, call read_evidence with the id to get full content. Cite only retrieved evidence, and report proof metrics. When found=false or confidence < 0.35, state explicitly that the Vault lacks sufficient evidence instead of fabricating. At session wrap-up (durable decision/SOP/finding emerged but unsaved), call save_memory directly with the project_id. WRAP-UP GATE: before ending any substantial work, check get_archive_queue for notes missing metadata/links, and call save_memory directly for any unsaved durable decision, SOP, or finding.' });
+      if (request.method === 'tools/list') return reply(request.id, { tools: visibleTools() });
+      if (request.method === 'tools/call') {
+        if (MCP_READONLY && WRITE_TOOLS.has(request.params?.name)) {
+          return reply(request.id, toolError(`AI_VAULT_MCP_READONLY=1: write tool "${request.params?.name}" is disabled in this MCP process`));
+        }
+        const promise = ensureBackendConnected()
+          .then(() => callTool(request.params?.name, request.params?.arguments || {}));
+        promise.then(
+          result => reply(request.id, result),
+          error => reply(request.id, null, {
+            code: Number.isInteger(error.code) ? error.code : -32000,
+            message: error.message || 'AI Vault MCP request failed',
+            data: {
+              status: error.status || null,
+              backend: SERVER_BASE
+            }
+          })
+        );
+        return;
+      }
+      if (request.id !== undefined) return reply(request.id, null, { code: -32601, message: `Method not found: ${request.method}` });
+    } catch (error) {
+      reply(undefined, null, { code: -32700, message: error.message });
     }
-    if (request.id !== undefined) return reply(request.id, null, { code: -32601, message: `Method not found: ${request.method}` });
-  } catch (error) {
-    reply(undefined, null, { code: -32700, message: error.message });
-  }
-});
+  });
+}
+
+module.exports = {
+  tools,
+  visibleTools,
+  callTool,
+  isReadonly: () => MCP_READONLY,
+  PROGRESS_WRITE_TOOLS,
+  WRITE_TOOLS
+};
 
 // [P3-T1] 不再加载 embedder/vector-store：所有检索与向量操作走 server.js
