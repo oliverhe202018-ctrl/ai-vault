@@ -29,6 +29,7 @@ async function reset(autoSwitch = true) {
   const baseUrl = `http://127.0.0.1:${upstream.address().port}/v1`;
   await pool.save({ connections: ['primary', 'backup'].map((id, priority) => ({ id, name: id, model: id,
     baseUrl, priority, enabled: true })), activeConnectionId: 'primary', autoSwitch });
+  store.getDb().prepare('DELETE FROM chat_model_cooldown').run();
   store.getDb().prepare('UPDATE chat_model_pool SET cooldown_until=NULL,last_error=NULL,last_error_at=NULL WHERE id IN (?,?)').run('primary', 'backup');
   seen = [];
 }

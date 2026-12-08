@@ -413,6 +413,18 @@ function migrateSchema(conn = getDb()) {
     CREATE INDEX IF NOT EXISTS idx_usage_events_created_at ON usage_events(created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_usage_events_project_id ON usage_events(project_id);
     CREATE INDEX IF NOT EXISTS idx_usage_events_success ON usage_events(success);
+    -- [model-fallback] 模型级冷却；连接级冷却仍写 chat_model_pool.cooldown_until
+    CREATE TABLE IF NOT EXISTS chat_model_cooldown (
+      connection_id TEXT NOT NULL,
+      model TEXT NOT NULL,
+      cooldown_until TEXT NOT NULL,
+      reason TEXT,
+      last_error TEXT,
+      last_error_at TEXT,
+      fail_count INTEGER NOT NULL DEFAULT 1,
+      PRIMARY KEY (connection_id, model)
+    );
+    CREATE INDEX IF NOT EXISTS idx_chat_model_cooldown_until ON chat_model_cooldown(cooldown_until);
   `);
   const syncSettingsCols = conn.prepare('PRAGMA table_info(sync_settings)').all().map(c => c.name);
   if (!syncSettingsCols.includes('telemetry_enabled')) execWithRetry('ALTER TABLE sync_settings ADD COLUMN telemetry_enabled INTEGER DEFAULT 1', 'sync_settings.telemetry_enabled');
@@ -3655,7 +3667,10 @@ function recordUsageEvent(event = {}) {
         'warning', 'reject', 'pass', 'addedTags', 'count', 'mergedCount',
         'totalNotes', 'status', 'ruleMatched', 'stage', 'bodyBytes', 'bodyReadMs',
         'firstByteMs', 'normalizeMs', 'archiveMs', 'saveMs', 'totalMs', 'duplicate',
-        'inputTokens', 'outputTokens', 'totalTokens', 'estimatedTokensSaved', 'dedupedProposalCount'
+        'inputTokens', 'outputTokens', 'totalTokens', 'estimatedTokensSaved', 'dedupedProposalCount',
+        'reasoningTokens', 'switched', 'switchReason', 'singleTest', 'error', 'httpStatus',
+        'requestId', 'requestedConnectionId', 'requestedModel', 'actualConnectionId', 'actualModel',
+        'attemptIndex', 'attemptTotal', 'tier', 'scope', 'cooldownUntil', 'chain'
       ];
       const sanitized = {};
       for (const k of allowedKeys) {
@@ -3666,7 +3681,7 @@ function recordUsageEvent(event = {}) {
         }
       }
       let jsonStr = JSON.stringify(sanitized);
-      if (jsonStr.length > 1024) jsonStr = jsonStr.slice(0, 1024);
+      if (jsonStr.length > 2048) jsonStr = jsonStr.slice(0, 2048);
       metadataJson = jsonStr;
     }
 

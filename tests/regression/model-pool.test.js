@@ -15,6 +15,8 @@ async function reset(extra = {}) {
   const previous = await pool.settings();
   await pool.save({ connections: [], deletedConnectionIds: previous.connections.map(c => c.id), activeConnectionId: '' });
   await pool.save({ connections: [connection('a'), connection('b', 2), connection('c', 1)], activeConnectionId: 'a', autoSwitch: true, cooldownSeconds: 2, softThreshold: 0.9, ...extra });
+  store.getDb().prepare('DELETE FROM chat_model_cooldown').run();
+  store.getDb().prepare('UPDATE chat_model_pool SET cooldown_until=NULL,last_error=NULL,last_error_at=NULL').run();
   return previous;
 }
 const good = async c => ({ content: c.id, usage: { totalTokens: 3 } });

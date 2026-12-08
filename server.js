@@ -883,7 +883,18 @@ function normalizeModelBaseUrl(value) {
 }
 
 function publicModelConnection(connection, secrets) {
-  return { id: connection.id, name: connection.name, baseUrl: connection.baseUrl, model: connection.model, enabled: connection.enabled !== false, hasApiKey: Boolean(secrets.apiKeys?.[connection.id]), updatedAt: connection.updatedAt };
+  return {
+    id: connection.id,
+    name: connection.name,
+    baseUrl: connection.baseUrl,
+    model: connection.model,
+    enabled: connection.enabled !== false,
+    priority: connection.priority,
+    fallbackModels: Array.isArray(connection.fallbackModels) ? connection.fallbackModels : [],
+    enabledForFallback: connection.enabledForFallback !== false,
+    hasApiKey: Boolean(secrets.apiKeys?.[connection.id]),
+    updatedAt: connection.updatedAt
+  };
 }
 
 function modelSettings(data) {
@@ -900,6 +911,7 @@ function modelEndpoint(baseUrl) {
 function classifyModelError(err) {
   if (!err) return 'unknown_error';
   if (err.code === 'MODEL_EMPTY_CONTENT') return 'empty_content';
+  if (err.code && /^MODEL_(FALLBACK|POOL)_/.test(err.code)) return String(err.code).toLowerCase().replace(/^model_/, '');
   const msg = String(err.message || '').toLowerCase();
   if (msg.includes('未配置') || msg.includes('请先') || msg.includes('尚未保存 api key') || msg.includes('invalid') || msg.includes('required')) {
     return 'validation';
@@ -934,7 +946,11 @@ function classifyGeneralError(err) {
 async function callConfiguredModel(data, connectionId, messages, options = {}) {
   const single = options.single || Boolean(options.overrideBaseUrl);
   const routedOptions = single ? options : { ...options, overrideModel: undefined, overrideApiKey: undefined, overrideBaseUrl: undefined };
-  return modelPool.route(connectionId, connection => callSingleConfiguredModel(data, connection.id, messages, { ...routedOptions, poolConnection: connection }), { ...routedOptions, single });
+  return modelPool.route(connectionId, (connection, attempt) => callSingleConfiguredModel(data, connection.id, messages, {
+    ...routedOptions,
+    poolConnection: connection,
+    timeoutMs: attempt?.timeoutMs || routedOptions.timeoutMs
+  }), { ...routedOptions, single });
 }
 
 async function callSingleConfiguredModel(data, connectionId, messages, options = {}) {
@@ -3128,7 +3144,7 @@ function parseMultipartImport(buffer, contentType) {
   return fields;
 }
 
-const VERSIONED_PUBLIC_ASSETS = new Set(['archive-filter.js', 'client-directory-scan.js', 'client-local-upload.js', 'client-archive-history.js', 'usage-panel.js', 'progress-map-ui.js', 'progress-map-ui.css']);
+const VERSIONED_PUBLIC_ASSETS = new Set(['archive-filter.js', 'client-directory-scan.js', 'client-local-upload.js', 'client-archive-history.js', 'usage-panel.js', 'progress-map-ui.js', 'progress-map-ui.css', 'model-pool-ui.js']);
 
 function publicAssetVersion(assetName) {
   if (!VERSIONED_PUBLIC_ASSETS.has(assetName)) return '';
