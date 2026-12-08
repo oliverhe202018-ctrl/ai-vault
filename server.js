@@ -3908,10 +3908,10 @@ const server = http.createServer(async (req, res) => {
       trackSaveEnd();
     }
   }
-  const tLoad0 = Date.now();
-  const data = loadRequestBurstData(method);
-  const loadDataMs = Date.now() - tLoad0;
   // ── Progress Map REST APIs（阶段 2）──
+  if (pathname === '/api/progress-map' || pathname.startsWith('/api/progress-map/')) {
+    const projects = store.listProjects();
+    const data = { projects: projects.length ? projects : loadData().projects };
   if (pathname === '/api/progress-map' && method === 'GET') {
     try {
       const payload = buildProgressMapPayload(data, query, req, query.includeMarkdown === '1');
@@ -4246,6 +4246,10 @@ const server = http.createServer(async (req, res) => {
       }
     }
   }
+  }
+  const tLoad0 = Date.now();
+  const data = loadRequestBurstData(method);
+  const loadDataMs = Date.now() - tLoad0;
   if (pathname === '/api/system/overview' && method === 'GET') {
     try {
       const projectId = query.project ? resolveCompatProjectId(data, query.project, '/api/system/overview', req) : undefined;
@@ -5665,7 +5669,8 @@ function splitProgressDateRange(from, to, maxDays = 31) {
 }
 
 async function runProgressMapForDate(date, options = {}) {
-  const data = loadData();
+  const projectsList = store.listProjects();
+  const data = { projects: projectsList.length ? projectsList : loadData().projects };
   const timeZone = PROGRESS_MAP_TIMEZONE;
   const allProjects = activeProjects(data);
   let projects = allProjects;
@@ -5711,7 +5716,7 @@ async function runProgressMapForDate(date, options = {}) {
       const planItems = store.listPlanItems(project.id);
       const result = await progressMap.generateDailyProgress({
         store,
-        callModel: (messages, modelOptions) => callConfiguredModel(loadData(), null, messages, modelOptions),
+        callModel: async (messages, modelOptions) => callConfiguredModel({ modelSettings: await modelPool.settings() }, null, messages, modelOptions),
         project,
         date,
         timeZone,
