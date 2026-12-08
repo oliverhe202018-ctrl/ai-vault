@@ -5724,7 +5724,7 @@ async function runProgressMapForDate(date, options = {}) {
         usageSource,
         maxInputChars: PROGRESS_MAP_INPUT_CHARS,
         maxSummaryChars: PROGRESS_MAP_SUMMARY_MAX_CHARS,
-        timeoutMs: 60000,
+        timeoutMs: 90000,
         planItems
       });
       results.push(result);
@@ -6069,12 +6069,23 @@ JOB_HANDLERS.set('progress-map-backfill', async (payload, job) => {
     if (calls >= maxCallsPerDay) break;
     // Keep the jobs.locked_at fresh; a 31-day chunk can exceed the 10-minute stale-job timeout.
     if (job && job.id) store.getDb().prepare("UPDATE jobs SET locked_at=datetime('now') WHERE id=? AND status='running'").run(job.id);
-    const result = await runProgressMapForDate(date, {
+    let result = await runProgressMapForDate(date, {
       projectId,
       trigger: 'backfill',
       usageSource: 'progress_map_backfill',
       maxCallsPerDay: maxCallsPerDay - calls
     });
+    if (result.results.some(item => item.status === 'error' && /冷却|全部模型不可用/.test(String(item.error || '')))) {
+      if (job && job.id) store.getDb().prepare("UPDATE jobs SET locked_at=datetime('now') WHERE id=? AND status='running'").run(job.id);
+      await new Promise(resolve => setTimeout(resolve, 65000));
+      if (job && job.id) store.getDb().prepare("UPDATE jobs SET locked_at=datetime('now') WHERE id=? AND status='running'").run(job.id);
+      result = await runProgressMapForDate(date, {
+        projectId,
+        trigger: 'backfill',
+        usageSource: 'progress_map_backfill',
+        maxCallsPerDay: maxCallsPerDay - calls
+      });
+    }
     const generatedThisDay = result.results.filter(item => item.status === 'generated').length;
     const attemptedThisDay = result.results.filter(item => item.status === 'generated' || item.status === 'error').length;
     generated += generatedThisDay;
